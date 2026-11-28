@@ -169,6 +169,9 @@ test("Archive suggestions are selected individually and listed on Review", async
   await app.press("id:add-mapping-btn");
   await pickDemoFolder(app);
   await app.press("id:wizard-step-6");
+  await app.press("id:wizard-step-4");
+  expect(app.shows("id:wizard-archive-Field-Data")).toBe(false);
+  await app.press("id:wizard-step-6");
   await app.press("id:review-variant-upload");
   await app.press("id:wizard-step-4");
 
@@ -217,12 +220,17 @@ test("Archive bulk controls and manual choices survive back and resume", async (
   await app.press("id:wizard-archive-tick-all");
   expect(texts()).toContain("3 folders will be uploaded as archives");
   expect(app.enabled("id:wizard-archive-Empty")).toBe(false);
+  const suggested = "id:wizard-archive-tick-suggested";
+  expect(app.enabled(suggested)).toBe(true);
+  await app.press(suggested);
+  expect(texts()).toContain("3 folders will be uploaded as archives");
+  expect(app.enabled(suggested)).toBe(false);
   await app.press("id:wizard-archive-untick-all");
   expect(texts()).toContain("No folders selected for archiving");
   await app.press(active);
   expect(texts()).toContain("1 folder will be uploaded as archives");
   expect(texts()).toContain("edit its files inside the .zip");
-  await app.press("id:wizard-archive-tick-suggested");
+  await app.press(suggested);
   expect(texts()).toContain("3 folders will be uploaded as archives");
 
   await app.press("id:wizard-step-6");
@@ -236,7 +244,7 @@ test("Archive bulk controls and manual choices survive back and resume", async (
   await app.press("id:wizard-step-4");
   expect(texts()).toContain("3 folders will be uploaded as archives");
   await app.press("id:wizard-archive-untick-all");
-  await app.press("id:wizard-archive-tick-suggested");
+  await app.press(suggested);
   expect(texts()).toContain("2 folders will be uploaded as archives");
   await app.press("id:wizard-step-6");
   expect(texts()).not.toContain("Proposals.zip");

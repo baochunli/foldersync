@@ -305,11 +305,13 @@ fn render_filter_change(
             } else {
                 "Applying these changes starts a new first sync."
             }).text_color(p.fg));
-        let mut checks = card().child(card_title(if narrowing {
-            "Before updating the selection"
-        } else {
-            "Before first sync"
-        }));
+        let mut checks = card()
+            .test_id("filter-change-checks")
+            .child(card_title(if narrowing {
+                "Before updating the selection"
+            } else {
+                "Before first sync"
+            }));
         for check in &review.checks {
             checks = checks.child(check_row(
                 if check.ok {
@@ -324,32 +326,12 @@ fn render_filter_change(
         let can_apply = review.can_apply();
         let c_consent = ctrl.clone();
         if can_apply {
-            let checked = draft.no_other_sync_confirmed;
             checks = checks.child(
-                checkbox()
-                    .checked(draft.no_other_sync_confirmed)
+                wizard_checkbox(draft.no_other_sync_confirmed, false)
                     .test_id("filter-change-consent")
-                    .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .focus_visible(focus_ring)
                     .on_change(move |checked: &bool| {
                         c_consent.send(UiCommand::WizardSetNoOtherSyncConfirmed(*checked))
-                    })
-                    .indicator_style(move |s| {
-                        s.w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if checked { p.primary } else { p.border })
-                            .bg(if checked { p.primary } else { p.bg })
-                            .items_center()
-                            .justify_center()
-                    })
-                    .indicator(if checked {
-                        icon(IconKind::Check, 11.0, p.primary_fg).into_element()
-                    } else {
-                        view().into_element()
                     })
                     .child(
                         text(if narrowing {
@@ -1309,7 +1291,7 @@ fn render_suggestions(ctrl: AppController, draft: &WizardDraft) -> View {
     let all = selected == draft.suggested_folders.len();
     let c_all = ctrl.clone();
     let mut section = view().flex_col().gap(px(6.0))
-        .child(suggestion_checkbox(all, selected > 0 && !all)
+        .child(wizard_checkbox(all, selected > 0 && !all)
             .test_id("wizard-suggestions-checkbox")
             .on_change(move |_: &bool| c_all.send(UiCommand::WizardSetAllSuggestions(!all)))
             .child(
@@ -1326,7 +1308,7 @@ fn render_suggestions(ctrl: AppController, draft: &WizardDraft) -> View {
         let excluded = draft.suggestion_excluded(pattern);
         let c = ctrl.clone();
         section = section.child(
-            suggestion_checkbox(excluded, false)
+            wizard_checkbox(excluded, false)
                 .test_id(&format!("wizard-suggestion-{pattern}"))
                 .on_change(move |value: &bool| {
                     c.send(UiCommand::WizardSetSuggestion {
@@ -1362,7 +1344,7 @@ fn render_suggestions(ctrl: AppController, draft: &WizardDraft) -> View {
     section
 }
 
-fn suggestion_checkbox(checked: bool, mixed: bool) -> nsh_base::CheckboxElement {
+fn wizard_checkbox(checked: bool, mixed: bool) -> nsh_base::CheckboxElement {
     let p = Palette::current();
     checkbox()
         .checked(checked)
@@ -1407,6 +1389,8 @@ fn render_step_subfolders(
     let p = Palette::current();
     // Fallback table of checkboxes with indentation per §5.4 (reliable keyboard focus & accessibility)
     let mut body = table_body().flex_col().w_full();
+    let first_upload =
+        draft.review_scenario == ReviewScenario::LocalToCloud && !draft.changing_subfolders;
     for node in &draft.subfolders {
         let c = ctrl.clone();
         let node_id = node.id.clone();
@@ -1420,8 +1404,8 @@ fn render_step_subfolders(
         };
         let label_text = format!("{chevron}{}", node.name);
 
-        let show_archive = node.depth == 1 && node.included && !draft.changing_subfolders;
-        let item = if show_archive && draft.review_scenario == ReviewScenario::LocalToCloud {
+        let show_archive = first_upload && node.depth == 1 && node.included;
+        let item = if show_archive {
             draft
                 .archive_candidates
                 .iter()
@@ -1542,13 +1526,7 @@ fn render_step_subfolders(
                         ),
                 )
                 .when(show_archive, |row| {
-                    row.child(archive_choice(
-                        ctrl.clone(),
-                        &node.name,
-                        item,
-                        checked,
-                        draft.review_scenario,
-                    ))
+                    row.child(archive_choice(ctrl.clone(), &node.name, item, checked))
                 }),
         );
     }
@@ -1589,8 +1567,8 @@ fn render_step_subfolders(
 
     let available = draft.available_archives().count();
     if available > 0 {
-        let has_unticked_suggestion = draft.available_archives().any(|item| {
-            item.suggested && draft.archive_origin(item) == ArchiveChoiceOrigin::Declined
+        let can_restore_suggestions = draft.available_archives().any(|item| {
+            item.suggested && draft.archive_origin(item) != ArchiveChoiceOrigin::Suggested
         });
         let (count, saved) = draft
             .selected_archives()
@@ -1625,7 +1603,7 @@ fn render_step_subfolders(
                 "Tick all suggested",
                 "wizard-archive-tick-suggested",
                 ArchiveBulkAction::TickSuggested,
-                has_unticked_suggestion,
+                can_restore_suggestions,
             ),
             (
                 "Untick all",
@@ -1958,8 +1936,13 @@ fn render_step_subfolders(
             .items_stretch()
             .gap(px(14.0))
             .w_full()
-            .child(found_card)
-            .child(supported_card),
+            .test_id("wizard-subfolder-checks")
+            .child(found_card.min_w(px(0.0)).test_id("wizard-subfolder-found"))
+            .child(
+                supported_card
+                    .min_w(px(0.0))
+                    .test_id("wizard-subfolder-supported"),
+            ),
     )
 }
 
@@ -1968,17 +1951,12 @@ fn archive_choice(
     name: &str,
     item: Option<&ArchiveCandidate>,
     checked: bool,
-    scenario: ReviewScenario,
 ) -> View {
     let p = Palette::current();
     let folder = name.to_owned();
-    let disabled_reason = if item.is_some() {
-        None
-    } else if scenario == ReviewScenario::LocalToCloud || scenario == ReviewScenario::BothEmpty {
-        Some("This folder has no files to archive after exclusions.")
-    } else {
-        Some("Archiving requires a first upload to an empty Google Drive folder.")
-    };
+    let disabled_reason = item
+        .is_none()
+        .then_some("This folder has no files to archive after exclusions.");
     let mut label = view()
         .flex_1()
         .min_w(px(0.0))
@@ -1997,27 +1975,28 @@ fn archive_choice(
         let last_change = chrono::DateTime::from_timestamp(item.last_changed_unix_secs, 0)
             .map(|date| date.format("%b %-d, %Y").to_string())
             .unwrap_or_else(|| "unknown".to_owned());
-        let size = archive_file_summary(item.file_count, item.bytes);
-        let details = if item.suggested {
-            format!(
-                "{size} · Last change {last_change} · saves {}",
+        let mut details = archive_file_summary(item.file_count, item.bytes);
+        if item.suggested {
+            details.push_str(&format!(
+                " · Last change {last_change} · saves {}",
                 archive_time_saved(item.estimated_seconds_saved)
-            )
-        } else if !checked {
-            size
-        } else if item.file_count < ARCHIVE_MIN_FILES {
-            format!("{size} · little time saved")
-        } else {
-            format!(
-                "{size} · Changed {last_change}. After archiving, edit its files inside the .zip."
-            )
-        };
+            ));
+        } else if checked {
+            if item.file_count < ARCHIVE_MIN_FILES {
+                details.push_str(" · little time saved");
+            }
+            if item.recently_changed {
+                details.push_str(&format!(
+                    " · Changed {last_change}. After archiving, edit its files inside the .zip."
+                ));
+            }
+        }
         label = label.child(text(details).text_size(px(S_TINY)).text_color(p.muted));
     }
     view()
         .min_w(px(0.0))
         .child(
-            suggestion_checkbox(checked, false)
+            wizard_checkbox(checked, false)
                 .test_id(&format!("wizard-archive-{name}"))
                 .accessibility_label(format!("Upload {name} as one archive"))
                 .when_some(disabled_reason, |checkbox, reason| {
@@ -2060,15 +2039,9 @@ fn archive_time_saved(seconds: u64) -> String {
 }
 
 fn archive_file_summary(files: u64, bytes: u64) -> String {
-    let plain = files.to_string();
-    let mut count = String::new();
-    for (index, digit) in plain.chars().enumerate() {
-        if index > 0 && (plain.len() - index).is_multiple_of(3) {
-            count.push(',');
-        }
-        count.push(digit);
-    }
-    format!("{count} files · {}", format_bytes(bytes))
+    let count = format_count(files);
+    let unit = if files == 1 { "file" } else { "files" };
+    format!("{count} {unit} · {}", format_bytes(bytes))
 }
 
 fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
@@ -2431,7 +2404,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
                         .child(text("·").flex_none().text_size(px(S_SMALL)).text_color(p.muted))
                         .child(link_button("Reveal", S_SMALL, move || {
                             c_rec_rev.send(UiCommand::RevealPath(rec_local.clone()));
-                        })),
+                        }).flex_none().test_id("wizard-review-reveal-recovery")),
                 )
                 .child(
                     view()
@@ -2442,7 +2415,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
                         .child(text("·").flex_none().text_size(px(S_SMALL)).text_color(p.muted))
                         .child(link_button("Open", S_SMALL, move || {
                             c_rec_open.send(UiCommand::OpenCloudUrl(rec_cloud.clone()));
-                        })),
+                        }).flex_none().test_id("wizard-review-open-recovery")),
                 )
                 .into_element(),
         ))
@@ -2576,30 +2549,11 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
         let checked = draft.no_other_sync_confirmed;
         root = root.child(
             card()
+                .test_id("wizard-review-consent")
                 .child(
-                    checkbox()
+                    wizard_checkbox(checked, false)
                         .test_id("wizard-no-other-sync-checkbox")
-                        .checked(checked)
-                        .flex_row()
-                        .items_start()
                         .gap(px(10.0))
-                        .cursor_pointer()
-                        .focus_visible(focus_ring)
-                        .indicator_style(move |s| {
-                            s.w(px(16.0))
-                                .h(px(16.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(if checked { p.primary } else { p.border })
-                                .bg(if checked { p.primary } else { p.bg })
-                                .items_center()
-                                .justify_center()
-                        })
-                        .indicator(if checked {
-                            icon(IconKind::Check, 11.0, p.primary_fg).into_element()
-                        } else {
-                            view().into_element()
-                        })
                         .on_change(move |next: &bool| {
                             c_chk.send(UiCommand::WizardSetNoOtherSyncConfirmed(*next));
                         })
@@ -2609,6 +2563,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
                                 draft.local_path
                             ))
                             .flex_1()
+                            .min_w(px(0.0))
                             .text_color(p.fg),
                         ),
                 )
@@ -3267,11 +3222,35 @@ mod tests {
         ));
         demo.dispatch(UiCommand::WizardSetStep(WizardStep::Subfolders));
         let ctrl = AppController::new_demo(demo);
-        let mut draft = ctrl.snapshot.get_untracked().wizard;
+        let mut filter_snapshot = ctrl.snapshot.get_untracked();
+        let mut draft = filter_snapshot.wizard.clone();
+        let long_path = format!("/Fixture/{}", "very-long-folder-name/".repeat(60));
+        draft.local_path = format!("{long_path}Upload");
+        draft.local_recovery_path = format!("{long_path}Recovery");
+        draft.cloud_recovery_path = format!("fixture:{long_path}Recovery");
+        draft.found_symlinks.push(format!("{long_path}link"));
         draft.suggested_folders.extend(suggestions);
+        draft
+            .archive_candidates
+            .iter_mut()
+            .find(|item| item.name == "Proposals")
+            .unwrap()
+            .file_count = 1;
+        draft.toggle_archive("Proposals".into());
         draft
             .custom_patterns
             .push(format!("*{}.cache", "long-".repeat(60)));
+
+        filter_snapshot.wizard.step = WizardStep::Review;
+        filter_snapshot.wizard.changing_subfolders = true;
+        filter_snapshot.wizard.editing_mapping_id = Some(sync_core::MappingId::new("fixture"));
+        filter_snapshot.wizard.filter_review = Some(crate::contract::FilterReview {
+            added: vec!["cache/**".into()],
+            removed: Vec::new(),
+            checks: Vec::new(),
+            narrowing: true,
+            cloud_move_counts: None,
+        });
 
         view()
             .w_full()
@@ -3283,7 +3262,13 @@ mod tests {
                 signal(String::new()),
                 signal(None),
             ))
-            .child(render_step_review(ctrl, &draft, false))
+            .child(render_step_review(ctrl.clone(), &draft, false))
+            .child(render_filter_change(
+                ctrl,
+                &filter_snapshot,
+                signal(String::new()),
+                signal(None),
+            ))
     }
 
     #[test]
@@ -3331,19 +3316,21 @@ mod tests {
                     child.text,
                 );
             };
-            for prefix in [
-                "Left out of Google Drive:",
-                "FolderSync suggests leaving these out.",
-            ] {
-                let child = nodes
+            let text_node = |prefix: &str| {
+                nodes
                     .iter()
                     .find(|n| {
                         n.text
                             .as_ref()
                             .is_some_and(|text| text.text.text.starts_with(prefix))
                     })
-                    .unwrap_or_else(|| panic!("missing {prefix} at {width} × {height}"));
-                fits(side, child);
+                    .unwrap_or_else(|| panic!("missing {prefix} at {width} × {height}"))
+            };
+            for prefix in [
+                "Left out of Google Drive:",
+                "FolderSync suggests leaving these out.",
+            ] {
+                fits(side, text_node(prefix));
             }
             fits(side, node("wizard-suggestions-checkbox"));
             for pattern in ["build/**", "Pods/**", ".venv/**"] {
@@ -3366,11 +3353,80 @@ mod tests {
             }
             fits(tree, node("wizard-archive-Field-Data"));
             fits(tree, node("wizard-archive-summary"));
+            let details = node("wizard-review-details");
+            fits(details, node("wizard-review-not-synced"));
+            for id in [
+                "wizard-review-reveal-recovery",
+                "wizard-review-open-recovery",
+            ] {
+                let button = node(id);
+                fits(details, button);
+                let row = nodes.iter().find(|n| n.id == button.parent).unwrap();
+                fits(row, button);
+                assert!(
+                    button.bounds.size.width.0 > 20.0,
+                    "{width} × {height}: {id} collapsed"
+                );
+            }
+            for id in ["wizard-subfolder-found", "wizard-subfolder-supported"] {
+                fits(node("wizard-subfolder-checks"), node(id));
+            }
             fits(
-                node("wizard-review-details"),
-                node("wizard-review-not-synced"),
+                node("wizard-subfolder-found"),
+                text_node("1 symbolic link(s)"),
             );
+            assert!(text_node("No other sync app manages ").bounds.size.height.0 > 29.0);
+            for (card, checkbox, label) in [
+                (
+                    "wizard-review-consent",
+                    "wizard-no-other-sync-checkbox",
+                    "No other sync app manages ",
+                ),
+                (
+                    "filter-change-checks",
+                    "filter-change-consent",
+                    "I’ve reviewed the changes",
+                ),
+            ] {
+                let checkbox = node(checkbox);
+                fits(node(card), checkbox);
+                fits(checkbox, text_node(label));
+                let indicator = nodes
+                    .iter()
+                    .find(|n| n.parent == checkbox.id && n.text.is_none())
+                    .unwrap_or_else(|| panic!("missing indicator for {label}"));
+                fits(checkbox, indicator);
+                assert_eq!(indicator.bounds.size.width.0, 16.0);
+            }
         }
+    }
+
+    #[test]
+    fn archive_one_file_uses_singular() {
+        assert_eq!(archive_file_summary(1, 25), "1 file · 25 B");
+    }
+
+    #[test]
+    fn archive_small_recent_selection_shows_both_notes() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<SubfolderLayoutFixture>())).unwrap();
+        app.first_render().unwrap();
+        let nodes = app.screen().layout_nodes();
+        let note = nodes
+            .iter()
+            .filter_map(|node| node.text.as_ref())
+            .find(|text| text.text.text.contains("little time saved"))
+            .unwrap();
+        assert!(note.text.text.contains("Changed "), "{}", note.text.text);
+        assert!(
+            note.text.text.contains("edit its files inside the .zip"),
+            "{}",
+            note.text.text
+        );
     }
 
     #[test]

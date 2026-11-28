@@ -2886,6 +2886,100 @@ fn wizard_review_fingerprint_changes_with_drive_ancestry() {
     assert_ne!(wizard_review_fingerprint(&wizard), fingerprint);
 }
 
+#[cfg(test)]
+#[test]
+fn tick_suggested_rechecks_changed_folder_in_review() {
+    use crate::contract::ArchiveBulkAction;
+    use sync_core::LocalBinding;
+    use sync_manager::{MountedVolume, OsVolumeProbe, VolumeProbe};
+
+    struct ScratchVolume(PathBuf);
+
+    impl VolumeProbe for ScratchVolume {
+        fn probe(&self, path: &Path) -> std::io::Result<MountedVolume> {
+            let mut volume = OsVolumeProbe.probe(path)?;
+            volume.mount_path.clone_from(&self.0);
+            Ok(volume)
+        }
+
+        fn find(&self, _: &LocalBinding) -> std::io::Result<Option<MountedVolume>> {
+            Ok(None)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let local = root.join("local");
+    let remote = root.join("remote");
+    let finished = local.join("Finished");
+    fs::create_dir_all(&finished).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let old = fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+    for index in 0..100 {
+        let file = fs::File::create(finished.join(format!("{index}.txt"))).unwrap();
+        file.set_times(old).unwrap();
+    }
+
+    let mut config = ManagerConfig::with_state_dir(root.join("state"));
+    config.finder_heartbeat_interval = None;
+    let manager =
+        SyncManager::open_with_volume_probe(config, Arc::new(ScratchVolume(root.clone()))).unwrap();
+    manager
+        .register_local_fixture_account("fixture", "Local fixture")
+        .unwrap();
+    let mut command = AddMappingCommand::local_fixture(
+        "fixture",
+        "fixture",
+        "Data/Projects",
+        &local,
+        &remote,
+        root.join("local-recovery"),
+        root.join("remote-recovery"),
+    )
+    .unwrap();
+    command.local_binding.mount_path = root;
+    command.local_binding.relative_dir = "local".into();
+    let inventory = manager
+        .preflight_mapping_preview(&command, None)
+        .unwrap()
+        .local_inventory
+        .unwrap();
+
+    let mut wizard = default_real_wizard();
+    wizard.step = WizardStep::Subfolders;
+    wizard.review_scenario = ReviewScenario::LocalToCloud;
+    set_subfolder_inventory(&mut wizard, &inventory);
+    wizard.archive_candidates = inventory.archive_candidates;
+    wizard.set_all_archives(ArchiveBulkAction::UntickAll);
+    assert!(wizard.selected_archive_choices().is_empty());
+    wizard.set_all_archives(ArchiveBulkAction::TickSuggested);
+    let choices = wizard.selected_archive_choices();
+    let unchanged = manager
+        .preflight_mapping_preview_with_archives(&command, None, &choices)
+        .unwrap();
+    assert!(
+        unchanged.checked_archives.contains_key("Finished"),
+        "{:?}",
+        unchanged.archive_errors
+    );
+
+    fs::write(finished.join("0.txt"), b"recent edit").unwrap();
+    let changed = manager
+        .preflight_mapping_preview_with_archives(&command, None, &choices)
+        .unwrap();
+    assert!(
+        changed
+            .archive_errors
+            .iter()
+            .any(|error| error.contains("suggestion requirements")),
+        "Review accepted a changed automatic suggestion: {:?}",
+        changed.checked_archives
+    );
+    assert!(changed.checked_archives.is_empty());
+    manager.shutdown().unwrap();
+}
+
 fn record_mgr_result<T>(state: &mut WorkerState, res: Result<T, ManagerError>) {
     if let Err(err) = res {
         state.action_error = Some(format!("{} {}", err.cause(), err.next_step()));

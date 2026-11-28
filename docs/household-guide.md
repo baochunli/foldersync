@@ -50,11 +50,12 @@ applies your exclusions, including build and cache folders. Folders with no
 included files have a disabled checkbox.
 
 **Tick all** checks every available archive. **Tick all suggested** checks
-the suggested archives and keeps your other choices. **Untick all** clears the
-included folders’ archive selections. Saving a draft keeps those choices.
-**Review** lists the selected archives, marks folders outside the suggestions
-as **your choice**, and shows where the originals will go. The ZIP keeps the
-folder’s date.
+the suggested archives and keeps your other choices. FolderSync checks those
+suggestions against the count and age rule again in **Review**. **Untick all**
+clears the included folders’ archive selections. Saving a draft keeps those
+choices. **Review** lists the selected archives, marks folders outside the
+suggestions as **your choice**, and shows where the originals will go. The ZIP
+keeps the folder’s date.
 
 Leave folders you edit often as ordinary files to keep syncing individual
 changes. Once a folder is archived, make future changes in the ZIP for them to

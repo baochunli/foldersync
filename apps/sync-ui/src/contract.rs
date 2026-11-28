@@ -1602,15 +1602,20 @@ impl WizardDraft {
             .filter(|item| action != ArchiveBulkAction::TickSuggested || item.suggested)
             .map(|item| item.name.clone())
             .collect();
-        let origin = match action {
-            ArchiveBulkAction::TickAll | ArchiveBulkAction::TickSuggested => {
-                ArchiveChoiceOrigin::UserChosen
-            }
-            ArchiveBulkAction::UntickAll => ArchiveChoiceOrigin::Declined,
-        };
         for name in affected {
-            self.archive_choices
-                .insert(name, ArchiveChoice::new(origin));
+            match action {
+                ArchiveBulkAction::TickSuggested => {
+                    self.archive_choices.remove(&name);
+                }
+                ArchiveBulkAction::TickAll => {
+                    self.archive_choices
+                        .insert(name, ArchiveChoice::new(ArchiveChoiceOrigin::UserChosen));
+                }
+                ArchiveBulkAction::UntickAll => {
+                    self.archive_choices
+                        .insert(name, ArchiveChoice::new(ArchiveChoiceOrigin::Declined));
+                }
+            }
         }
         self.no_other_sync_confirmed = false;
         self.reviewed_fingerprint = None;

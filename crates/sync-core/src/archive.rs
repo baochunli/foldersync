@@ -72,6 +72,8 @@ pub struct ArchiveCandidate {
     pub estimated_seconds_saved: u64,
     /// Select by default when the included file count and age meet policy.
     pub suggested: bool,
+    /// The newest included file is more recent than the suggestion cutoff.
+    pub recently_changed: bool,
 }
 
 /// Builds an archive candidate and applies the count and age rule for default selection.
@@ -84,14 +86,15 @@ pub fn archive_candidate(
 ) -> ArchiveCandidate {
     let cutoff = DateTime::from_timestamp(now_unix_secs, 0)
         .and_then(|now| now.checked_sub_months(Months::new(ARCHIVE_MIN_AGE_MONTHS)));
+    let recently_changed = cutoff.is_none_or(|cutoff| last_changed_unix_secs > cutoff.timestamp());
     ArchiveCandidate {
         name,
         file_count,
         bytes,
         last_changed_unix_secs,
         estimated_seconds_saved: (u128::from(file_count) * 2 / 5) as u64,
-        suggested: file_count >= ARCHIVE_MIN_FILES
-            && cutoff.is_some_and(|cutoff| last_changed_unix_secs <= cutoff.timestamp()),
+        suggested: file_count >= ARCHIVE_MIN_FILES && !recently_changed,
+        recently_changed,
     }
 }
 
