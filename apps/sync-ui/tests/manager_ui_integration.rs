@@ -21,8 +21,8 @@ use nsh_app_sync_ui::{
 use rclone_adapter::{ExitStatusInfo, OutputLine, StreamKind};
 use sync_core::{Execution, Intent, MappingId, Readiness, RunOutcome};
 use sync_manager::{
-    ControlledShutdownOutcome, FakeBisyncLauncher, FakeLaunchScript, RealBisyncLauncher,
-    RecordingFinderNotifier,
+    ArchiveChoiceOrigin, ControlledShutdownOutcome, FakeBisyncLauncher, FakeLaunchScript,
+    RealBisyncLauncher, RecordingFinderNotifier,
 };
 
 fn pinned_rclone_path() -> Option<PathBuf> {
@@ -414,17 +414,97 @@ fn automatic_build_exclusion_updates_archive_eligibility() {
     });
     assert_eq!(snap.wizard.custom_patterns, ["build/**"]);
     assert_eq!(snap.wizard.local_file_count, Some(99));
-    assert!(snap.wizard.archive_suggestions.is_empty());
+    let [candidate] = snap.wizard.archive_candidates.as_slice() else {
+        panic!("expected one archive candidate");
+    };
+    assert_eq!(candidate.file_count, 99);
+    assert!(!candidate.suggested);
 
     mgr.dispatch(UiCommand::WizardRemovePattern("build/**".to_owned()));
     let snap = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
         s.wizard.custom_patterns.is_empty() && !s.wizard.location_check_pending
     });
-    let [suggestion] = snap.wizard.archive_suggestions.as_slice() else {
+    let [suggestion] = snap.wizard.archive_candidates.as_slice() else {
         panic!("expected one archive suggestion");
     };
     assert_eq!(suggestion.name, "Finished");
     assert_eq!(suggestion.file_count, 100);
+    assert!(suggestion.suggested);
+    mgr.shutdown();
+}
+
+#[test]
+fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
+        setup_dirs(tmp.path());
+    let active = local_folder.join("Active");
+    fs::create_dir(&active).unwrap();
+    fs::write(active.join("notes.txt"), b"recent").unwrap();
+    let finished = local_folder.join("Finished");
+    fs::create_dir(&finished).unwrap();
+    let old = fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+    for index in 0..100 {
+        let file = fs::File::create(finished.join(format!("{index}.txt"))).unwrap();
+        file.set_times(old).unwrap();
+    }
+    let open = || {
+        ManagerSource::spawn_for_app(test_mgr_config(
+            state_dir.clone(),
+            finder_dir.clone(),
+            Arc::new(FakeBisyncLauncher::new()),
+            Arc::new(RecordingFinderNotifier::new()),
+        ))
+    };
+    let mgr = open();
+    configure_fixture_wizard(
+        &mgr,
+        &remote_parent,
+        &remote_folder,
+        &local_folder,
+        &local_recovery,
+    );
+    let set_step = |mgr: &ManagerSource, step| {
+        mgr.dispatch(UiCommand::WizardSetStep(step));
+        wait_for_snapshot(mgr, Duration::from_secs(5), |s| {
+            s.wizard.step == step && !s.wizard.location_check_pending
+        })
+    };
+    set_step(&mgr, WizardStep::Subfolders);
+    mgr.dispatch(UiCommand::WizardToggleArchive("Active".into()));
+    mgr.dispatch(UiCommand::WizardToggleArchive("Finished".into()));
+    set_step(&mgr, WizardStep::Location);
+    let after_back = set_step(&mgr, WizardStep::Subfolders);
+    let check_choices = |snapshot: &UiSnapshot| {
+        assert_eq!(
+            snapshot.wizard.archive_choices["Active"].origin,
+            ArchiveChoiceOrigin::UserChosen
+        );
+        assert_eq!(
+            snapshot.wizard.archive_choices["Finished"].origin,
+            ArchiveChoiceOrigin::Declined
+        );
+    };
+    check_choices(&after_back);
+    mgr.dispatch(UiCommand::WizardSaveDraft);
+    assert!(
+        drain_control_until(&mgr, Duration::from_secs(5), |event| {
+            matches!(event, UiControlEvent::Navigate(ScreenRoute::Overview))
+        })
+        .is_some()
+    );
+    let saved = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| s.mappings.len() == 1);
+    let id = saved.mappings[0].id.clone();
+    mgr.shutdown();
+
+    let mgr = open();
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| s.mappings.len() == 1);
+    mgr.dispatch(UiCommand::ResumeDraft(id));
+    let resumed = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.step == WizardStep::Location && !s.wizard.location_check_pending
+    });
+    check_choices(&resumed);
+    assert!(resumed.archives.is_empty());
     mgr.shutdown();
 }
 

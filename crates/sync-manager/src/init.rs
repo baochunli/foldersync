@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use rclone_adapter::{InitPreference, LsJsonEntry, ProcessRunner};
 use sync_core::{
     ACCESS_MARKER_FILENAME, AccessMarker, CloudCollection, MappingId, VolumeIdentity,
-    archive::{ArchiveSuggestion, archive_suggestion},
+    archive::{ArchiveCandidate, archive_candidate},
     validate_names,
 };
 
@@ -133,7 +133,7 @@ pub struct DetailedEndpointInventory {
     pub subfolders: Vec<SubfolderInventory>,
     /// Contents of matching build and cache folders observed during this scan.
     pub suggested_folders: BTreeMap<&'static str, SuggestedFolderInventory>,
-    pub archive_suggestions: Vec<ArchiveSuggestion>,
+    pub archive_candidates: Vec<ArchiveCandidate>,
     pub symlinks: Vec<String>,
     pub special_files: Vec<String>,
     pub name_findings: Vec<String>,
@@ -295,7 +295,7 @@ impl EndpointListing {
             marker_conflict_path: None,
             subfolders: subfolders.into_values().collect(),
             suggested_folders,
-            archive_suggestions: Vec::new(),
+            archive_candidates: Vec::new(),
             symlinks: Vec::new(),
             special_files,
             first_name_finding_next_step: findings.first().map(|finding| finding.next_step.clone()),
@@ -416,10 +416,10 @@ impl EndpointListing {
             }
         }
         let now = Utc::now().timestamp();
-        result.archive_suggestions = archive_totals
+        result.archive_candidates = archive_totals
             .into_iter()
-            .filter_map(|(name, (count, bytes, latest))| {
-                archive_suggestion(name.to_owned(), count, bytes, latest, now)
+            .map(|(name, (count, bytes, latest))| {
+                archive_candidate(name.to_owned(), count, bytes, latest, now)
             })
             .collect();
         Ok(result)

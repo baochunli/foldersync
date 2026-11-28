@@ -43,8 +43,8 @@ use crate::{
         validate_drive_folder_id,
     },
     archive_setup::{
-        archive_inputs, archive_rejected, check_archive_selection, collection_name, remote_names,
-        still_eligible,
+        ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, archive_inputs, archive_rejected,
+        check_archive_inputs, check_archive_selection, collection_name, remote_names,
     },
     archive_transaction::{
         ARCHIVE_PARTIAL_SUFFIX, ArchiveJournal, ArchiveTimestamp, ArchivedOriginal, holding_folder,
@@ -260,6 +260,7 @@ pub struct PreflightPreview {
     pub remote_inventory: Result<DetailedEndpointInventory, String>,
     pub direction: Result<InitPreference, String>,
     pub archive_errors: Vec<String>,
+    pub checked_archives: ArchiveChoices,
     pub archive_holding_folder: Option<PathBuf>,
 }
 
@@ -326,10 +327,10 @@ fn cached_local_listing<'a>(
 }
 
 /// A validated draft awaiting a commit against the current account and mappings.
-pub struct PreparedDraft(PreparedMapping);
+pub struct PreparedDraft(PreparedMapping, ArchiveChoices);
 
 /// Mapping prepared from the fresh wizard inventory and ready for durable setup.
-pub struct PreparedFirstSync(PreparedMapping, BTreeSet<String>);
+pub struct PreparedFirstSync(PreparedMapping, ArchiveChoices);
 
 struct PreparedMapping {
     command: AddMappingCommand,
@@ -391,7 +392,7 @@ impl FilterChangePreview {
     }
 }
 
-fn validate_archive_preview(preview: PreflightPreview) -> Result<(), ManagerError> {
+fn validate_archive_preview(preview: PreflightPreview) -> Result<ArchiveChoices, ManagerError> {
     if let Some(cause) = preview
         .archive_errors
         .into_iter()
@@ -405,7 +406,7 @@ fn validate_archive_preview(preview: PreflightPreview) -> Result<(), ManagerErro
             "Archives require an empty first-sync destination.",
         ));
     }
-    Ok(())
+    Ok(preview.checked_archives)
 }
 
 fn effective_exclusions(extra: &BTreeSet<String>) -> Result<BTreeSet<String>, ManagerError> {
@@ -427,13 +428,13 @@ fn effective_exclusions(extra: &BTreeSet<String>) -> Result<BTreeSet<String>, Ma
     Ok(patterns)
 }
 
-fn archive_staging_filter(archive_folders: &BTreeSet<String>) -> Option<String> {
+fn archive_staging_filter(archive_folders: &ArchiveChoices) -> Option<String> {
     (!archive_folders.is_empty()).then(|| format!("*{ARCHIVE_PARTIAL_SUFFIX}"))
 }
 
 fn configured_exclusions(
     filters: impl IntoIterator<Item = String>,
-    archive_folders: &BTreeSet<String>,
+    archive_folders: &ArchiveChoices,
 ) -> Vec<String> {
     let staging_filter = archive_staging_filter(archive_folders);
     filters
@@ -1641,7 +1642,7 @@ impl SyncManager {
         cmd: &AddMappingCommand,
         editing_id: Option<&MappingId>,
     ) -> Result<PreflightPreview, ManagerError> {
-        self.preflight_mapping_preview_with_archives(cmd, editing_id, &BTreeSet::new())
+        self.preflight_mapping_preview_with_archives(cmd, editing_id, &ArchiveChoices::new())
     }
 
     /// Previews explicitly selected archives without writing to either endpoint.
@@ -1649,7 +1650,7 @@ impl SyncManager {
         &self,
         cmd: &AddMappingCommand,
         editing_id: Option<&MappingId>,
-        archive_folders: &BTreeSet<String>,
+        archive_folders: &ArchiveChoices,
     ) -> Result<PreflightPreview, ManagerError> {
         self.preflight_mapping_preview_controlled(
             cmd,
@@ -1664,7 +1665,7 @@ impl SyncManager {
         &self,
         cmd: &AddMappingCommand,
         editing_id: Option<&MappingId>,
-        archive_folders: &BTreeSet<String>,
+        archive_folders: &ArchiveChoices,
         cancellation: &ProcessControl,
         progress: &mut impl FnMut(PreflightPhase),
     ) -> Result<PreflightPreview, ManagerError> {
@@ -1682,7 +1683,7 @@ impl SyncManager {
         &self,
         cmd: &AddMappingCommand,
         editing_id: Option<&MappingId>,
-        archive_folders: &BTreeSet<String>,
+        archive_folders: &ArchiveChoices,
         cancellation: &ProcessControl,
         progress: &mut impl FnMut(PreflightPhase),
         cache: &mut WizardInventoryCache,
@@ -1853,10 +1854,11 @@ impl SyncManager {
         };
 
         let mut archive_errors = Vec::new();
+        let mut checked_archives = ArchiveChoices::new();
         let archive_volume = if archive_folders.is_empty()
             && local_inventory
                 .as_ref()
-                .is_ok_and(|inventory| inventory.archive_suggestions.is_empty())
+                .is_ok_and(|inventory| inventory.archive_candidates.is_empty())
         {
             None
         } else {
@@ -1867,10 +1869,11 @@ impl SyncManager {
             .map(|volume| holding_folder(&volume.mount_path, collection_name(&collection)));
         let pending: Vec<_> = archive_folders
             .iter()
-            .filter(|folder| {
-                !previous_archives
-                    .iter()
-                    .any(|record| &record.subfolder == *folder)
+            .filter(|(folder, choice)| {
+                choice.origin != ArchiveChoiceOrigin::Declined
+                    && !previous_archives
+                        .iter()
+                        .any(|record| &record.subfolder == *folder)
             })
             .collect();
         if !pending.is_empty() {
@@ -1888,19 +1891,9 @@ impl SyncManager {
                         &self.inner.state_dir,
                         self.inner.finder_writer.dir(),
                     )?;
-                    for folder in pending {
+                    for (folder, choice) in pending {
                         check_preview_cancellation(cancellation)?;
-                        if !local_inventory.as_ref().is_ok_and(|inventory| {
-                            inventory
-                                .archive_suggestions
-                                .iter()
-                                .any(|item| &item.name == folder)
-                        }) {
-                            archive_errors.push(format!(
-                                "`{folder}` no longer meets the archive suggestion requirements."
-                            ));
-                        }
-                        if let Err(err) = check_archive_selection(
+                        let checked = check_archive_selection(
                             &root,
                             &volume.mount_path,
                             &collection,
@@ -1908,8 +1901,29 @@ impl SyncManager {
                             &exclusions,
                             remote_names,
                             Some(local_names),
-                        ) {
-                            archive_errors.push(err.cause());
+                        )
+                        .and_then(|_| {
+                            let inputs = archive_inputs(&root, folder, &exclusions, &|| {
+                                cancellation.check().is_err()
+                            })?;
+                            check_archive_inputs(
+                                folder,
+                                &inputs,
+                                choice,
+                                self.inner.clock.now_utc().timestamp(),
+                            )
+                        });
+                        match checked {
+                            Ok(fingerprint) => {
+                                checked_archives.insert(
+                                    folder.clone(),
+                                    ArchiveChoice {
+                                        origin: choice.origin,
+                                        fingerprint: Some(fingerprint),
+                                    },
+                                );
+                            }
+                            Err(err) => archive_errors.push(err.cause()),
                         }
                     }
                     Ok(())
@@ -1930,6 +1944,7 @@ impl SyncManager {
             remote_inventory,
             direction,
             archive_errors,
+            checked_archives,
             archive_holding_folder,
         })
     }
@@ -1992,7 +2007,7 @@ impl SyncManager {
         let preflight = self.preflight_mapping_preview_controlled(
             &cmd,
             Some(mapping_id),
-            &BTreeSet::new(),
+            &ArchiveChoices::new(),
             cancellation,
             progress,
         )?;
@@ -2158,10 +2173,10 @@ impl SyncManager {
     pub fn execute(&self, cmd: ManagerCommand) -> Result<CommandAcceptance, ManagerError> {
         match cmd {
             ManagerCommand::AddMapping(add) => {
-                self.handle_add_mapping(*add, false, BTreeSet::new())
+                self.handle_add_mapping(*add, false, ArchiveChoices::new())
             }
             ManagerCommand::SaveDraftMapping(add) => {
-                self.handle_add_mapping(*add, true, BTreeSet::new())
+                self.handle_add_mapping(*add, true, ArchiveChoices::new())
             }
             ManagerCommand::Initialize(init) => self.handle_initialize(init),
             ManagerCommand::StartInitialize(init) => self.handle_start_initialize(init, false),
@@ -2211,16 +2226,18 @@ impl SyncManager {
     pub fn add_mapping_with_archives(
         &self,
         cmd: AddMappingCommand,
-        archive_folders: BTreeSet<String>,
+        archive_folders: ArchiveChoices,
     ) -> Result<CommandAcceptance, ManagerError> {
-        if !archive_folders.is_empty() {
+        let archive_folders = if archive_folders.is_empty() {
+            archive_folders
+        } else {
             let preview = self.preflight_mapping_preview_with_archives(
                 &cmd,
                 Some(&cmd.id),
                 &archive_folders,
             )?;
-            validate_archive_preview(preview)?;
-        }
+            validate_archive_preview(preview)?
+        };
         self.handle_add_mapping(cmd, false, archive_folders)
     }
 
@@ -2228,11 +2245,13 @@ impl SyncManager {
     pub fn prepare_first_sync_mapping(
         &self,
         cmd: AddMappingCommand,
-        archives: BTreeSet<String>,
+        archives: ArchiveChoices,
         cancellation: &ProcessControl,
         cache: &mut WizardInventoryCache,
     ) -> Result<PreparedFirstSync, ManagerError> {
-        if !archives.is_empty() {
+        let archives = if archives.is_empty() {
+            archives
+        } else {
             let preview = self.preflight_mapping_preview_cached(
                 &cmd,
                 Some(&cmd.id),
@@ -2241,8 +2260,8 @@ impl SyncManager {
                 &mut |_| {},
                 cache,
             )?;
-            validate_archive_preview(preview)?;
-        }
+            validate_archive_preview(preview)?
+        };
         let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self.mapping_drive(&cmd, &control)?;
         self.prepare_mapping(cmd, drive.as_ref())
@@ -2266,18 +2285,20 @@ impl SyncManager {
     pub fn prepare_draft_mapping(
         &self,
         cmd: AddMappingCommand,
+        archive_choices: ArchiveChoices,
         cancellation: &ProcessControl,
     ) -> Result<PreparedDraft, ManagerError> {
         let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self.mapping_drive(&cmd, &control)?;
-        self.prepare_mapping(cmd, drive.as_ref()).map(PreparedDraft)
+        self.prepare_mapping(cmd, drive.as_ref())
+            .map(|prepared| PreparedDraft(prepared, archive_choices))
     }
 
     pub fn commit_prepared_draft(
         &self,
         draft: PreparedDraft,
     ) -> Result<CommandAcceptance, ManagerError> {
-        self.commit_mapping(draft.0, true, BTreeSet::new())
+        self.commit_mapping(draft.0, true, draft.1)
     }
 
     pub fn initialize(&self, cmd: InitializeCommand) -> Result<CommandAcceptance, ManagerError> {
@@ -3296,7 +3317,7 @@ impl SyncManager {
         &self,
         cmd: AddMappingCommand,
         is_draft: bool,
-        archive_folders: BTreeSet<String>,
+        archive_folders: ArchiveChoices,
     ) -> Result<CommandAcceptance, ManagerError> {
         let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self.mapping_drive(&cmd, &control)?;
@@ -3384,7 +3405,7 @@ impl SyncManager {
         &self,
         prepared: PreparedMapping,
         is_draft: bool,
-        mut archive_folders: BTreeSet<String>,
+        mut archive_folders: ArchiveChoices,
     ) -> Result<CommandAcceptance, ManagerError> {
         let PreparedMapping {
             command: cmd,
@@ -3425,7 +3446,14 @@ impl SyncManager {
                         "An archive has already been prepared for this folder and destination.",
                     ));
                 }
-                archive_folders.extend(completed.iter().map(|item| item.subfolder.clone()));
+                for item in completed {
+                    let choice = existing
+                        .archive_folders
+                        .get(&item.subfolder)
+                        .cloned()
+                        .unwrap_or_else(|| ArchiveChoice::new(ArchiveChoiceOrigin::Suggested));
+                    archive_folders.insert(item.subfolder.clone(), choice);
+                }
             }
         }
 
@@ -6248,7 +6276,9 @@ fn recover_setup_archives(
     let mut originals = BTreeMap::new();
     let mut problems = BTreeMap::new();
     for mapping in store.list_mappings()? {
-        if mapping.archive_folders.is_empty() {
+        if mapping.state.readiness() == Readiness::Unconfigured
+            || mapping.archive_folders.is_empty()
+        {
             continue;
         }
         let journal = setup_archive_journal(state_dir, &mapping);
@@ -6326,7 +6356,7 @@ fn prepare_confirmed_archives(
     let originals = journal.originals()?;
     let pending: Vec<_> = mapping
         .archive_folders
-        .iter()
+        .keys()
         .filter(|folder| !originals.iter().any(|record| &record.subfolder == *folder))
         .collect();
     {
@@ -6434,11 +6464,12 @@ fn prepare_confirmed_archives(
         observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding)
             .check(&mapping.id, &mapping.local_binding)?;
         let inputs = archive_inputs(root, folder, exclusions, cancelled)?;
-        if !still_eligible(folder, &inputs, inner.clock.now_utc().timestamp()) {
-            return Err(archive_rejected(format!(
-                "`{folder}` no longer meets the archive suggestion requirements."
-            )));
-        }
+        check_archive_inputs(
+            folder,
+            &inputs,
+            &mapping.archive_folders[folder],
+            inner.clock.now_utc().timestamp(),
+        )?;
         let total = inputs
             .files
             .iter()
@@ -6633,7 +6664,11 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .archive_progress
             .as_ref()
             .filter(|job| job.mapping_id == m.id);
-        for folder in &m.archive_folders {
+        for folder in m
+            .archive_folders
+            .keys()
+            .filter(|_| m.state.readiness() != Readiness::Unconfigured)
+        {
             if let Some(active) = underway.filter(|job| &job.folder == folder) {
                 archives.push(active.clone());
                 continue;

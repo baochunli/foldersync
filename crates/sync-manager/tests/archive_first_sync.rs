@@ -15,7 +15,8 @@ use rclone_adapter::{
 };
 use sync_core::{LocalBinding, MappingId, Readiness};
 use sync_manager::{
-    AddMappingCommand, ArchiveState, InitializeCommand, ManagerConfig, ManagerEvent, MountedVolume,
+    AddMappingCommand, ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveState,
+    FakeBisyncLauncher, InitializeCommand, ManagerConfig, ManagerEvent, MountedVolume,
     OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe,
 };
 use tempfile::TempDir;
@@ -233,8 +234,131 @@ fn write_old(path: &Path, contents: &[u8]) {
         .unwrap();
 }
 
-fn selected() -> BTreeSet<String> {
-    BTreeSet::from(["Finished".into()])
+fn selected() -> ArchiveChoices {
+    archive_choices("Finished", ArchiveChoiceOrigin::Suggested)
+}
+
+fn archive_choices(folder: &str, origin: ArchiveChoiceOrigin) -> ArchiveChoices {
+    ArchiveChoices::from([(folder.to_owned(), ArchiveChoice::new(origin))])
+}
+
+#[test]
+fn explicitly_chosen_recent_folder_passes_review_and_is_archived_on_start() {
+    let fixture = Fixture::new();
+    let folder = fixture.local.join("Active");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("draft.txt"), b"scratch draft").unwrap();
+    let mut config = fixture.config("state");
+    config.launcher = Arc::new(FakeBisyncLauncher::new());
+    let manager = fixture.open(config);
+    let command = fixture.command(&fixture.local, "one");
+
+    let automatic = archive_choices("Active", ArchiveChoiceOrigin::Suggested);
+    let preview = manager
+        .preflight_mapping_preview_with_archives(&command, None, &automatic)
+        .unwrap();
+    assert!(
+        preview
+            .archive_errors
+            .iter()
+            .any(|error| error.contains("suggestion requirements"))
+    );
+
+    let explicit = archive_choices("Active", ArchiveChoiceOrigin::UserChosen);
+    let preview = manager
+        .preflight_mapping_preview_with_archives(&command, None, &explicit)
+        .unwrap();
+    assert!(
+        preview.archive_errors.is_empty(),
+        "{:?}",
+        preview.archive_errors
+    );
+    manager
+        .add_mapping_with_archives(command, explicit)
+        .unwrap();
+    manager
+        .start_initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    let done = manager.wait_until_idle(Duration::from_secs(15)).unwrap();
+    assert_eq!(done.archives[0].state, ArchiveState::Complete, "{done:?}");
+    assert!(fixture.local.join("Active.zip").is_file());
+    assert!(!folder.exists());
+    assert_eq!(
+        fs::read(
+            done.archives[0]
+                .holding_path
+                .as_ref()
+                .unwrap()
+                .join("draft.txt")
+        )
+        .unwrap(),
+        b"scratch draft",
+    );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn manual_archive_checks_exclusions_and_refuses_changes_after_review() {
+    let fixture = Fixture::new();
+    let folder = fixture.local.join("Active");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("notes.txt"), b"scratch draft").unwrap();
+    let mut config = fixture.config("state");
+    config.launcher = Arc::new(FakeBisyncLauncher::new());
+    let manager = fixture.open(config);
+    let mut command = fixture.command(&fixture.local, "one");
+    let explicit = archive_choices("Active", ArchiveChoiceOrigin::UserChosen);
+
+    command.extra_exclusions.insert("*.txt".into());
+    let excluded = manager
+        .preflight_mapping_preview_with_archives(&command, None, &explicit)
+        .unwrap();
+    assert!(
+        excluded
+            .archive_errors
+            .iter()
+            .any(|error| error.contains("no files to archive"))
+    );
+    command.extra_exclusions.clear();
+
+    fs::write(fixture.local.join("Active.zip"), b"existing").unwrap();
+    let collision = manager
+        .preflight_mapping_preview_with_archives(&command, None, &explicit)
+        .unwrap();
+    assert!(!collision.archive_errors.is_empty());
+    assert_eq!(
+        fs::read(fixture.local.join("Active.zip")).unwrap(),
+        b"existing"
+    );
+    fs::remove_file(fixture.local.join("Active.zip")).unwrap();
+
+    manager
+        .add_mapping_with_archives(command, explicit)
+        .unwrap();
+    // A rename changes the archive input even when file count, total size,
+    // and latest modification time are identical.
+    fs::rename(folder.join("notes.txt"), folder.join("draft.txt")).unwrap();
+    let events = manager.subscribe_events(32);
+    manager
+        .start_initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(15)).unwrap();
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        ManagerEvent::PreflightFailed { cause, .. } if cause.contains("changed since it was reviewed")
+    )));
+    assert!(!fixture.local.join("Active.zip").exists());
+    assert_eq!(
+        fs::read(folder.join("draft.txt")).unwrap(),
+        b"scratch draft"
+    );
+    manager.shutdown().unwrap();
 }
 
 #[test]
@@ -248,7 +372,7 @@ fn review_uses_included_inventory_and_refuses_an_existing_zip() {
         .preflight_mapping_preview_with_archives(&command, None, &selected())
         .unwrap();
     let inventory = preview.local_inventory.unwrap();
-    assert_eq!(inventory.archive_suggestions[0].file_count, 100);
+    assert_eq!(inventory.archive_candidates[0].file_count, 100);
     assert!(
         preview.archive_errors.is_empty(),
         "{:?}",

@@ -182,7 +182,7 @@ test("Archive suggestions are selected individually and listed on Review", async
 
   await app.press("id:wizard-archive-untick-all");
   expect(app.texts()).toContain("No folders selected for archiving");
-  await app.press("id:wizard-archive-tick-all");
+  await app.press("id:wizard-archive-tick-suggested");
   await app.press("id:subfolder-field-data");
   expect(app.shows("id:wizard-archive-Field-Data")).toBe(false);
   await app.press("id:subfolder-field-data");
@@ -197,6 +197,49 @@ test("Archive suggestions are selected individually and listed on Review", async
   expect(review).toContain("Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip.");
   expect(review).toContain("The original folder is moved to /Volumes/WorkSSD/FolderSync Archived Originals/Projects; delete it there when you no longer need it.");
   expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(false);
+});
+
+test("Archive bulk controls and manual choices survive back and resume", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:add-mapping-btn");
+  await pickDemoFolder(app);
+  await app.press("id:wizard-step-6");
+  await app.press("id:review-variant-upload");
+  await app.press("id:wizard-step-4");
+  const texts = () => app.texts().join("\n");
+  const active = "id:wizard-archive-Proposals";
+
+  expect(app.enabled(active)).toBe(true);
+  expect(app.enabled("id:wizard-archive-Empty")).toBe(false);
+  expect(texts()).toContain("2 folders will be uploaded as archives");
+  expect(texts()).not.toContain("Changed ");
+
+  await app.press("id:wizard-archive-tick-all");
+  expect(texts()).toContain("3 folders will be uploaded as archives");
+  expect(app.enabled("id:wizard-archive-Empty")).toBe(false);
+  await app.press("id:wizard-archive-untick-all");
+  expect(texts()).toContain("No folders selected for archiving");
+  await app.press(active);
+  expect(texts()).toContain("1 folder will be uploaded as archives");
+  expect(texts()).toContain("edit its files inside the .zip");
+  await app.press("id:wizard-archive-tick-suggested");
+  expect(texts()).toContain("3 folders will be uploaded as archives");
+
+  await app.press("id:wizard-step-6");
+  expect(texts()).toContain("Proposals.zip · your choice");
+  expect(texts()).toContain("Field-Data.zip");
+  expect(texts()).toContain("Reports.zip");
+  await app.press("id:wizard-step-4");
+  expect(texts()).toContain("3 folders will be uploaded as archives");
+  await app.press("id:wizard-save-draft-btn");
+  await app.press("id:continue-setup-projects");
+  await app.press("id:wizard-step-4");
+  expect(texts()).toContain("3 folders will be uploaded as archives");
+  await app.press("id:wizard-archive-untick-all");
+  await app.press("id:wizard-archive-tick-suggested");
+  expect(texts()).toContain("2 folders will be uploaded as archives");
+  await app.press("id:wizard-step-6");
+  expect(texts()).not.toContain("Proposals.zip");
 });
 
 test("Demo creates archives before first sync and lists the originals afterward", async () => {

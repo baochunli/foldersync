@@ -3,6 +3,7 @@
 use std::{fs::Metadata, io, time::UNIX_EPOCH};
 
 use chrono::{DateTime, Months};
+use sha2::{Digest, Sha256};
 
 use crate::policy::{ARCHIVE_MIN_AGE_MONTHS, ARCHIVE_MIN_FILES};
 
@@ -56,9 +57,9 @@ impl ArchiveFile {
     }
 }
 
-/// An immediate subfolder eligible for the wizard's archive suggestion.
+/// Included ordinary files and suggestion status for an immediate subfolder.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchiveSuggestion {
+pub struct ArchiveCandidate {
     /// Name of the immediate subfolder.
     pub name: String,
     /// Number of included files across the subfolder.
@@ -69,9 +70,35 @@ pub struct ArchiveSuggestion {
     pub last_changed_unix_secs: i64,
     /// Rough per-file upload overhead avoided, at 2.5 files per second.
     pub estimated_seconds_saved: u64,
+    /// Select by default when the included file count and age meet policy.
+    pub suggested: bool,
 }
 
-/// Returns a suggestion when the included file count and age meet policy.
+/// Builds an archive candidate and applies the count and age rule for default selection.
+pub fn archive_candidate(
+    name: String,
+    file_count: u64,
+    bytes: u64,
+    last_changed_unix_secs: i64,
+    now_unix_secs: i64,
+) -> ArchiveCandidate {
+    let cutoff = DateTime::from_timestamp(now_unix_secs, 0)
+        .and_then(|now| now.checked_sub_months(Months::new(ARCHIVE_MIN_AGE_MONTHS)));
+    ArchiveCandidate {
+        name,
+        file_count,
+        bytes,
+        last_changed_unix_secs,
+        estimated_seconds_saved: (u128::from(file_count) * 2 / 5) as u64,
+        suggested: file_count >= ARCHIVE_MIN_FILES
+            && cutoff.is_some_and(|cutoff| last_changed_unix_secs <= cutoff.timestamp()),
+    }
+}
+
+/// An immediate subfolder that meets the default suggestion rule.
+pub type ArchiveSuggestion = ArchiveCandidate;
+
+/// Returns a candidate if it meets the default count and age rule.
 pub fn archive_suggestion(
     name: String,
     file_count: u64,
@@ -79,17 +106,26 @@ pub fn archive_suggestion(
     last_changed_unix_secs: i64,
     now_unix_secs: i64,
 ) -> Option<ArchiveSuggestion> {
-    let cutoff = DateTime::from_timestamp(now_unix_secs, 0)?
-        .checked_sub_months(Months::new(ARCHIVE_MIN_AGE_MONTHS))?
-        .timestamp();
-    if file_count < ARCHIVE_MIN_FILES || last_changed_unix_secs > cutoff {
-        return None;
-    }
-    Some(ArchiveSuggestion {
+    let candidate = archive_candidate(
         name,
         file_count,
         bytes,
         last_changed_unix_secs,
-        estimated_seconds_saved: (u128::from(file_count) * 2 / 5) as u64,
-    })
+        now_unix_secs,
+    );
+    candidate.suggested.then_some(candidate)
+}
+
+/// Fingerprints a path-sorted archive input list and the size of the original.
+pub fn archive_input_fingerprint(files: &[ArchiveFile], original_bytes: u64) -> String {
+    let mut hash = Sha256::new();
+    hash.update(original_bytes.to_le_bytes());
+    for file in files {
+        hash.update((file.path.len() as u64).to_le_bytes());
+        hash.update(file.path.as_bytes());
+        hash.update(file.size.to_le_bytes());
+        hash.update(file.modified_secs.to_le_bytes());
+        hash.update(file.modified_nanos.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }

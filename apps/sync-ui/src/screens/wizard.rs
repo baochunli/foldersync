@@ -3,16 +3,22 @@
 
 use nsh_base::{
     button, checkbox, input, radio, radio_group, table, table_body, table_cell, table_head,
-    table_header, table_row,
+    table_header, table_row, tooltip,
 };
 use nsh_core::{SubmitBehavior, file_dialog::OpenDialog, prelude::*};
-use sync_core::{DEFAULT_EXCLUSIONS, DEFAULT_MAX_DELETE_PERCENT, SUGGESTED_EXCLUSIONS, VolumeKind};
-use sync_manager::{ArchiveState, FilterMigrationPhase, init::SuggestedFolderInventory};
+use sync_core::{
+    DEFAULT_EXCLUSIONS, DEFAULT_MAX_DELETE_PERCENT, SUGGESTED_EXCLUSIONS, VolumeKind,
+    archive::ArchiveCandidate, policy::ARCHIVE_MIN_FILES,
+};
+use sync_manager::{
+    ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase, init::SuggestedFolderInventory,
+};
 
 use crate::contract::{
-    AccountStatus, FilterMigrationProgress, FolderSize, IconKind, ReviewScenario, ScreenRoute,
-    Tone, UiCommand, UiSnapshot, WizardDraft, WizardStep, archive_percent, archive_progress_label,
-    format_bytes, format_count, format_duration, parse_wizard_patterns,
+    AccountStatus, ArchiveBulkAction, FilterMigrationProgress, FolderSize, IconKind,
+    ReviewScenario, ScreenRoute, Tone, UiCommand, UiSnapshot, WizardDraft, WizardStep,
+    archive_percent, archive_progress_label, format_bytes, format_count, format_duration,
+    parse_wizard_patterns,
 };
 use crate::screens::AppController;
 use crate::theme::{
@@ -351,7 +357,9 @@ fn render_filter_change(
                         } else {
                             "I’ve reviewed the changes and want to start a new first sync."
                         })
-                        .text_color(p.fg),
+                        .text_color(p.fg)
+                        .flex_1()
+                        .min_w(px(0.0)),
                     ),
             );
         }
@@ -1304,7 +1312,10 @@ fn render_suggestions(ctrl: AppController, draft: &WizardDraft) -> View {
         .child(suggestion_checkbox(all, selected > 0 && !all)
             .test_id("wizard-suggestions-checkbox")
             .on_change(move |_: &bool| c_all.send(UiCommand::WizardSetAllSuggestions(!all)))
-            .child(section_label("Left out of Google Drive: build and cache folders")))
+            .child(
+                view().flex_1().min_w(px(0.0))
+                    .child(section_label("Left out of Google Drive: build and cache folders")),
+            ))
         .child(text("FolderSync suggests leaving these out. They are rebuilt by your tools and would slow the first sync.")
             .text_size(px(S_SMALL)).text_color(p.muted));
     for suggestion in SUGGESTED_EXCLUSIONS {
@@ -1356,6 +1367,8 @@ fn suggestion_checkbox(checked: bool, mixed: bool) -> nsh_base::CheckboxElement 
     checkbox()
         .checked(checked)
         .indeterminate(mixed)
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .items_start()
         .gap(px(8.0))
@@ -1407,14 +1420,17 @@ fn render_step_subfolders(
         };
         let label_text = format!("{chevron}{}", node.name);
 
-        let item = (node.depth == 1 && node.included)
-            .then(|| {
-                draft
-                    .archive_suggestions
-                    .iter()
-                    .find(|item| item.name == node.name)
-            })
-            .flatten();
+        let show_archive = node.depth == 1 && node.included && !draft.changing_subfolders;
+        let item = if show_archive && draft.review_scenario == ReviewScenario::LocalToCloud {
+            draft
+                .archive_candidates
+                .iter()
+                .find(|item| item.name == node.name)
+        } else {
+            None
+        };
+        let checked =
+            item.is_some_and(|item| draft.archive_origin(item) != ArchiveChoiceOrigin::Declined);
         body = body.child(
             table_row()
                 .w_full()
@@ -1445,6 +1461,8 @@ fn render_step_subfolders(
                                     } else {
                                         node.included
                                     })
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
@@ -1455,6 +1473,7 @@ fn render_step_subfolders(
                                         move |s| {
                                             s.w(px(16.0))
                                                 .h(px(16.0))
+                                                .flex_none()
                                                 .rounded(px(4.0))
                                                 .border_1()
                                                 .border_color(if inc {
@@ -1480,23 +1499,23 @@ fn render_step_subfolders(
                                             .flex_row()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .flex_1()
                                             .min_w(px(0.0))
                                             .child(
                                                 text(label_text)
+                                                    .flex_1()
                                                     .min_w(px(0.0))
                                                     .truncate()
                                                     .text_color(p.fg),
                                             )
-                                            .child(
-                                                if item.is_some_and(|item| {
-                                                    !draft.declined_archives.contains(&item.name)
-                                                }) {
-                                                    icon(IconKind::Archive, 14.0, p.primary)
-                                                        .into_element()
-                                                } else {
-                                                    view().into_element()
-                                                },
-                                            )
+                                            .child(if checked {
+                                                view()
+                                                    .flex_none()
+                                                    .child(icon(IconKind::Archive, 14.0, p.primary))
+                                                    .into_element()
+                                            } else {
+                                                view().into_element()
+                                            })
                                             .child(if !node.included {
                                                 text(if draft.changing_subfolders {
                                                     "· excluded"
@@ -1505,6 +1524,7 @@ fn render_step_subfolders(
                                                 })
                                                 .text_size(px(S_CAPTION))
                                                 .text_color(p.muted)
+                                                .flex_none()
                                                 .into_element()
                                             } else {
                                                 view().into_element()
@@ -1513,7 +1533,7 @@ fn render_step_subfolders(
                             ),
                         )
                         .child(
-                            table_cell().w(px(80.0)).items_end().child(
+                            table_cell().w(px(80.0)).flex_none().items_end().child(
                                 text(node.size_label.clone())
                                     .text_size(px(S_COMPACT))
                                     .text_color(p.fg)
@@ -1521,48 +1541,57 @@ fn render_step_subfolders(
                             ),
                         ),
                 )
-                .child(if let Some(item) = item {
-                    archive_choice(
+                .when(show_archive, |row| {
+                    row.child(archive_choice(
                         ctrl.clone(),
+                        &node.name,
                         item,
-                        !draft.declined_archives.contains(&item.name),
-                    )
-                    .into_element()
-                } else {
-                    view().into_element()
+                        checked,
+                        draft.review_scenario,
+                    ))
                 }),
         );
     }
 
-    let mut tree_card = card().flex_1().min_w(px(0.0)).p(px(6.0)).child(
-        table()
-            .accessibility_label(format!("Subfolders of {}", draft.selected_folder))
-            .w_full()
-            .child(
-                table_header().child(
-                    table_row()
-                        .w_full()
-                        .justify_between()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .child(table_head().flex_1().child(section_label("Subfolder")))
-                        .child(
-                            table_head()
-                                .w(px(80.0))
-                                .items_end()
-                                .child(section_label("Size")),
-                        ),
-                ),
-            )
-            .child(body),
-    );
+    let mut tree_card = card()
+        .test_id("wizard-subfolder-tree")
+        .flex_1()
+        .min_w(px(0.0))
+        .p(px(6.0))
+        .child(
+            table()
+                .accessibility_label(format!("Subfolders of {}", draft.selected_folder))
+                .w_full()
+                .child(
+                    table_header().child(
+                        table_row()
+                            .w_full()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .child(
+                                table_head()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(section_label("Subfolder")),
+                            )
+                            .child(
+                                table_head()
+                                    .w(px(80.0))
+                                    .flex_none()
+                                    .items_end()
+                                    .child(section_label("Size")),
+                            ),
+                    ),
+                )
+                .child(body),
+        );
 
-    let eligible_archives = draft
-        .archive_suggestions
-        .iter()
-        .filter(|item| draft.archive_folder_included(&item.name))
-        .count();
-    if eligible_archives > 0 {
+    let available = draft.available_archives().count();
+    if available > 0 {
+        let has_unticked_suggestion = draft.available_archives().any(|item| {
+            item.suggested && draft.archive_origin(item) == ArchiveChoiceOrigin::Declined
+        });
         let (count, saved) = draft
             .selected_archives()
             .fold((0, 0u64), |(count, seconds), item| {
@@ -1584,29 +1613,49 @@ fn render_step_subfolders(
                 archive_time_saved(saved)
             )
         };
-        let c_all = ctrl.clone();
-        let c_none = ctrl.clone();
+        let mut controls = view().flex_row().flex_wrap().gap(px(8.0));
+        for (label, id, action, enabled) in [
+            (
+                "Tick all",
+                "wizard-archive-tick-all",
+                ArchiveBulkAction::TickAll,
+                count < available,
+            ),
+            (
+                "Tick all suggested",
+                "wizard-archive-tick-suggested",
+                ArchiveBulkAction::TickSuggested,
+                has_unticked_suggestion,
+            ),
+            (
+                "Untick all",
+                "wizard-archive-untick-all",
+                ArchiveBulkAction::UntickAll,
+                count > 0,
+            ),
+        ] {
+            let ctrl = ctrl.clone();
+            controls = controls.child(
+                link_button(label, S_SMALL, move || {
+                    ctrl.send(UiCommand::WizardSetAllArchives(action))
+                })
+                .flex_none()
+                .disabled(!enabled)
+                .test_id(id),
+            );
+        }
         tree_card = tree_card.child(
             view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(6.0))
                 .p(px(6.0))
-                .child(text(summary).text_size(px(S_SMALL)).text_color(p.muted))
                 .child(
-                    link_button("Tick all", S_SMALL, move || {
-                        c_all.send(UiCommand::WizardSetAllArchives(true))
-                    })
-                    .disabled(count == eligible_archives)
-                    .test_id("wizard-archive-tick-all"),
+                    text(summary)
+                        .test_id("wizard-archive-summary")
+                        .text_size(px(S_SMALL))
+                        .text_color(p.muted),
                 )
-                .child(
-                    link_button("Untick all", S_SMALL, move || {
-                        c_none.send(UiCommand::WizardSetAllArchives(false))
-                    })
-                    .disabled(count == 0)
-                    .test_id("wizard-archive-untick-all"),
-                ),
+                .child(controls),
         );
     }
 
@@ -1636,10 +1685,12 @@ fn render_step_subfolders(
     let size_headline = match total_opt {
         Some(total_gb) => view()
             .flex_row()
+            .flex_wrap()
             .items_baseline()
             .gap(px(6.0))
             .child(
                 text(format!("{included_gb:.1} GB"))
+                    .flex_none()
                     .text_size(px(S_QUESTION))
                     .font_weight(W_STRONG)
                     .text_color(p.fg)
@@ -1647,11 +1698,12 @@ fn render_step_subfolders(
             )
             .child(
                 text(format!("of {total_gb:.1} GB"))
+                    .flex_none()
                     .text_size(px(S_COMPACT))
                     .text_color(p.muted)
                     .tabular_nums(),
             ),
-        None => view().flex_row().child(
+        None => view().child(
             text("Size measuring…")
                 .text_size(px(S_CARD_TITLE))
                 .font_weight(W_TITLE)
@@ -1659,6 +1711,7 @@ fn render_step_subfolders(
         ),
     };
     let mut side_card = card()
+        .test_id("wizard-subfolder-options")
         .w(px(276.0))
         .flex_none()
         .child(card_title(if draft.changing_subfolders {
@@ -1672,11 +1725,12 @@ fn render_step_subfolders(
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(
                     text("macOS metadata and temporary files")
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(S_SMALL))
                         .text_color(p.fg),
                 )
@@ -1690,6 +1744,7 @@ fn render_step_subfolders(
                         S_SMALL,
                         move || c_toggle_def.send(UiCommand::WizardToggleDefaultExclusions),
                     )
+                    .flex_none()
                     .test_id("wizard-default-exclusions-toggle"),
                 ),
         );
@@ -1910,36 +1965,85 @@ fn render_step_subfolders(
 
 fn archive_choice(
     ctrl: AppController,
-    item: &sync_core::archive::ArchiveSuggestion,
+    name: &str,
+    item: Option<&ArchiveCandidate>,
     checked: bool,
-) -> nsh_base::CheckboxElement {
+    scenario: ReviewScenario,
+) -> View {
     let p = Palette::current();
-    let folder = item.name.clone();
-    let last_change = chrono::DateTime::from_timestamp(item.last_changed_unix_secs, 0)
-        .map(|date| date.format("%b %-d, %Y").to_string())
-        .unwrap_or_else(|| "unknown".to_owned());
-    let details = format!(
-        "{} · Last change {last_change} · saves {}",
-        archive_file_summary(item.file_count, item.bytes),
-        archive_time_saved(item.estimated_seconds_saved)
-    );
-    suggestion_checkbox(checked, false)
-        .test_id(&format!("wizard-archive-{}", item.name))
-        .accessibility_label(format!("Upload {} as one archive", item.name))
-        .on_change(move |_: &bool| ctrl.send(UiCommand::WizardToggleArchive(folder.clone())))
+    let folder = name.to_owned();
+    let disabled_reason = if item.is_some() {
+        None
+    } else if scenario == ReviewScenario::LocalToCloud || scenario == ReviewScenario::BothEmpty {
+        Some("This folder has no files to archive after exclusions.")
+    } else {
+        Some("Archiving requires a first upload to an empty Google Drive folder.")
+    };
+    let mut label = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(2.0))
         .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text("Upload as one archive")
-                        .text_size(px(S_SMALL))
-                        .text_color(p.fg),
-                )
-                .child(text(details).text_size(px(S_TINY)).text_color(p.muted)),
+            text("Upload as one archive")
+                .text_size(px(S_SMALL))
+                .text_color(if disabled_reason.is_some() {
+                    p.muted
+                } else {
+                    p.fg
+                }),
+        );
+    if let Some(item) = item {
+        let last_change = chrono::DateTime::from_timestamp(item.last_changed_unix_secs, 0)
+            .map(|date| date.format("%b %-d, %Y").to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let size = archive_file_summary(item.file_count, item.bytes);
+        let details = if item.suggested {
+            format!(
+                "{size} · Last change {last_change} · saves {}",
+                archive_time_saved(item.estimated_seconds_saved)
+            )
+        } else if !checked {
+            size
+        } else if item.file_count < ARCHIVE_MIN_FILES {
+            format!("{size} · little time saved")
+        } else {
+            format!(
+                "{size} · Changed {last_change}. After archiving, edit its files inside the .zip."
+            )
+        };
+        label = label.child(text(details).text_size(px(S_TINY)).text_color(p.muted));
+    }
+    view()
+        .min_w(px(0.0))
+        .child(
+            suggestion_checkbox(checked, false)
+                .test_id(&format!("wizard-archive-{name}"))
+                .accessibility_label(format!("Upload {name} as one archive"))
+                .when_some(disabled_reason, |checkbox, reason| {
+                    checkbox
+                        .disabled(true)
+                        .accessibility_label(format!("Upload {name} as one archive. {reason}"))
+                })
+                .on_change(move |_: &bool| {
+                    ctrl.send(UiCommand::WizardToggleArchive(folder.clone()))
+                })
+                .child(label),
         )
+        .when_some(disabled_reason, |view, reason| {
+            view.tooltip(
+                tooltip().child(
+                    nsh_core::element::view()
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.border)
+                        .rounded(px(6.0))
+                        .p(px(6.0))
+                        .max_w(px(240.0))
+                        .child(text(reason).text_size(px(S_CAPTION)).text_color(p.fg)),
+                ),
+            )
+        })
 }
 
 fn archive_time_saved(seconds: u64) -> String {
@@ -2312,7 +2416,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
         "FolderSync creates a new access marker file in both folders so future runs confirm both sides before syncing."
     };
 
-    let details = view().flex_col().gap(px(KV_ROW_GAP))
+    let details = view().test_id("wizard-review-details").flex_col().gap(px(KV_ROW_GAP))
         .child(kv_row(
             "Recovery locations",
             view()
@@ -2323,8 +2427,8 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(mono_text(draft.local_recovery_path.clone(), S_CAPTION, p.fg))
-                        .child(text("·").text_size(px(S_SMALL)).text_color(p.muted))
+                        .child(mono_text(draft.local_recovery_path.clone(), S_CAPTION, p.fg).flex_1().min_w(px(0.0)))
+                        .child(text("·").flex_none().text_size(px(S_SMALL)).text_color(p.muted))
                         .child(link_button("Reveal", S_SMALL, move || {
                             c_rec_rev.send(UiCommand::RevealPath(rec_local.clone()));
                         })),
@@ -2334,8 +2438,8 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(mono_text(draft.cloud_recovery_path.clone(), S_CAPTION, p.fg))
-                        .child(text("·").text_size(px(S_SMALL)).text_color(p.muted))
+                        .child(mono_text(draft.cloud_recovery_path.clone(), S_CAPTION, p.fg).flex_1().min_w(px(0.0)))
+                        .child(text("·").flex_none().text_size(px(S_SMALL)).text_color(p.muted))
                         .child(link_button("Open", S_SMALL, move || {
                             c_rec_open.send(UiCommand::OpenCloudUrl(rec_cloud.clone()));
                         })),
@@ -2345,6 +2449,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
         .child(kv_row(
             "Not synced",
             text(not_synced_text)
+                .test_id("wizard-review-not-synced")
                 .text_color(p.fg)
                 .into_element(),
         ))
@@ -2428,7 +2533,12 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
             )
         });
         for item in draft.selected_archives() {
-            archives = archives.child(text(format!("{}.zip", item.name)).text_color(p.fg));
+            let choice = if item.suggested {
+                ""
+            } else {
+                " · your choice"
+            };
+            archives = archives.child(text(format!("{}.zip{choice}", item.name)).text_color(p.fg));
         }
         archives = archives.child(text(archive_file_summary(files, bytes)).text_color(p.fg));
         if let Some(holding) = &draft.archive_holding_folder {
@@ -3113,6 +3223,7 @@ fn check_row(icon_kind: IconKind, tint: AdaptiveColor, message: &str) -> View {
         .child(
             text(message.to_owned())
                 .flex_1()
+                .min_w(px(0.0))
                 .text_size(px(S_COMPACT))
                 .text_color(p.fg),
         )
@@ -3128,6 +3239,7 @@ fn bullet(line: &str) -> View {
         .child(
             text(line.to_owned())
                 .flex_1()
+                .min_w(px(0.0))
                 .text_size(px(S_SMALL))
                 .text_color(p.fg),
         )
@@ -3135,7 +3247,131 @@ fn bullet(line: &str) -> View {
 
 #[cfg(test)]
 mod tests {
-    use super::archive_time_saved;
+    use super::*;
+
+    #[component]
+    fn SubfolderLayoutFixture() -> impl IntoElement {
+        use crate::{
+            demo::DemoSource,
+            theme::{PAGE_SIDE_PADDING, SIDEBAR_WIDTH},
+        };
+        use std::rc::Rc;
+
+        let demo = Rc::new(DemoSource::default());
+        demo.dispatch(UiCommand::WizardSetLocalPath(
+            "/Volumes/WorkSSD/Projects".to_owned(),
+        ));
+        let suggestions = demo.snapshot().wizard.suggested_folders;
+        demo.dispatch(UiCommand::WizardSetReviewScenario(
+            ReviewScenario::LocalToCloud,
+        ));
+        demo.dispatch(UiCommand::WizardSetStep(WizardStep::Subfolders));
+        let ctrl = AppController::new_demo(demo);
+        let mut draft = ctrl.snapshot.get_untracked().wizard;
+        draft.suggested_folders.extend(suggestions);
+        draft
+            .custom_patterns
+            .push(format!("*{}.cache", "long-".repeat(60)));
+
+        view()
+            .w_full()
+            .pl(px(SIDEBAR_WIDTH + PAGE_SIDE_PADDING))
+            .pr(px(PAGE_SIDE_PADDING))
+            .child(render_step_subfolders(
+                ctrl.clone(),
+                &draft,
+                signal(String::new()),
+                signal(None),
+            ))
+            .child(render_step_review(ctrl, &draft, false))
+    }
+
+    #[test]
+    fn subfolder_cards_keep_content_inside_at_supported_widths() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        for (width, height) in [(860.0, 580.0), (1024.0, 700.0), (1280.0, 760.0)] {
+            let mut config = EngineConfig::new(Root::of::<SubfolderLayoutFixture>());
+            config.viewport = size(px(width), px(height));
+            #[cfg(target_os = "macos")]
+            let mut app = Headless::start_with_text_engine(
+                config,
+                nsh_platform_macos::CoreTextEngine::default,
+            )
+            .unwrap();
+            #[cfg(not(target_os = "macos"))]
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let nodes = app.screen().layout_nodes();
+            let node = |id: &str| {
+                nodes
+                    .iter()
+                    .find(|n| n.test_id.as_deref() == Some(id))
+                    .unwrap_or_else(|| panic!("missing {id} at {width} × {height}"))
+            };
+            let side = node("wizard-subfolder-options");
+            let tree = node("wizard-subfolder-tree");
+            let fits = |card: &nsh_testing::LayoutNode, child: &nsh_testing::LayoutNode| {
+                let margin = 0.5;
+                let c = card.bounds;
+                let b = child.bounds;
+                assert!(
+                    b.origin.x.0 >= c.origin.x.0 - margin
+                        && b.origin.x.0 + b.size.width.0 <= c.origin.x.0 + c.size.width.0 + margin
+                        && b.origin.y.0 >= c.origin.y.0 - margin
+                        && b.origin.y.0 + b.size.height.0
+                            <= c.origin.y.0 + c.size.height.0 + margin,
+                    "{width} × {height}: {:?} {:?} spills outside {:?} {:?} ({:?})",
+                    child.test_id,
+                    b,
+                    card.test_id,
+                    c,
+                    child.text,
+                );
+            };
+            for prefix in [
+                "Left out of Google Drive:",
+                "FolderSync suggests leaving these out.",
+            ] {
+                let child = nodes
+                    .iter()
+                    .find(|n| {
+                        n.text
+                            .as_ref()
+                            .is_some_and(|text| text.text.text.starts_with(prefix))
+                    })
+                    .unwrap_or_else(|| panic!("missing {prefix} at {width} × {height}"));
+                fits(side, child);
+            }
+            fits(side, node("wizard-suggestions-checkbox"));
+            for pattern in ["build/**", "Pods/**", ".venv/**"] {
+                fits(side, node(&format!("wizard-suggestion-{pattern}")));
+            }
+            fits(side, node("wizard-pattern-input"));
+            fits(side, node("wizard-add-pattern-btn"));
+            for child in &nodes {
+                if let Some(id) = child.test_id.as_deref() {
+                    if id.starts_with("wizard-suggestion-")
+                        || id.starts_with("pattern-row-")
+                        || id.starts_with("remove-pattern-")
+                    {
+                        fits(side, child);
+                    }
+                    if id.starts_with("wizard-archive-") {
+                        fits(tree, child);
+                    }
+                }
+            }
+            fits(tree, node("wizard-archive-Field-Data"));
+            fits(tree, node("wizard-archive-summary"));
+            fits(
+                node("wizard-review-details"),
+                node("wizard-review-not-synced"),
+            );
+        }
+    }
 
     #[test]
     fn archive_time_saved_omits_zero_minutes() {

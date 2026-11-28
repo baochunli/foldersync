@@ -348,13 +348,14 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
 
     let mut subfolders_card = card()
         .flex_1()
+        .min_w(px(0.0))
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(IconKind::Folder, 16.0, p.muted))
-                .child(card_title("Included subfolders")),
+                .child(card_title("Included subfolders").flex_1().min_w(px(0.0))),
         )
         .child(
             text(if snap.is_demo_mode {
@@ -381,14 +382,18 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
         subfolders_card = subfolders_card.child(
             view()
                 .flex_row()
-                .flex_wrap()
                 .gap(px(4.0))
                 .child(
                     text("Not synced:")
+                        .flex_none()
                         .text_size(px(S_SMALL))
                         .text_color(p.muted),
                 )
-                .child(mono_text(excluded_list, S_CAPTION, p.muted)),
+                .child(
+                    mono_text(excluded_list, S_CAPTION, p.muted)
+                        .flex_1()
+                        .min_w(px(0.0)),
+                ),
         );
     } else {
         subfolders_card = subfolders_card.child(
