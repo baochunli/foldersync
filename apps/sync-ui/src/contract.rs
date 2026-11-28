@@ -7,14 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use sync_core::archive::ArchiveSuggestion;
+use sync_core::archive::ArchiveCandidate;
 use sync_core::{
     AccountId, AvailableAction, CloudCollection, DEFAULT_EXCLUSIONS, Execution, Intent,
     LastRunSummary, MappingId, MappingState, Readiness, RunId, SUGGESTED_EXCLUSIONS,
     VolumeIdentity, VolumeKind, available_actions, status_text,
 };
 use sync_manager::{
-    ArchiveStatus, ExclusionMatch, FilterMigrationPhase, init::SuggestedFolderInventory,
+    ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveStatus, ExclusionMatch,
+    FilterMigrationPhase, init::SuggestedFolderInventory,
 };
 
 use sync_manager::StoppedFirstSync;
@@ -1473,8 +1474,9 @@ pub struct WizardDraft {
     pub volume_total_gb: u64,
     pub location_checks: Vec<LocationCheck>,
     pub subfolders: Vec<SubfolderNode>,
-    pub archive_suggestions: Vec<ArchiveSuggestion>,
-    pub declined_archives: BTreeSet<String>,
+    pub archive_candidates: Vec<ArchiveCandidate>,
+    pub archive_choices: ArchiveChoices,
+    pub checked_archives: ArchiveChoices,
     pub archive_holding_folder: Option<PathBuf>,
     pub archive_errors: Vec<String>,
     pub custom_patterns: Vec<String>,
@@ -1550,34 +1552,68 @@ impl WizardDraft {
         }
     }
 
-    pub(crate) fn selected_archives(&self) -> impl Iterator<Item = &ArchiveSuggestion> {
-        self.archive_suggestions.iter().filter(|item| {
-            self.archive_folder_included(&item.name) && !self.declined_archives.contains(&item.name)
+    pub(crate) fn available_archives(&self) -> impl Iterator<Item = &ArchiveCandidate> {
+        self.archive_candidates.iter().filter(|item| {
+            self.review_scenario == ReviewScenario::LocalToCloud
+                && !self.changing_subfolders
+                && self.archive_folder_included(&item.name)
         })
     }
 
-    pub(crate) fn selected_archive_names(&self) -> BTreeSet<String> {
+    pub(crate) fn archive_origin(&self, item: &ArchiveCandidate) -> ArchiveChoiceOrigin {
+        self.archive_choices
+            .get(&item.name)
+            .map(|choice| choice.origin)
+            .unwrap_or(if item.suggested {
+                ArchiveChoiceOrigin::Suggested
+            } else {
+                ArchiveChoiceOrigin::Declined
+            })
+    }
+
+    pub(crate) fn selected_archives(&self) -> impl Iterator<Item = &ArchiveCandidate> {
+        self.available_archives()
+            .filter(|item| self.archive_origin(item) != ArchiveChoiceOrigin::Declined)
+    }
+
+    pub(crate) fn selected_archive_choices(&self) -> ArchiveChoices {
         self.selected_archives()
-            .map(|item| item.name.clone())
+            .map(|item| {
+                (
+                    item.name.clone(),
+                    ArchiveChoice::new(self.archive_origin(item)),
+                )
+            })
             .collect()
     }
 
-    pub(crate) fn archive_folder_included(&self, name: &str) -> bool {
+    fn archive_folder_included(&self, name: &str) -> bool {
         self.subfolders
             .iter()
             .any(|node| node.depth == 1 && node.name == name && node.included)
     }
 
-    pub(crate) fn set_all_archives(&mut self, selected: bool) {
-        if self.changing_subfolders || self.step != WizardStep::Subfolders {
+    pub(crate) fn set_all_archives(&mut self, action: ArchiveBulkAction) {
+        if self.step != WizardStep::Subfolders {
             return;
         }
-        for item in &self.archive_suggestions {
-            if self.archive_folder_included(&item.name) {
-                if selected {
-                    self.declined_archives.remove(&item.name);
-                } else {
-                    self.declined_archives.insert(item.name.clone());
+        let affected: Vec<_> = self
+            .available_archives()
+            .filter(|item| action != ArchiveBulkAction::TickSuggested || item.suggested)
+            .map(|item| item.name.clone())
+            .collect();
+        for name in affected {
+            match action {
+                ArchiveBulkAction::TickSuggested => {
+                    self.archive_choices.remove(&name);
+                }
+                ArchiveBulkAction::TickAll => {
+                    self.archive_choices
+                        .insert(name, ArchiveChoice::new(ArchiveChoiceOrigin::UserChosen));
+                }
+                ArchiveBulkAction::UntickAll => {
+                    self.archive_choices
+                        .insert(name, ArchiveChoice::new(ArchiveChoiceOrigin::Declined));
                 }
             }
         }
@@ -1586,26 +1622,27 @@ impl WizardDraft {
     }
 
     pub(crate) fn toggle_archive(&mut self, folder: String) {
-        if self.changing_subfolders
-            || self.step != WizardStep::Subfolders
-            || !self.archive_folder_included(&folder)
-            || !self
-                .archive_suggestions
-                .iter()
-                .any(|item| item.name == folder)
-        {
+        if self.step != WizardStep::Subfolders {
             return;
         }
-        if !self.declined_archives.remove(&folder) {
-            self.declined_archives.insert(folder);
-        }
+        let Some(item) = self.available_archives().find(|item| item.name == folder) else {
+            return;
+        };
+        let origin = if self.archive_origin(item) == ArchiveChoiceOrigin::Declined {
+            ArchiveChoiceOrigin::UserChosen
+        } else {
+            ArchiveChoiceOrigin::Declined
+        };
+        self.archive_choices
+            .insert(folder, ArchiveChoice::new(origin));
         self.no_other_sync_confirmed = false;
         self.reviewed_fingerprint = None;
     }
 
     pub(crate) fn reset_archive_choices(&mut self) {
-        self.archive_suggestions.clear();
-        self.declined_archives.clear();
+        self.archive_candidates.clear();
+        self.archive_choices.clear();
+        self.checked_archives.clear();
         self.archive_holding_folder = None;
         self.archive_errors.clear();
     }
@@ -2015,6 +2052,14 @@ impl UiSnapshot {
     }
 }
 
+/// Archive selection actions for the included subfolders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveBulkAction {
+    TickAll,
+    TickSuggested,
+    UntickAll,
+}
+
 /// Commands sent from the UI to the manager (or demo source).
 /// Carry IDs and user intent only — never secrets or raw engine commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2101,7 +2146,7 @@ pub enum UiCommand {
     DemoFinishWizardCheck,
     WizardToggleSubfolder(String),
     WizardToggleArchive(String),
-    WizardSetAllArchives(bool),
+    WizardSetAllArchives(ArchiveBulkAction),
     WizardToggleDefaultExclusions,
     WizardAddPattern(String),
     WizardRemovePattern(String),

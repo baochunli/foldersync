@@ -40,15 +40,26 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    the source and that the folder selection still matches the original setup.
    If a check fails, preserve both folders and review the paths shown.
 
-## Archive finished folders during setup
+## Archive folders during setup
 
-Under **Choose what to include**, FolderSync suggests **Upload as one
-archive** beside an immediate subfolder with at least 100 included files and
-no included file modified in the past 12 months. The count applies your
-exclusions, including any suggested build and cache folders you keep
-excluded. Clear any archive suggestion you want to keep as ordinary files.
-**Review** shows the selected archives and where the originals will go.
-The .zip keeps the folder’s date.
+Before a first upload to an empty Drive folder, use **Upload as one archive**
+beside any included top-level subfolder with files. FolderSync checks the box
+by default for folders with at least 100 included files and no included file
+modified in the past 12 months. Other folders start unchecked. The count
+applies your exclusions, including build and cache folders. Folders with no
+included files have a disabled checkbox.
+
+**Tick all** checks every available archive. **Tick all suggested** checks
+the suggested archives and keeps your other choices. FolderSync checks those
+suggestions against the count and age rule again in **Review**. **Untick all**
+clears the included folders’ archive selections. Saving a draft keeps those
+choices. **Review** lists the selected archives, marks folders outside the
+suggestions as **your choice**, and shows where the originals will go. The ZIP
+keeps the folder’s date.
+
+Leave folders you edit often as ordinary files to keep syncing individual
+changes. Once a folder is archived, make future changes in the ZIP for them to
+sync. The original kept on the disk is a separate copy.
 
 When you start first sync, FolderSync checks that the disk has room to make
 and verify each ZIP while the original is still present. ZIPs contain the

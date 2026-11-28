@@ -124,11 +124,16 @@ and file count before choosing subfolder exclusions. FolderSync compares that
 estimate with free space on known volumes and checks the chosen destination
 again during setup. Review the first sync before starting it.
 
-The wizard can suggest ZIPs for finished subfolders with at least 100
-included files and no included file changed in the past 12 months. Review
-which originals will move into the same disk’s **FolderSync Archived
-Originals** folder. Other Macs receive the same verified ZIPs through
-ordinary two-way sync. [Using FolderSync](docs/household-guide.md)
+In **Choose what to include**, use **Left out of Google Drive: build and cache
+folders** to review the default build and cache exclusions. Before a first
+upload to an empty Drive folder, choose **Upload as one archive** for any
+included top-level subfolder with files. FolderSync preselects folders with
+at least 100 included files and no included file changed in the past 12 months.
+Use **Tick all**, **Tick all suggested**, or **Untick all** to change the selection.
+Leave folders you edit often as ordinary files to keep syncing individual
+changes. Review which originals will move to **FolderSync Archived Originals**
+on the same disk. Other Macs receive the same verified ZIPs through ordinary
+two-way sync. [Using FolderSync](docs/household-guide.md)
 
 ## Development
 

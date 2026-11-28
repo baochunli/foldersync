@@ -34,14 +34,15 @@ use sync_core::{
 };
 use sync_manager::{
     AccountError, AccountRecord, AccountService, AccountServiceConfig, AddDriveAccountRequest,
-    AddMappingCommand, ArchiveState, BisyncLauncher, CollectionCandidate, CommandOutcome,
-    ControlledShutdownOutcome, DarwinFinderNotifier, DriveAuthorization, FilterChangePreview,
-    FilterMigrationPhase, FinderActionDispatch, FinderNotifier, FolderSizeSnapshot,
-    FolderSizeStatus, ImportAccountRequest, InitializeCommand, ManagerConfig, ManagerError,
-    ManagerEvent, MappingStatusSnapshot, NoopFinderNotifier, OperationCanceller, OperationHandle,
-    PreflightPhase, PreparedDraft, PreparedFirstSync, RecoveryCopySide, RunRecord, SecretString,
-    SideClassification, SkippedCollection, StatusSnapshot, SyncManager, ValidatedFinderAction,
-    WizardInventoryCache, detect_volume_identity, inspect_local_endpoint_detailed,
+    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveState, BisyncLauncher,
+    CollectionCandidate, CommandOutcome, ControlledShutdownOutcome, DarwinFinderNotifier,
+    DriveAuthorization, FilterChangePreview, FilterMigrationPhase, FinderActionDispatch,
+    FinderNotifier, FolderSizeSnapshot, FolderSizeStatus, ImportAccountRequest, InitializeCommand,
+    ManagerConfig, ManagerError, ManagerEvent, MappingStatusSnapshot, NoopFinderNotifier,
+    OperationCanceller, OperationHandle, PreflightPhase, PreparedDraft, PreparedFirstSync,
+    RecoveryCopySide, RunRecord, SecretString, SideClassification, SkippedCollection,
+    StatusSnapshot, SyncManager, ValidatedFinderAction, WizardInventoryCache,
+    detect_volume_identity, inspect_local_endpoint_detailed,
 };
 
 use crate::{
@@ -2863,7 +2864,10 @@ fn wizard_review_fingerprint(wizard: &WizardDraft) -> String {
         wizard.cloud_file_count,
         wizard.local_total_bytes,
         wizard.cloud_total_bytes,
-        wizard.selected_archives().collect::<Vec<_>>(),
+        (
+            wizard.selected_archives().collect::<Vec<_>>(),
+            &wizard.checked_archives
+        ),
         wizard.archive_holding_folder,
     )
 }
@@ -2880,6 +2884,100 @@ fn wizard_review_fingerprint_changes_with_drive_ancestry() {
     let fingerprint = wizard_review_fingerprint(&wizard);
     wizard.drive_collection.as_mut().unwrap().ancestor_ids[1] = "replacement-data-id".to_owned();
     assert_ne!(wizard_review_fingerprint(&wizard), fingerprint);
+}
+
+#[cfg(test)]
+#[test]
+fn tick_suggested_rechecks_changed_folder_in_review() {
+    use crate::contract::ArchiveBulkAction;
+    use sync_core::LocalBinding;
+    use sync_manager::{MountedVolume, OsVolumeProbe, VolumeProbe};
+
+    struct ScratchVolume(PathBuf);
+
+    impl VolumeProbe for ScratchVolume {
+        fn probe(&self, path: &Path) -> std::io::Result<MountedVolume> {
+            let mut volume = OsVolumeProbe.probe(path)?;
+            volume.mount_path.clone_from(&self.0);
+            Ok(volume)
+        }
+
+        fn find(&self, _: &LocalBinding) -> std::io::Result<Option<MountedVolume>> {
+            Ok(None)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let local = root.join("local");
+    let remote = root.join("remote");
+    let finished = local.join("Finished");
+    fs::create_dir_all(&finished).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let old = fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+    for index in 0..100 {
+        let file = fs::File::create(finished.join(format!("{index}.txt"))).unwrap();
+        file.set_times(old).unwrap();
+    }
+
+    let mut config = ManagerConfig::with_state_dir(root.join("state"));
+    config.finder_heartbeat_interval = None;
+    let manager =
+        SyncManager::open_with_volume_probe(config, Arc::new(ScratchVolume(root.clone()))).unwrap();
+    manager
+        .register_local_fixture_account("fixture", "Local fixture")
+        .unwrap();
+    let mut command = AddMappingCommand::local_fixture(
+        "fixture",
+        "fixture",
+        "Data/Projects",
+        &local,
+        &remote,
+        root.join("local-recovery"),
+        root.join("remote-recovery"),
+    )
+    .unwrap();
+    command.local_binding.mount_path = root;
+    command.local_binding.relative_dir = "local".into();
+    let inventory = manager
+        .preflight_mapping_preview(&command, None)
+        .unwrap()
+        .local_inventory
+        .unwrap();
+
+    let mut wizard = default_real_wizard();
+    wizard.step = WizardStep::Subfolders;
+    wizard.review_scenario = ReviewScenario::LocalToCloud;
+    set_subfolder_inventory(&mut wizard, &inventory);
+    wizard.archive_candidates = inventory.archive_candidates;
+    wizard.set_all_archives(ArchiveBulkAction::UntickAll);
+    assert!(wizard.selected_archive_choices().is_empty());
+    wizard.set_all_archives(ArchiveBulkAction::TickSuggested);
+    let choices = wizard.selected_archive_choices();
+    let unchanged = manager
+        .preflight_mapping_preview_with_archives(&command, None, &choices)
+        .unwrap();
+    assert!(
+        unchanged.checked_archives.contains_key("Finished"),
+        "{:?}",
+        unchanged.archive_errors
+    );
+
+    fs::write(finished.join("0.txt"), b"recent edit").unwrap();
+    let changed = manager
+        .preflight_mapping_preview_with_archives(&command, None, &choices)
+        .unwrap();
+    assert!(
+        changed
+            .archive_errors
+            .iter()
+            .any(|error| error.contains("suggestion requirements")),
+        "Review accepted a changed automatic suggestion: {:?}",
+        changed.checked_archives
+    );
+    assert!(changed.checked_archives.is_empty());
+    manager.shutdown().unwrap();
 }
 
 fn record_mgr_result<T>(state: &mut WorkerState, res: Result<T, ManagerError>) {
@@ -3084,6 +3182,11 @@ fn load_mapping_into_wizard(
     };
     wizard.local_recovery_path = rec.local_recovery_root.to_string_lossy().into_owned();
     wizard.cloud_recovery_path = rec.cloud_recovery_path.clone();
+    wizard.archive_choices = rec
+        .archive_folders
+        .into_iter()
+        .map(|(name, choice)| (name, ArchiveChoice::new(choice.origin)))
+        .collect();
 
     let default_pats: BTreeSet<&str> = DEFAULT_EXCLUSIONS.iter().map(|d| d.pattern).collect();
     let mut restored_excluded_subs = BTreeSet::new();
@@ -3194,7 +3297,7 @@ fn prepare_checked_draft(
             })
         });
     }
-    Some(mgr.prepare_draft_mapping(cmd, control))
+    Some(mgr.prepare_draft_mapping(cmd, wizard.archive_choices.clone(), control))
 }
 
 fn commit_checked_draft(state: &mut WorkerState, prepared: Result<PreparedDraft, String>) -> bool {
@@ -3389,7 +3492,7 @@ fn start_wizard_check(state: &mut WorkerState) {
                                 Ok(cmd) => Some(wizard_check_result(
                                     mgr.prepare_first_sync_mapping(
                                         cmd,
-                                        checked.selected_archive_names(),
+                                        checked.checked_archives.clone(),
                                         &worker_control,
                                         &mut cache.lock().unwrap(),
                                     )
@@ -4021,16 +4124,20 @@ fn recompute_wizard_inventory(
     progress: &mut impl FnMut(PreflightPhase),
     cache: &mut WizardInventoryCache,
 ) -> Result<(), ManagerError> {
-    let prior_archives = wizard.selected_archive_names();
+    let prior_archives = if wizard.step == WizardStep::Review {
+        wizard.selected_archive_choices()
+    } else {
+        ArchiveChoices::new()
+    };
     recompute_inventory_with_archives(wizard, mgr, id, control, progress, &prior_archives, cache)?;
-    let selected = wizard.selected_archive_names();
+    let selected = wizard.selected_archive_choices();
     if wizard.step == WizardStep::Review
         && !selected.is_empty()
         && selected != prior_archives
         && control.check().is_ok()
     {
         recompute_inventory_with_archives(wizard, mgr, id, control, progress, &selected, cache)?;
-        if wizard.selected_archive_names() != selected {
+        if wizard.selected_archive_choices() != selected {
             wizard.archive_errors.push(
                 "Folder contents changed during the archive check. Review the selection again."
                     .to_owned(),
@@ -4046,7 +4153,7 @@ fn recompute_inventory_with_archives(
     id: &MappingId,
     control: &ProcessControl,
     progress: &mut impl FnMut(PreflightPhase),
-    archive_names: &BTreeSet<String>,
+    archive_choices: &ArchiveChoices,
     cache: &mut WizardInventoryCache,
 ) -> Result<(), ManagerError> {
     let mut loc_checks = Vec::new();
@@ -4056,6 +4163,7 @@ fn recompute_inventory_with_archives(
 
     wizard.location_check_pending = false;
     wizard.archive_errors.clear();
+    wizard.checked_archives.clear();
     wizard.archive_holding_folder = None;
 
     let volume_space = if trimmed_local.is_empty() {
@@ -4107,7 +4215,7 @@ fn recompute_inventory_with_archives(
         match mgr.preflight_mapping_preview_cached(
             &cmd,
             editing_id,
-            archive_names,
+            archive_choices,
             control,
             progress,
             cache,
@@ -4120,6 +4228,7 @@ fn recompute_inventory_with_archives(
                 }
                 layout_err = preview.layout_error;
                 wizard.archive_errors = preview.archive_errors;
+                wizard.checked_archives = preview.checked_archives;
                 wizard.archive_holding_folder = preview.archive_holding_folder;
                 local_inv_res = Some(preview.local_inventory);
                 remote_inv_res = Some(preview.remote_inventory);
@@ -4268,11 +4377,11 @@ fn recompute_inventory_with_archives(
     {
         set_subfolder_inventory(wizard, src_inv);
     }
-    wizard.archive_suggestions = if wizard.changing_subfolders {
+    wizard.archive_candidates = if wizard.changing_subfolders {
         Vec::new()
     } else {
         local_ok
-            .map(|inventory| inventory.archive_suggestions.clone())
+            .map(|inventory| inventory.archive_candidates.clone())
             .unwrap_or_default()
     };
 
@@ -5135,8 +5244,9 @@ fn default_real_wizard() -> WizardDraft {
         volume_total_gb: 1,
         location_checks: Vec::new(),
         subfolders: Vec::new(),
-        archive_suggestions: Vec::new(),
-        declined_archives: BTreeSet::new(),
+        archive_candidates: Vec::new(),
+        archive_choices: ArchiveChoices::new(),
+        checked_archives: ArchiveChoices::new(),
         archive_holding_folder: None,
         archive_errors: Vec::new(),
         custom_patterns: Vec::new(),

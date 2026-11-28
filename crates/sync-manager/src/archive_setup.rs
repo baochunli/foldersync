@@ -1,15 +1,16 @@
 //! Read-only archive planning for Review and the worker.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
+use serde::{Deserialize, Serialize};
 use sync_core::{
     CloudCollection,
-    archive::{ArchiveFile, archive_suggestion},
+    archive::{ArchiveFile, archive_input_fingerprint, archive_suggestion},
     validate_names,
 };
 
@@ -17,6 +18,34 @@ use crate::{
     RemoteEndpoint, accounts::LockedDrive, archive_transaction::check_archive_paths,
     error::ManagerError, init::archive_excluded, manager::drive_error,
 };
+
+/// The wizard's intent for a top-level folder. A confirmed selection also
+/// carries the fingerprint of the files that were checked for archiving.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveChoice {
+    pub origin: ArchiveChoiceOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveChoiceOrigin {
+    Suggested,
+    UserChosen,
+    Declined,
+}
+
+impl ArchiveChoice {
+    pub fn new(origin: ArchiveChoiceOrigin) -> Self {
+        Self {
+            origin,
+            fingerprint: None,
+        }
+    }
+}
+
+pub type ArchiveChoices = BTreeMap<String, ArchiveChoice>;
 
 pub(crate) fn collection_name(collection: &CloudCollection) -> &str {
     collection
@@ -205,18 +234,42 @@ pub(crate) fn archive_inputs(
     Ok(inputs)
 }
 
-pub(crate) fn still_eligible(folder: &str, inputs: &ArchiveInputs, now: i64) -> bool {
-    let latest = inputs.files.iter().map(|file| file.modified_secs).max();
-    latest.is_some_and(|latest| {
-        archive_suggestion(
+pub(crate) fn check_archive_inputs(
+    folder: &str,
+    inputs: &ArchiveInputs,
+    choice: &ArchiveChoice,
+    now: i64,
+) -> Result<String, ManagerError> {
+    let Some(latest) = inputs.files.iter().map(|file| file.modified_secs).max() else {
+        return Err(archive_rejected(format!(
+            "`{folder}` has no files to archive after exclusions."
+        )));
+    };
+    if choice.origin == ArchiveChoiceOrigin::Suggested
+        && archive_suggestion(
             folder.to_owned(),
             inputs.files.len() as u64,
             inputs.original_bytes,
             latest,
             now,
         )
-        .is_some()
-    })
+        .is_none()
+    {
+        return Err(archive_rejected(format!(
+            "`{folder}` no longer meets the archive suggestion requirements."
+        )));
+    }
+    let fingerprint = archive_input_fingerprint(&inputs.files, inputs.original_bytes);
+    if choice
+        .fingerprint
+        .as_ref()
+        .is_some_and(|reviewed| reviewed != &fingerprint)
+    {
+        return Err(archive_rejected(format!(
+            "`{folder}` changed since it was reviewed for archiving."
+        )));
+    }
+    Ok(fingerprint)
 }
 
 #[cfg(test)]

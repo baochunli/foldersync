@@ -24,6 +24,7 @@ pub use accounts::{
     DriveAuthorization, ImportAccountRequest, PasswordCommandFactory,
     RESERVED_LOCAL_FIXTURE_ACCOUNT_ID, SkippedCollection,
 };
+pub use archive_setup::{ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices};
 pub use archive_transaction::ArchivedOriginal;
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::ManagerError;

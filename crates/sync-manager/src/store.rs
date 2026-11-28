@@ -1,9 +1,6 @@
 //! Durable SQLite state store with forward-only `schema_migrations` and the §6 entities.
 
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use rclone_adapter::ProcessStartTime;
@@ -16,6 +13,7 @@ use sync_core::{
 };
 
 use crate::{
+    archive_setup::{ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices},
     error::ManagerError,
     platform::{ensure_private_dir, reject_symlinks_under_root, set_private_file_permissions},
 };
@@ -232,7 +230,7 @@ pub struct MappingRecord {
     pub active_generation_id: Option<GenerationId>,
     pub exclusions: Vec<String>,
     #[serde(default)]
-    pub archive_folders: BTreeSet<String>,
+    pub archive_folders: ArchiveChoices,
     pub max_delete_percent: u8,
     pub last_run_id: Option<RunId>,
     pub last_run_outcome: Option<RunOutcome>,
@@ -1044,9 +1042,22 @@ impl SqliteStateStore {
             .and_then(|s| serde_json::from_str::<RunOutcome>(s).ok());
 
         let archives_json: String = row.get(30)?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StoredArchiveChoices {
+            Current(ArchiveChoices),
+            Legacy(Vec<String>),
+        }
         let archive_folders = serde_json::from_str(&archives_json).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(30, rusqlite::types::Type::Text, Box::new(e))
         })?;
+        let archive_folders = match archive_folders {
+            StoredArchiveChoices::Current(choices) => choices,
+            StoredArchiveChoices::Legacy(names) => names
+                .into_iter()
+                .map(|name| (name, ArchiveChoice::new(ArchiveChoiceOrigin::Suggested)))
+                .collect(),
+        };
         Ok(MappingRecord {
             id: MappingId::new(row.get::<_, String>(0)?),
             device_id: DeviceId::new(row.get::<_, String>(1)?),
@@ -2018,7 +2029,7 @@ mod tests {
             state: MappingState::new(Readiness::Ready, Execution::Running, Intent::Enabled),
             active_generation_id: None,
             exclusions: vec![],
-            archive_folders: BTreeSet::new(),
+            archive_folders: ArchiveChoices::new(),
             max_delete_percent: 10,
             last_run_id: None,
             last_run_outcome: None,

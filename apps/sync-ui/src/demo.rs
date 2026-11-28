@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sync_core::archive::ArchiveSuggestion;
+use sync_core::archive::archive_candidate;
 use sync_core::{
     AccountId, Execution, Intent, LastRunSummary, MappingId, MappingState, ObservedEvent,
     PostRecoveryReadiness, Readiness, RunId, RunOutcome, UserAction, VolumeIdentity, VolumeKind,
     WallTime, apply_event, apply_user_action, available_actions,
 };
 use sync_manager::{
-    ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase,
+    ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase,
     init::SuggestedFolderInventory,
 };
 
@@ -38,6 +38,7 @@ const DEMO_BUILD_BYTES: u64 = 2_300_000_000;
 /// In-memory manager stand-in used only when demo mode is explicitly requested.
 pub struct DemoSource {
     snapshot: RefCell<UiSnapshot>,
+    saved_wizards: RefCell<BTreeMap<MappingId, WizardDraft>>,
     preview_wizard_check: Cell<bool>,
     next_event_id: RefCell<u64>,
     prior_account_status: RefCell<BTreeMap<AccountId, AccountStatus>>,
@@ -62,6 +63,7 @@ impl DemoSource {
         let snap = build_snapshot(preset);
         Self {
             snapshot: RefCell::new(snap),
+            saved_wizards: RefCell::new(BTreeMap::new()),
             preview_wizard_check: Cell::new(false),
             next_event_id: RefCell::new(100),
             prior_account_status: RefCell::new(BTreeMap::new()),
@@ -80,6 +82,7 @@ impl DemoSource {
         snap.status_notice = None;
         match cmd {
             UiCommand::DemoSetPreset(preset) => {
+                self.saved_wizards.borrow_mut().clear();
                 *snap = build_snapshot(preset);
                 self.prior_account_status.borrow_mut().clear();
             }
@@ -619,6 +622,7 @@ impl DemoSource {
             }
             UiCommand::ResolveFilterMigration { .. } => {}
             UiCommand::RemoveMapping(id) | UiCommand::DiscardDraft(id) => {
+                self.saved_wizards.borrow_mut().remove(&id);
                 if let Some(pos) = snap.mappings.iter().position(|m| m.id == id) {
                     let removed = snap.mappings.remove(pos);
                     snap.archives.retain(|entry| entry.mapping_id != removed.id);
@@ -658,7 +662,12 @@ impl DemoSource {
                 }
             }
             UiCommand::ResumeDraft(id) => {
-                if let Some(m) = snap.mapping(&id).cloned() {
+                if let Some(saved) = self.saved_wizards.borrow().get(&id) {
+                    snap.wizard = saved.clone();
+                    snap.wizard.step = WizardStep::Location;
+                    snap.wizard.no_other_sync_confirmed = false;
+                    recompute_wizard_checks(&mut snap);
+                } else if let Some(m) = snap.mapping(&id).cloned() {
                     load_mapping_into_wizard(&mut snap, &m, WizardStep::Location);
                 }
             }
@@ -1210,6 +1219,9 @@ impl DemoSource {
                 // #3: Persist an Unconfigured draft mapping into the list so it can be resumed later.
                 let id = upsert_wizard_mapping(&mut snap, MappingState::unconfigured());
                 snap.wizard.editing_mapping_id = Some(id.clone());
+                self.saved_wizards
+                    .borrow_mut()
+                    .insert(id, snap.wizard.clone());
                 let name = snap.wizard.selected_folder.clone();
                 self.push_event(
                     &mut snap,
@@ -1234,6 +1246,7 @@ impl DemoSource {
                             Intent::Enabled,
                         ),
                     );
+                    self.saved_wizards.borrow_mut().remove(&id);
                     let name = snap.wizard.selected_folder.clone();
                     let vol_name = snap.wizard.volume_name.clone();
                     let archives: Vec<_> =
@@ -1617,7 +1630,7 @@ fn advance_demo_first_sync(snap: &mut UiSnapshot, mapping: &MappingId) {
     let phase = if let Some(entry) = next
         && let Some(suggestion) = snap
             .wizard
-            .archive_suggestions
+            .archive_candidates
             .iter()
             .find(|item| item.name == entry.folder)
     {
@@ -2276,19 +2289,34 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
         &snap.volumes,
     );
     let draft = &mut snap.wizard;
-    draft.archive_suggestions.clear();
+    draft.archive_candidates.clear();
     draft.archive_holding_folder = None;
     if !draft.changing_subfolders && projects_upload {
-        draft.archive_suggestions = [
+        let now = chrono::Utc::now().timestamp();
+        if !draft.subfolders.iter().any(|node| node.id == "empty") {
+            draft.subfolders.push(SubfolderNode {
+                id: "empty".into(),
+                name: "Empty".into(),
+                depth: 1,
+                has_children: false,
+                size_gb: 0.0,
+                size_label: "0 B".into(),
+                included: true,
+            });
+        }
+        draft.archive_candidates = [
             (
                 "Field-Data",
                 4_000 + cache_files as u64,
                 9_800_000_000 + cache_bytes,
+                1_654_041_600,
             ),
-            ("Reports", 100, 3_300_000_000),
+            ("Reports", 100, 3_300_000_000, 1_654_041_600),
+            ("Proposals", 392, 1_100_000_000, now - 7 * 86_400),
+            ("Renders", 420, 4_400_000_000, now - 7 * 86_400),
         ]
         .into_iter()
-        .filter(|(folder, _, _)| {
+        .filter(|(folder, _, _, _)| {
             draft
                 .subfolders
                 .iter()
@@ -2303,12 +2331,8 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
                         && entry.state == ArchiveState::Complete
                 })
         })
-        .map(|(folder, file_count, bytes)| ArchiveSuggestion {
-            name: folder.to_owned(),
-            file_count,
-            bytes,
-            last_changed_unix_secs: 1_654_041_600,
-            estimated_seconds_saved: file_count * 2 / 5,
+        .map(|(folder, file_count, bytes, changed)| {
+            archive_candidate(folder.to_owned(), file_count, bytes, changed, now)
         })
         .collect();
         let volume_root = if draft.volume_kind == VolumeKind::Internal {
@@ -2590,8 +2614,9 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         volume_free_gb: 1400,
         volume_total_gb: 2000,
         subfolders: demo_subfolders_for_folder("Projects", Some(18.6)),
-        archive_suggestions: Vec::new(),
-        declined_archives: Default::default(),
+        archive_candidates: Vec::new(),
+        archive_choices: ArchiveChoices::new(),
+        checked_archives: ArchiveChoices::new(),
         archive_holding_folder: None,
         archive_errors: Vec::new(),
         custom_patterns: Vec::new(),

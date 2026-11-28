@@ -130,6 +130,15 @@ them to Git.
    Add custom patterns separated by spaces, commas, or new lines with **Add**
    or Return. While FolderSync checks a step, it shows what it is checking and
    pauses step navigation. **Check again** refreshes both folder listings.
+
+   Before a first upload to an empty Drive folder, you can choose **Upload as
+   one archive** beside any included top-level subfolder with files. Suggested
+   folders start checked. **Tick all** selects all available archives,
+   **Tick all suggested** adds the suggestions. FolderSync checks their file
+   count and age again in **Review**. **Untick all** clears the selection.
+   **Review** marks folders you chose outside the suggestions as **your choice**.
+   Leave active folders as ordinary files if you want individual edits to sync.
+   [Archiving folders](household-guide.md#archive-folders-during-setup)
 5. In **Recovery copies**, review both paths. The default local path is
    `FolderSyncRecovery/<local-folder-name>` in the mapped folder's parent.
    You can choose a different local recovery folder outside every synced
