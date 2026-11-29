@@ -1551,6 +1551,21 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             );
             true
         }
+        ManagerEvent::RunSkipped {
+            check,
+            mapping_name,
+        } => {
+            state.recent_runs_dirty = true;
+            push_ui_event(
+                state,
+                format!("{mapping_name} · {}", unchanged_check_label(&check)),
+                Some((
+                    "Open mapping".to_owned(),
+                    ScreenRoute::MappingDetail(check.mapping_id),
+                )),
+            );
+            true
+        }
         ManagerEvent::NameRenamesRecorded { mapping_id, .. } => {
             state.name_rename_history.remove(&mapping_id);
             true
@@ -4945,10 +4960,13 @@ fn project_ui_snapshot(
         state.recent_runs_cache.clear();
         for m in &mgr_snap.mappings {
             let runs = mgr
-                .list_recent_runs(&m.id, DEFAULT_RECENT_RUNS_FOR_UI)
+                .list_recent_run_history(&m.id, DEFAULT_RECENT_RUNS_FOR_UI)
                 .unwrap_or_default()
                 .into_iter()
-                .map(project_run_record)
+                .map(|entry| match entry {
+                    sync_manager::RunHistoryEntry::Engine(run) => project_run_record(*run),
+                    sync_manager::RunHistoryEntry::Skipped(check) => project_unchanged_check(check),
+                })
                 .collect();
             state.recent_runs_cache.insert(m.id.clone(), runs);
         }
@@ -5174,6 +5192,7 @@ fn project_ui_snapshot(
             volume_name: m.volume_name.clone(),
             state: mapping_state,
             last_run,
+            last_engine_run_id: m.last_run_id.clone(),
             last_completed_label: m
                 .last_run_completed_at
                 .as_deref()
@@ -5379,6 +5398,42 @@ fn build_volume_snapshot(
     }
 }
 
+fn unchanged_check_label(check: &sync_manager::SkippedCheck) -> String {
+    let baseline = format_short_timestamp(&check.last_full_check_at);
+    format!("Up to date — no changes since {baseline} (last full check {baseline})")
+}
+
+fn project_unchanged_check(check: sync_manager::SkippedCheck) -> RunRecordSnapshot {
+    let changes_label = unchanged_check_label(&check);
+    RunRecordSnapshot {
+        run_id: check.id,
+        can_inspect: false,
+        started_label: format_short_timestamp(&check.checked_at),
+        duration_label: "—".to_owned(),
+        result_label: "Checked".to_owned(),
+        result_tone: Tone::Ok,
+        result_icon: IconKind::Check,
+        changes_label,
+    }
+}
+
+#[test]
+fn unchanged_check_presents_the_full_check_time_without_engine_inspection() {
+    let check = sync_manager::SkippedCheck {
+        id: RunId::new("check-1"),
+        mapping_id: MappingId::new("mapped"),
+        checked_at: "2026-11-20T00:05:00Z".into(),
+        last_full_check_at: "2026-11-20T00:00:00Z".into(),
+    };
+    let baseline = format_short_timestamp(&check.last_full_check_at);
+    let row = project_unchanged_check(check);
+    assert_eq!(
+        row.changes_label,
+        format!("Up to date — no changes since {baseline} (last full check {baseline})")
+    );
+    assert!(!row.can_inspect);
+}
+
 fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Tone, IconKind) {
     match outcome {
         Some("success") => ("Completed", Tone::Ok, IconKind::Check),
@@ -5411,6 +5466,7 @@ fn project_run_record(r: RunRecord) -> RunRecordSnapshot {
     };
     RunRecordSnapshot {
         run_id: r.id,
+        can_inspect: true,
         started_label: format_short_timestamp(&r.started_at),
         duration_label: match r.finished_at.as_deref() {
             Some(fin) => format_duration_between(&r.started_at, fin),
@@ -5761,4 +5817,56 @@ fn empty_loading_snapshot() -> UiSnapshot {
         status_notice: None,
         action_error: None,
     }
+}
+
+#[test]
+fn skip_event_names_the_mapping_in_activity_and_opens_its_detail() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = ManagerSource::spawn(
+        ManagerSourceConfig {
+            state_dir: Some(temp.path().join("state")),
+            finder_notifier: None,
+            finder_heartbeat_interval: None,
+            finder_poll_interval: None,
+            ..ManagerSourceConfig::default()
+        },
+        Arc::new(crate::system_actions::RecordingSystemActions::new()),
+    );
+    let mapping_id = MappingId::new("fixture-mapping");
+    let check = sync_manager::SkippedCheck {
+        id: RunId::new("check-fixture"),
+        mapping_id: mapping_id.clone(),
+        checked_at: "2026-01-01T00:05:00Z".into(),
+        last_full_check_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let label = format!("Research · {}", unchanged_check_label(&check));
+    source.inbox.push_event(ManagerEvent::RunSkipped {
+        check,
+        mapping_name: "Research".into(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot = source.snapshot();
+        if let Some(event) = snapshot
+            .recent_events
+            .iter()
+            .find(|event| event.message == label)
+        {
+            assert_eq!(
+                event.link,
+                Some((
+                    "Open mapping".to_owned(),
+                    ScreenRoute::MappingDetail(mapping_id)
+                ))
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "skip Activity event missing: {:?}",
+            snapshot.recent_events
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    source.shutdown();
 }

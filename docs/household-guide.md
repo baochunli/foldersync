@@ -17,8 +17,8 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    Connect an external disk before selecting a folder on it. After choosing a
    local folder, wait for the disk and free-space checks before continuing.
 3. Under **Choose what to include**, clear the subfolders you want to skip.
-   **Left out of Google Drive: build and cache folders** shows the matches
-   with their folder count, file count, and size. Checked folders are left
+   **Suggested exclusions** shows matching Git, build, and cache folders with
+   their folder count, file count, and size. They start checked and are left
    out. Clear individual checkboxes or use the heading checkbox to change
    them all. You can change your choices when you resume a saved draft.
    In **Pattern (optional)**, separate custom exclusions with spaces, commas,
@@ -77,9 +77,9 @@ Before a first upload to an empty Drive folder, use **Upload as one archive**
 beside any included top-level subfolder with files. FolderSync checks the box
 by default for folders with at least 100 included files and no included file
 modified in the past 12 months. Other folders start unchecked. The count
-applies your exclusions, including build and cache folders. Folders with no
-included files have a disabled checkbox. Folders that contain pending name
-changes sync as ordinary files in this setup.
+applies your exclusions, including suggested Git, build, and cache folders.
+Folders with no included files have a disabled checkbox. Folders that contain
+pending name changes sync as ordinary files in this setup.
 
 **Tick all** checks every available archive. **Tick all suggested** checks
 the suggested archives and keeps your other choices. FolderSync checks those
@@ -98,8 +98,10 @@ sync. The original kept on the disk is a separate copy.
 
 When you start first sync, FolderSync checks that the disk has room to make
 and verify each ZIP while the original is still present. ZIPs contain the
-included files, including Git repository data within included folders. The
-complete original moves to the selected location. The default is
+included files. Git repository data is left out by default. Untick `.git/`
+under **Suggested exclusions** to include it. Standalone `.git` files used by
+worktrees and submodules stay included under this rule. The complete original
+moves to the selected location. The default is
 **FolderSync Archived Originals** on the same disk. The ZIP takes the
 original's place in the mapping and syncs as an ordinary file. First-sync
 progress shows ZIP creation before upload and then counts each ZIP as one file
@@ -128,9 +130,10 @@ delete in Finder. Open a ZIP to retrieve an included file.
   finish, and **Sync now** still works for eligible mappings. To hold one
   mapping, use its **Pause** button. Use **Resume scheduling** in the sidebar
   for the whole Mac, or **Resume** for a paused mapping.
-- In **Change subfolders…**, choose **Leave out build and cache folders**
-  or add your own patterns. Choose **Review changes** to see the matched Drive
-  file counts and sizes. After catch-up, FolderSync moves those Drive copies
+- In **Change subfolders…**, choose **Add suggested exclusions** or add your
+  own patterns. Saved exclusions stay in effect until you apply a change.
+  Choose **Review changes** to see the matched Drive file counts and sizes.
+  After catch-up, FolderSync moves those Drive copies
   into Recovery and leaves the copies on this Mac in place. Another Mac may
   move its copies into its own recovery folder on its next successful sync.
   Removing an exclusion from a mapping populated on both sides still requires

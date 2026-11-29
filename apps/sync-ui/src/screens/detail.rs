@@ -479,29 +479,27 @@ fn render_detail(
                             .text_color(p.muted)
                             .tabular_nums(),
                     ),
-                )
-                .child(
-                    table_cell()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .w(px(90.0))
-                        .items_end()
-                        .child(
-                            app_button(
-                                "Show run",
-                                BtnKind::Default,
-                                true,
-                                false,
-                                None,
-                                None,
-                                move || {
-                                    ctrl_show
-                                        .open_run_inspection(mid_show.clone(), rid_show.clone())
-                                },
-                            )
-                            .test_id(&btn_tid),
-                        ),
                 );
+        let mut action = table_cell()
+            .px(px(10.0))
+            .py(px(8.0))
+            .w(px(90.0))
+            .items_end();
+        if run.can_inspect {
+            action = action.child(
+                app_button(
+                    "Show run",
+                    BtnKind::Default,
+                    true,
+                    false,
+                    None,
+                    None,
+                    move || ctrl_show.open_run_inspection(mid_show.clone(), rid_show.clone()),
+                )
+                .test_id(&btn_tid),
+            );
+        }
+        row = row.child(action);
         if runs.peek().is_some() {
             row = row.border_b_1().border_color(p.hair);
         }

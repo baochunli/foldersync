@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,102 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import run_drive_qualification  # noqa: E402
+
+
+@unittest.skipUnless(sys.platform == "darwin", "packaging requires macOS tools")
+class PackagingIconTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "repo"
+        packaging = self.repo / "packaging"
+        self.default = packaging / "icon" / "FolderSync.icns"
+        self.default.parent.mkdir(parents=True)
+        self.default.write_text("built-in icon")
+        self.override = self.root / "override.icns"
+        self.override.write_text("custom icon")
+        self.build = packaging / "build-app.sh"
+        shutil.copyfile(common.REPO_ROOT / "packaging" / self.build.name, self.build)
+
+        rclone = self.repo / ".tools" / "rclone" / "test" / "rclone"
+        rclone.parent.mkdir(parents=True)
+        rclone.write_bytes(b"fake rclone")
+        rclone.chmod(0o755)
+        digest = hashlib.sha256(rclone.read_bytes()).hexdigest()
+        (packaging / "qualification-manifest.toml").write_text(
+            f'[nsh]\nversion = "0.6.1"\n[rclone]\nversion = "test"\n'
+            f'[rclone.osx-arm64]\narchive_sha256 = "{digest}"\nbinary_sha256 = "{digest}"\n'
+        )
+
+        # Stop after icon staging, before building or signing any app.
+        self.nsh = self.root / "nsh"
+        self.nsh.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ "$1" == --version ]]; then echo "nsh 0.6.1"; exit; fi\n'
+            'while [[ "$1" != --out ]]; do shift; done\n'
+            'cat "${2%/*}/AppIcon.icns"\nexit 42\n'
+        )
+        self.nsh.chmod(0o755)
+        # The selection tests use text fixtures. Actual ICNS decoding uses macOS iconutil.
+        iconutil = self.root / "iconutil"
+        iconutil.write_text("#!/bin/sh\nexit 0\n")
+        iconutil.chmod(0o755)
+        (self.root / "home").mkdir()
+        (self.root / "state").mkdir()
+
+    def package(self, *args: str, env_icon: str = "") -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(self.build), "--arch", "arm64", "--nsh-bin", str(self.nsh), *args],
+            env={
+                **os.environ,
+                "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                "HOME": str(self.root / "home"),
+                "FOLDERSYNC_STATE_DIR": str(self.root / "state"),
+                "FOLDERSYNC_ICON": env_icon,
+            },
+            capture_output=True, text=True,
+        )
+
+    def test_default_icon_is_staged_without_override(self) -> None:
+        result = self.package()
+        self.assertEqual(result.stdout.splitlines()[-1], self.default.read_text())
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_default_icon_requires_regular_file_and_real_directories(self) -> None:
+        self.default.unlink()
+        with self.subTest("missing"):
+            self.assertIn("bundled icon", self.package().stderr)
+        self.default.mkdir()
+        with self.subTest("directory"):
+            self.assertIn("bundled icon", self.package().stderr)
+        self.default.rmdir()
+        self.default.symlink_to(self.override)
+        with self.subTest("symlinked file"):
+            self.assertIn("bundled icon", self.package().stderr)
+        self.default.unlink()
+        self.default.parent.rmdir()
+        self.default.parent.symlink_to(self.root, target_is_directory=True)
+        (self.root / self.default.name).write_text("symlinked directory")
+        with self.subTest("symlinked directory"):
+            self.assertIn("bundled icon", self.package().stderr)
+
+    def test_explicit_icon_inside_repository_is_rejected(self) -> None:
+        for args, env_icon in ((("--icon", str(self.default)), ""), ((), str(self.default))):
+            with self.subTest(args=args):
+                result = self.package(*args, env_icon=env_icon)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("outside the repository", result.stderr)
+
+    def test_explicit_icon_outside_repository_overrides_default(self) -> None:
+        for args, env_icon in (
+            (("--icon", str(self.override)), str(self.default)),
+            ((), str(self.override)),
+        ):
+            with self.subTest(args=args):
+                result = self.package(*args, env_icon=env_icon)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], self.override.read_text())
 
 
 class QualificationHarnessTests(unittest.TestCase):
@@ -98,11 +196,11 @@ class QualificationHarnessTests(unittest.TestCase):
             self.assertIn(".config/rclone", p2.stderr)
 
     def test_drive_harness_dry_run_validates_cleanly_without_touching_drive(self) -> None:
-        script = Path(__file__).resolve().parent / "run_drive_qualification.py"
+        script = Path(__file__).resolve().parent / "run-drive.sh"
         with tempfile.TemporaryDirectory() as tmp:
             p = subprocess.run(
                 [
-                    sys.executable,
+                    "bash",
                     str(script),
                     "--remote",
                     "qualdrive",
@@ -126,6 +224,9 @@ class QualificationHarnessTests(unittest.TestCase):
             self.assertIn("drive_preflight_account_and_folder_ids", plan["scenarios"])
             self.assertIn("drive_three_client_same_file_edit_conflict", plan["scenarios"])
             self.assertIn("drive_two_account_ownership_and_recovery_move", plan["scenarios"])
+            skip_plan = " ".join(plan["owner_skip_unchanged_plan"])
+            for expected in ("skipped_unchanged", "RCLONE_TEST", "bearer expiry", "different volume UUID", "24-hour"):
+                self.assertIn(expected, skip_plan)
             self.assertNotIn("drive_bisync_listing_timing", plan["scenarios"])
             self.assertFalse((Path(tmp) / "state").exists())
 

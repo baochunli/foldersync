@@ -1,6 +1,7 @@
 //! Owns rclone version qualification, typed argument construction, process
 //! lifetime, output parsing, and outcome classification for FolderSync.
 
+mod access_token;
 pub mod auth;
 pub mod config;
 pub mod log_parser;
@@ -15,6 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use access_token::{
+    AccessTokenUnavailable, DriveAccessToken, read_drive_access_token_after_listing,
+};
 pub use auth::{
     AuthUrlCallback, DriveAuthError, DriveAuthOutcome, DriveAuthRequest, extract_auth_url,
     run_drive_auth, run_drive_auth_locked,
