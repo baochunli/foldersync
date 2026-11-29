@@ -6237,11 +6237,10 @@ fn schedule_tick(
                 // Keep recording changes, but admit a stopped mapping only on
                 // its schedule or an explicit Resume or disk reconnect hint.
                 .filter(|_| !stopped && change_detection::watch_candidate(guard, &mapping));
-            let has_recovery = watch.is_some()
-                && !guard
-                    .store
-                    .list_open_recovery_cases(&mapping.id)?
-                    .is_empty();
+            let has_recovery = !guard
+                .store
+                .list_open_recovery_cases(&mapping.id)?
+                .is_empty();
             let live_supported = watch.is_some_and(|watch| watch.is_watching(now)) && !has_recovery;
             let fallback_reason = if !stopped {
                 change_detection::fallback_reason(guard, &mapping, now, has_recovery)?
@@ -6253,21 +6252,17 @@ fn schedule_tick(
             } else {
                 mapping.schedule_interval_secs
             };
-            let renewal_due = if let Some(watch) = watch {
-                watch.renewal_due(guard, now)?
-            } else {
-                false
-            };
-            watch_changed |= !renewal_due
-                && guard.latest_snapshot.mappings.iter().any(|view| {
-                    view.id == mapping.id
-                        && view.execution == Execution::Idle
-                        && mapping.state.execution == Execution::Idle
-                        && !guard.scheduling_paused
-                        && view.change_watch_unavailable_reason.as_deref() != fallback_reason
-                });
-            let account_poll_first =
-                renewal_due || watch.is_some_and(|watch| watch.resume_poll_due(now));
+            watch_changed |= guard.latest_snapshot.mappings.iter().any(|view| {
+                view.id == mapping.id
+                    && view.execution == Execution::Idle
+                    && mapping.state.execution == Execution::Idle
+                    && !guard.scheduling_paused
+                    && view.change_watch_unavailable_reason.as_deref() != fallback_reason
+            });
+            let account_poll_first = watch.is_some_and(|watch| {
+                watch.resume_poll_due(now)
+                    || (fallback_reason.is_none() && watch.renewal_pending(now))
+            });
             let hint = !drive_mapping && changed.contains(&root);
             if !drive_mapping {
                 roots.insert(root);

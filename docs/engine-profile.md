@@ -91,8 +91,11 @@ again before launch.
   continues to use `config redacted`.
 - **Live change polling:** An idle account normally uses one `changes.list`
   request per 90-second interval. Each bounded poll holds the same account
-  lock as rclone. The in-memory bearer is reused until its expiry margin or
-  rejection. The account-root check is reused for up to 30 minutes. It is
+  lock as rclone. If the next poll would outlast the bearer's safe request
+  window, FolderSync schedules a poll near expiry so rclone can renew it.
+  An ordinary renewal can defer mapping fallbacks for up to 60 seconds
+  after the usual poll deadline. An unsuccessful poll ends that grace
+  immediately. The account-root check is reused for up to 30 minutes. It is
   repeated after wake, network return, or account maintenance, on HTTP
   401/403/404, and when a batch touches the account root, a mapping root, or
   a known ancestor. A bisync still verifies its full endpoints before launch.

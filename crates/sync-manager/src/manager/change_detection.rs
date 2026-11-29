@@ -7,8 +7,13 @@ use rclone_adapter::DriveAccessToken;
 type FolderOwners = BTreeMap<String, BTreeSet<MappingId>>;
 
 const TOKEN_MARGIN: TimeDelta = TimeDelta::seconds(30);
+// The pinned rclone OAuth client considers a token expired with less
+// than ten seconds left. Earlier listings can return the same token.
+const BEARER_RENEWAL_LEAD: TimeDelta = TimeDelta::seconds(5);
 const DRIVE_POLL_BACKOFF: Duration = Duration::from_secs(60);
 const WATCH_POLL_INTERVAL: TimeDelta = TimeDelta::seconds(90);
+// Allow two bounded account polls (25 seconds each) and scheduler overhead.
+const WATCH_RENEWAL_GRACE: TimeDelta = TimeDelta::seconds(60);
 const ROOT_PROOF_INTERVAL: TimeDelta = TimeDelta::minutes(30);
 
 /// A seeded cursor has no covered history. It invalidates the skip baseline
@@ -34,7 +39,7 @@ pub(super) struct DriveWatch {
     next: Option<DateTime<Utc>>,
     resume_poll_until: Option<DateTime<Utc>>,
     pub last_checked: Option<DateTime<Utc>>,
-    bearer_valid_until: Option<DateTime<Utc>>,
+    bearer_expires_at: Option<DateTime<Utc>>,
     failures: u32,
     pub unsupported: bool,
 }
@@ -48,7 +53,7 @@ impl DriveWatch {
             next: None,
             resume_poll_until: None,
             last_checked: None,
-            bearer_valid_until: None,
+            bearer_expires_at: None,
             failures: 0,
             unsupported: false,
         }
@@ -83,27 +88,52 @@ impl DriveWatch {
             && !self.unsupported
             && self.cursor.is_some()
             && self.proof.root_at.is_some()
-            && self.bearer_valid_until.is_some_and(|until| now < until)
             && self
                 .last_checked
                 .is_some_and(|at| now >= at && now - at <= WATCH_POLL_INTERVAL + grace)
             && self.cursor == store.drive_change_cursor(&self.account.id)?)
     }
 
-    // A healthy poll and the scheduler tick both land near the 90-second
-    // boundary. Give the account poll one tick to renew before admitting
-    // mapping fallbacks. Failed polls never get this turn.
-    pub fn renewal_due(
+    fn fresh(&self, store: &SqliteStateStore, now: DateTime<Utc>) -> Result<bool, ManagerError> {
+        Ok(self
+            .bearer_expires_at
+            .is_some_and(|at| now < at - TOKEN_MARGIN)
+            && self.fresh_through(store, now, TimeDelta::zero())?)
+    }
+
+    pub fn renewal_pending(&self, now: DateTime<Utc>) -> bool {
+        self.next.is_some_and(|next| now >= next)
+            || self
+                .bearer_expires_at
+                .is_some_and(|at| now >= at - TOKEN_MARGIN)
+    }
+
+    fn healthy_for_cadence(
         &self,
-        guard: &SharedState,
+        store: &SqliteStateStore,
         now: DateTime<Utc>,
     ) -> Result<bool, ManagerError> {
-        Ok(self.next.is_some_and(|next| now >= next)
-            && self.fresh_through(
-                &guard.store,
-                now,
-                TimeDelta::from_std(SCHEDULE_TICK).expect("schedule tick fits in TimeDelta"),
-            )?)
+        if self.renewal_pending(now)
+            && self
+                .bearer_expires_at
+                .is_some_and(|at| now <= at + WATCH_RENEWAL_GRACE)
+        {
+            return self.fresh_through(store, now, WATCH_RENEWAL_GRACE);
+        }
+        self.fresh(store, now)
+    }
+
+    fn poll_due_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.failures == 0
+            && !self.unsupported
+            && let Some(expiry) = self.bearer_expires_at
+            && now.max(self.next.unwrap_or(now)) >= expiry - TOKEN_MARGIN
+        {
+            // Move a poll that would land in or after the request margin to
+            // the point where rclone can renew the bearer.
+            return Some(expiry - BEARER_RENEWAL_LEAD);
+        }
+        self.next
     }
 
     pub fn expire_bearer(&mut self, now: DateTime<Utc>) {
@@ -123,11 +153,11 @@ impl DriveWatch {
             Ok((_, dirty)) => {
                 self.failures = 0;
                 self.last_checked = dirty.is_some().then_some(now);
-                self.bearer_valid_until = self
+                self.bearer_expires_at = self
                     .proof
                     .token
                     .as_ref()
-                    .and_then(|token| bearer_valid_until(token.expiry()));
+                    .and_then(|token| bearer_expiry(token.expiry()));
                 self.unsupported = false;
                 self.next = Some(now + WATCH_POLL_INTERVAL);
             }
@@ -145,14 +175,13 @@ impl DriveWatch {
 }
 
 fn usable(expiry: &str, now: DateTime<Utc>) -> bool {
-    bearer_valid_until(expiry).is_some_and(|until| now < until)
+    bearer_expiry(expiry).is_some_and(|at| now < at - TOKEN_MARGIN)
 }
 
-fn bearer_valid_until(expiry: &str) -> Option<DateTime<Utc>> {
+fn bearer_expiry(expiry: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(expiry)
-        .ok()?
-        .with_timezone(&Utc)
-        .checked_sub_signed(TOKEN_MARGIN)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 fn poll(
@@ -476,7 +505,7 @@ pub(super) fn next_account_poll(
             if watch.cursor != guard.store.drive_change_cursor(&account.id)? {
                 None
             } else {
-                watch.next
+                watch.poll_due_at(now)
             }
         } else {
             None
@@ -533,7 +562,7 @@ pub(super) fn fallback_reason(
                 "Google Drive changes can't be watched for shared drives.",
             ));
         }
-        if watch.fresh_through(&guard.store, now, TimeDelta::zero())? {
+        if watch.healthy_for_cadence(&guard.store, now)? {
             let local = guard
                 .schedules
                 .get(&mapping.id)
@@ -586,7 +615,7 @@ pub(super) fn watch_account(
             return Ok(true);
         }
     };
-    let (previous, mut proof, folders, epoch) = {
+    let (previous, mut proof, folders, epoch, started_at) = {
         let mut guard = inner.state.lock().unwrap();
         if guard.shutdown
             || guard.scheduling_paused
@@ -633,6 +662,10 @@ pub(super) fn watch_account(
             *watch = DriveWatch::new(drive.account.clone());
             watch.cursor = previous.clone();
         }
+        let now = inner.clock.now_utc();
+        if watch.poll_due_at(now).is_some_and(|due| now < due) {
+            return Ok(false);
+        }
         (
             previous,
             DriveProof {
@@ -641,13 +674,14 @@ pub(super) fn watch_account(
             },
             folders,
             guard.change_environment,
+            now,
         )
     };
     let result = poll_with_proof(
         &inner.drive_feed,
         &mut proof,
         &drive,
-        inner.clock.now_utc(),
+        started_at,
         previous.as_deref(),
         &folders,
     );
@@ -718,7 +752,7 @@ fn fresh_remote_version(
     let guard = inner.state.lock().unwrap();
     if let Some(watch) = guard.drive_watches.get(&drive.account.id)
         && watch.account == drive.account
-        && watch.fresh_through(&guard.store, inner.clock.now_utc(), TimeDelta::zero())?
+        && watch.fresh(&guard.store, inner.clock.now_utc())?
     {
         return guard.store.drive_change_version(mapping_id).map(Some);
     }
