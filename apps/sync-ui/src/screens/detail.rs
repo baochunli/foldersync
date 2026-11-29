@@ -646,11 +646,57 @@ fn render_detail(
             .text_color(p.fg)
             .into_element()
     };
+    let watch_rows = if scheduling == "Automatic sync on" {
+        m.change_watch.as_ref().map(|watch| {
+            let status = if let Some(due) = watch.pending_at {
+                let clock = ctrl.schedule_clock;
+                dynamic(move || {
+                    let remaining = (due - clock.get()).num_seconds().max(0);
+                    let label = if remaining == 0 {
+                        "Change noticed — waiting to sync".to_owned()
+                    } else {
+                        format!("Change noticed — syncing in {remaining} s")
+                    };
+                    text(label).text_color(p.fg).into_element()
+                })
+                .into_element()
+            } else {
+                text("Watching for changes").text_color(p.fg).into_element()
+            };
+            let check_label = |at: Option<chrono::DateTime<chrono::Utc>>| {
+                at.map(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%b %-d, %-I:%M:%S %p")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Not yet checked".to_owned())
+            };
+            view()
+                .flex_col()
+                .gap(px(KV_ROW_GAP))
+                .child(kv_row("Changes", status))
+                .child(kv_row(
+                    "Last check on this Mac",
+                    text(check_label(watch.local_checked_at))
+                        .text_color(p.fg)
+                        .into_element(),
+                ))
+                .child(kv_row(
+                    "Last Google Drive check",
+                    text(check_label(watch.drive_checked_at))
+                        .text_color(p.fg)
+                        .into_element(),
+                ))
+                .into_element()
+        })
+    } else {
+        None
+    };
     let schedule_card = card()
         .flex_1()
         .child(card_title("Schedule"))
         .child(view().flex_col().gap(px(KV_ROW_GAP))
-        .child(kv_row("Check schedule", sched_select.into_element()))
+        .child(kv_row("Fallback schedule", sched_select.into_element()))
         .child(kv_row(
             "Automatic sync",
             text(scheduling)
@@ -660,11 +706,7 @@ fn render_detail(
         .child(kv_row("Next check", next_check))
         .child(kv_row("Last run", text(m.last_completed_label.clone()).text_color(p.fg).into_element()))
         )
-        .child(
-            text("Local changes can prompt an earlier run. Changes in the cloud are found when a run checks them.")
-                .text_size(px(S_SMALL))
-                .text_color(p.muted),
-        )
+        .children(watch_rows)
         .child(view().pt(px(6.0)).child(section_label("Protection")))
         .child(view().flex_col().gap(px(KV_ROW_GAP))
         .child(kv_row(

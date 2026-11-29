@@ -314,3 +314,31 @@ artifacts. Exercise cross-root moves, revoked access, marker replacement,
 bearer expiry, unmount/remount, and the 24-hour full-check deadline.
 Record paired timing for unchanged checks and full listings, with separate
 evidence for real Drive and the packaged macOS app.
+
+### Live change triggers
+
+Use a separate disposable app state with the packaged app continuously open,
+awake, and online. Initialize an APFS mapping to a disposable My Drive
+collection. Enable scheduling and set a 15-minute fallback so it cannot
+account for an early run. Record the edit time, change notice, run start,
+and independently verified content arrival separately.
+
+- Edit locally and wait about one minute after the last save for the run to
+  start. Repeat with a burst and an edit during a run. Check the final hashes
+  on both sides and that only one follow-up is queued at a time.
+- Edit the mapped folder on the Drive web interface. Expect the notice
+  within one poll once Drive reports the change and an eligible run about
+  45 seconds later. Measure against a roughly two-minute start target and
+  record any transfer or queue delay separately.
+- While idle, rename or move the mapped collection root or one of its
+  ancestors within the disposable parent. Confirm the notice and root
+  revalidation within one poll and verify that endpoint preflight holds the
+  stale path before any transfer. Restore the original location before
+  cleanup. Repeat for the ID-rooted account parent if applicable. It can
+  remain accessible by ID after a rename, so record revalidation separately
+  from an endpoint hold.
+- On a quiet account with a current cursor and warm credential/root evidence,
+  measure one `changes.list` request per 90-second interval if endpoint-level
+  counts are available. Record bootstrap, pagination, refresh and wake
+  requests separately. Keep credentials and raw HTTP logs out of evidence.
+  Record the rate as unverified when real endpoint counts are unavailable.

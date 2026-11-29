@@ -3917,6 +3917,11 @@ fn make_mapping(
             at: chrono::Utc::now() + chrono::TimeDelta::minutes(7),
             retry: false,
         }),
+        change_watch: (id == "documents").then(|| sync_manager::snapshot::ChangeWatchSnapshot {
+            pending_at: None,
+            local_checked_at: Some(chrono::Utc::now()),
+            drive_checked_at: Some(chrono::Utc::now()),
+        }),
         scheduling_enabled: state.readiness() == Readiness::Ready,
         filter_migration_held: false,
         volume_issue: None,

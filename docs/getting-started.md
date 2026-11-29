@@ -186,6 +186,13 @@ them to Git.
    choose **Relaunch**) and open the parent folder. The badge appears on the
    mapped folder itself.
 
+On a watched APFS mapping to a My Drive folder, local changes usually start
+syncing within a minute after editing stops. Google Drive changes normally
+start syncing in about two minutes once Drive reports them. Keep FolderSync
+running with the Mac awake and online. Mapping Detail shows the change notice,
+last check times, and the **Fallback schedule**. Transfer time depends on the
+files and the connection. Shared drives and network volumes use the fallback.
+
 After first sync finishes, open the mapping and choose **Change…** next to
 **On this Mac** under **Recovery locations** while the mapping is idle. The
 next run uses the new local folder. Earlier copies stay in their original

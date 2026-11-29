@@ -4,15 +4,49 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sync_core::GenerationId;
 
+use crate::{platform::LocalCheckpoint, snapshot::ChangeCause};
+
 pub(crate) const QUIET: TimeDelta = TimeDelta::seconds(2);
 pub(crate) const COOLDOWN: TimeDelta = TimeDelta::seconds(30);
 pub(crate) const MAX_RETRY_COUNT: u32 = 7;
+
+#[derive(Debug)]
+pub(crate) struct PendingChange {
+    first: DateTime<Utc>,
+    last: DateTime<Utc>,
+    pub cause: ChangeCause,
+}
+
+impl PendingChange {
+    fn new(now: DateTime<Utc>, cause: ChangeCause) -> Self {
+        Self {
+            first: now,
+            last: now,
+            cause,
+        }
+    }
+
+    fn notice(&mut self, now: DateTime<Utc>, cause: ChangeCause) {
+        self.last = now;
+        self.cause = cause;
+    }
+
+    pub fn due_at(&self) -> DateTime<Utc> {
+        (self.last + TimeDelta::seconds(45)).min(self.first + TimeDelta::minutes(5))
+    }
+
+    pub fn suspend_for(&mut self, duration: TimeDelta) {
+        self.first += duration;
+        self.last += duration;
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Schedule {
@@ -21,6 +55,9 @@ pub(crate) struct Schedule {
     pub retry_at: Option<DateTime<Utc>>,
     pub retry_count: u32,
     pub hint_at: Option<DateTime<Utc>>,
+    pub pending: Option<PendingChange>,
+    pub local: Option<LocalCheckpoint>,
+    pub local_checked_at: Option<DateTime<Utc>>,
 }
 
 impl Schedule {
@@ -31,6 +68,16 @@ impl Schedule {
             retry_at: None,
             retry_count: 0,
             hint_at: None,
+            pending: None,
+            local: None,
+            local_checked_at: None,
+        }
+    }
+
+    pub fn notice(&mut self, now: DateTime<Utc>, cause: ChangeCause) {
+        match self.pending.as_mut() {
+            Some(pending) => pending.notice(now, cause),
+            None => self.pending = Some(PendingChange::new(now, cause)),
         }
     }
 
@@ -193,9 +240,53 @@ pub(crate) fn network_addresses() -> std::io::Result<NetworkAddresses> {
 
 pub(crate) type Schedules = BTreeMap<sync_core::MappingId, Schedule>;
 
+/// The difference between the two Darwin monotonic clocks grows only in sleep.
+#[cfg(target_os = "macos")]
+pub(crate) fn suspended_time() -> Duration {
+    let read = |clock| {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time points to writable storage for the clock result.
+        if unsafe { libc::clock_gettime(clock, &mut time) } == 0 {
+            Some(Duration::new(
+                time.tv_sec.try_into().ok()?,
+                time.tv_nsec.try_into().ok()?,
+            ))
+        } else {
+            None
+        }
+    };
+    read(libc::CLOCK_MONOTONIC_RAW)
+        .zip(read(libc::CLOCK_UPTIME_RAW))
+        .map_or(Duration::ZERO, |(continuous, awake)| {
+            continuous.saturating_sub(awake)
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn suspended_time() -> Duration {
+    Duration::ZERO
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_changes_wait_for_quiet_and_cap_continuous_churn() {
+        let now = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut pending = PendingChange::new(now, ChangeCause::Local);
+        assert_eq!(pending.due_at(), now + TimeDelta::seconds(45));
+        pending.notice(now + TimeDelta::seconds(40), ChangeCause::Drive);
+        assert_eq!(pending.due_at(), now + TimeDelta::seconds(85));
+        for seconds in (60..300).step_by(20) {
+            pending.notice(now + TimeDelta::seconds(seconds), ChangeCause::Local);
+        }
+        assert_eq!(pending.due_at(), now + TimeDelta::minutes(5));
+        assert_eq!(pending.cause, ChangeCause::Local);
+    }
 
     #[test]
     fn retry_jitter_stays_within_twenty_percent_and_caps_at_thirty_minutes() {

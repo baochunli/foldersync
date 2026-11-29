@@ -1266,6 +1266,15 @@ fn plain_finder_action_label(action: &ValidatedFinderAction) -> &'static str {
     }
 }
 
+fn activity_change_start_message(name: &str, cause: sync_manager::snapshot::ChangeCause) -> String {
+    use sync_manager::snapshot::ChangeCause;
+    let reason = match cause {
+        ChangeCause::Local => "changed on this Mac",
+        ChangeCause::Drive => "changed in Google Drive",
+    };
+    format!("{name} {reason} — sync started")
+}
+
 fn activity_run_start_message(mode: &str, mapping_name: &str) -> String {
     match mode {
         "init_path1" => {
@@ -1363,6 +1372,15 @@ fn activity_start_messages_use_plain_run_modes_and_mapping_names() {
     ] {
         assert_eq!(activity_run_start_message(mode, "Chairs"), expected);
     }
+    use sync_manager::snapshot::ChangeCause;
+    assert_eq!(
+        activity_change_start_message("Chairs", ChangeCause::Local),
+        "Chairs changed on this Mac — sync started"
+    );
+    assert_eq!(
+        activity_change_start_message("Chairs", ChangeCause::Drive),
+        "Chairs changed in Google Drive — sync started"
+    );
 }
 
 #[cfg(test)]
@@ -1434,6 +1452,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             mapping_id,
             run_id,
             mode,
+            change_cause,
             ..
         } => {
             state.raw_log.clear();
@@ -1459,7 +1478,10 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             let name = activity_mapping_name(state, &mapping_id);
             push_ui_event(
                 state,
-                activity_run_start_message(&mode, &name),
+                change_cause.map_or_else(
+                    || activity_run_start_message(&mode, &name),
+                    |cause| activity_change_start_message(&name, cause),
+                ),
                 Some((
                     "Show run".to_owned(),
                     ScreenRoute::RunInspection { mapping_id, run_id },
@@ -5236,6 +5258,7 @@ fn project_ui_snapshot(
                 at,
                 retry: m.retry_at.is_some(),
             }),
+            change_watch: m.change_watch.clone(),
             included_subfolders: 0,
             total_subfolders: excluded_subfolders.len(),
             included_size_label: "measured on sync".to_owned(),

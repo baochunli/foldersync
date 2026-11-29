@@ -228,6 +228,9 @@ class QualificationHarnessTests(unittest.TestCase):
             skip_plan = " ".join(plan["owner_skip_unchanged_plan"])
             for expected in ("skipped_unchanged", "RCLONE_TEST", "bearer expiry", "different volume UUID", "24-hour"):
                 self.assertIn(expected, skip_plan)
+            live_plan = " ".join(plan["owner_live_sync_plan"])
+            for expected in ("within one poll", "Rename or move", "one minute", "45-second", "changes.list", "90-second"):
+                self.assertIn(expected, live_plan)
             self.assertNotIn("drive_bisync_listing_timing", plan["scenarios"])
             self.assertFalse((Path(tmp) / "state").exists())
 
