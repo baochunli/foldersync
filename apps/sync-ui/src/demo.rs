@@ -1040,7 +1040,10 @@ impl DemoSource {
                 snap.preferences.notifications_enabled = enabled;
             }
             UiCommand::SetBandwidthLimit(limit) => {
-                snap.preferences.bandwidth_limit_mb_s = limit;
+                snap.preferences.bandwidth_limit_mib_s = limit;
+            }
+            UiCommand::SetDefaultRecoveryFolder(path) => {
+                snap.preferences.default_recovery_folder = path;
             }
             UiCommand::WizardSetStep(step) => {
                 recompute_wizard_checks(&mut snap);
@@ -1173,6 +1176,21 @@ impl DemoSource {
                     snap.wizard.reset_archive_choices();
                 }
                 snap.wizard.local_path = path;
+                if snap.wizard.editing_mapping_id.is_none()
+                    && !snap.wizard.local_recovery_overridden
+                    && let Some(base) = &snap.preferences.default_recovery_folder
+                    && let Some(name) = std::path::Path::new(&snap.wizard.local_path).file_name()
+                {
+                    let mut candidate = base.join(name);
+                    let mut suffix = 2;
+                    while snap.mappings.iter().any(|mapping| {
+                        std::path::Path::new(&mapping.local_recovery_path) == candidate
+                    }) {
+                        candidate = base.join(format!("{} ({suffix})", name.to_string_lossy()));
+                        suffix += 1;
+                    }
+                    snap.wizard.local_recovery_path = candidate.to_string_lossy().into_owned();
+                }
                 snap.wizard.location_check_pending = false;
                 snap.wizard.no_other_sync_confirmed = false;
                 rederive_wizard_scenario(&mut snap);
@@ -1240,6 +1258,7 @@ impl DemoSource {
             }
             UiCommand::WizardSetLocalRecoveryPath(path) => {
                 snap.wizard.local_recovery_path = path;
+                snap.wizard.local_recovery_overridden = true;
                 snap.wizard.no_other_sync_confirmed = false;
                 recompute_wizard_checks(&mut snap);
             }
@@ -1898,6 +1917,7 @@ fn apply_wizard_folder_selection(snap: &mut UiSnapshot, folder: &str) {
     snap.wizard.local_path.clear();
     snap.wizard.location_check_pending = false;
     snap.wizard.local_recovery_path = format!("/Volumes/WorkSSD/FolderSyncRecovery/{folder}");
+    snap.wizard.local_recovery_overridden = false;
     snap.wizard.cloud_recovery_path = format!(
         "{}:Recovery/{}/{}",
         snap.wizard.selected_account,
@@ -2767,6 +2787,8 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         show_default_exclusions: false,
         local_recovery_path: "/Volumes/WorkSSD/FolderSyncRecovery/Projects".to_owned(),
         local_recovery_volume: None,
+        local_recovery_overridden: false,
+        local_recovery_default_notice: None,
         cloud_recovery_path: "household:Recovery/projects/studio-mac".to_owned(),
         recovery_checks: Vec::new(),
         review_scenario: ReviewScenario::CloudToLocal,
@@ -2973,7 +2995,8 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         finder_extension: FinderExtensionStatus::Enabled {
             last_status_label: "14:41".to_owned(),
         },
-        bandwidth_limit_mb_s: None,
+        bandwidth_limit_mib_s: None,
+        default_recovery_folder: None,
         app_version: "0.1.0 (demo)".to_owned(),
         engine_version: "rclone <pinned version>".to_owned(),
         engine_checksum: "sha256 <checksum> · verified at launch".to_owned(),
@@ -2992,6 +3015,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             volumes,
             mappings: Vec::new(),
             active_run: None,
+            active_bandwidth_limit_mib_s: None,
             archives: Vec::new(),
             queue_order: Vec::new(),
             attention_items: Vec::new(),
@@ -3037,6 +3061,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             volumes,
             mappings: Vec::new(),
             active_run: None,
+            active_bandwidth_limit_mib_s: None,
             archives: Vec::new(),
             queue_order: Vec::new(),
             attention_items: Vec::new(),
@@ -3775,6 +3800,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         volumes,
         mappings,
         active_run,
+        active_bandwidth_limit_mib_s: None,
         archives: Vec::new(),
         queue_order: Vec::new(),
         attention_items: Vec::new(),

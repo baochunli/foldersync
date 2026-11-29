@@ -25,7 +25,9 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    or new lines. Choose **Add** or press Return. Use **Remove** beside a
    custom pattern to include matching files again.
    When a step needs a check, FolderSync shows its progress before you continue.
-   Choose a local location for **Recovery copies**. Leave room for both synced
+   Review the suggested local location for **Recovery copies** and change it
+   if needed. To use the same parent folder for future mappings, set
+   **Default recovery folder** in **Preferences**. Leave room for both synced
    files and earlier versions. FolderSync warns when a single drive failure
    could take both folders. A green drive check names the two different drives.
 4. Review the direction of the first sync. Use an empty destination for an

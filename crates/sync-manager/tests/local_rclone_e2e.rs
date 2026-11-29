@@ -991,6 +991,59 @@ fn refuses_unrecognized_access_marker_without_overwriting() {
 }
 
 #[test]
+fn bandwidth_limit_allows_pinned_local_bisync_to_complete() {
+    if !require_pinned_rclone("bandwidth_limit_allows_pinned_local_bisync_to_complete") {
+        return;
+    }
+    let fx = RealFixture::new();
+    let initial = vec![17; 1024 * 1024];
+    write_rel(&fx.local_dir, "notes.bin", &initial);
+    let manager = fx.open_manager();
+    manager.set_bandwidth_limit(Some(1)).unwrap();
+    manager.shutdown().unwrap();
+
+    let manager = fx.open_manager();
+    assert_eq!(manager.snapshot().bandwidth_limit_mib_s, Some(1));
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    manager.add_mapping(fx.add_mapping_cmd()).unwrap();
+    let id = MappingId::new("research");
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: id.clone(),
+            expected_direction: None,
+        })
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(fs::read(fx.remote_dir.join("notes.bin")).unwrap(), initial);
+
+    write_rel(&fx.remote_dir, "new.bin", b"downloaded");
+    manager.run_now(id).unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        fs::read(fx.local_dir.join("new.bin")).unwrap(),
+        b"downloaded"
+    );
+
+    let runs = manager.list_runs(&MappingId::new("research")).unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in runs {
+        assert_eq!(run.outcome_kind.as_deref(), Some("success"));
+        let argv: serde_json::Value =
+            serde_json::from_slice(&fs::read(run.run_dir.join("argv.json")).unwrap()).unwrap();
+        assert!(
+            argv["argv"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair[0] == "--bwlimit" && pair[1] == "1M")
+        );
+    }
+    manager.shutdown().unwrap();
+}
+
+#[test]
 fn run_once_propagates_edit_and_captures_recovery_backup() {
     if !require_pinned_rclone("run_once_propagates_edit_and_captures_recovery_backup") {
         return;

@@ -26,8 +26,9 @@ use crate::{
         verify_binary_identity_with_manifest, verify_executable_metadata,
     },
     request::{
-        BisyncRequest, PasswordCommand, RequestError, remote_paths_overlap, validate_local_path,
-        validate_remote_name_str, validate_remote_path_str,
+        BisyncRequest, PasswordCommand, RequestError, bandwidth_limit_args, remote_paths_overlap,
+        validate_bandwidth_limit, validate_local_path, validate_remote_name_str,
+        validate_remote_path_str,
     },
 };
 
@@ -379,6 +380,7 @@ impl LsJsonRequest {
         source: &str,
         destination: &str,
         files_from_raw: &Path,
+        bandwidth_limit_mib_s: Option<u32>,
         runner: &dyn ProcessRunner,
     ) -> Result<(), LsJsonError> {
         validate_remote_path_str(source)?;
@@ -393,23 +395,23 @@ impl LsJsonRequest {
             }
             .into());
         }
-        self.run_command(
-            vec![
-                "move".into(),
-                self.target(source)?,
-                self.target(destination)?,
-                "--files-from-raw".into(),
-                files_from_raw.as_os_str().into(),
-                "--ignore-existing".into(),
-                // A server-side move does not consult the copy limit. If the
-                // backend cannot move, rclone's copy/delete fallback fails
-                // before copying or deleting the source.
-                "--max-transfer=0".into(),
-                "--cutoff-mode=hard".into(),
-                "--retries=1".into(),
-            ],
-            runner,
-        )?;
+        validate_bandwidth_limit(bandwidth_limit_mib_s)?;
+        let mut args = vec![
+            "move".into(),
+            self.target(source)?,
+            self.target(destination)?,
+            "--files-from-raw".into(),
+            files_from_raw.as_os_str().into(),
+            "--ignore-existing".into(),
+            // A server-side move does not consult the copy limit. If the
+            // backend cannot move, rclone's copy/delete fallback fails
+            // before copying or deleting the source.
+            "--max-transfer=0".into(),
+            "--cutoff-mode=hard".into(),
+            "--retries=1".into(),
+        ];
+        args.extend(bandwidth_limit_args(bandwidth_limit_mib_s));
+        self.run_command(args, runner)?;
         Ok(())
     }
 
@@ -1046,6 +1048,51 @@ mod tests {
         });
         let engine = qualify_binary_with_runner(&fake_bin, &manifest, &qual_runner).unwrap();
         (engine, manifest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bandwidth_limit_applies_to_moves_and_excludes_control_calls() {
+        let tmp = unique_tmp("move-bandwidth");
+        let (fake, _) = make_fake_engine(&tmp);
+        let manifest = QualificationManifest::embedded().unwrap();
+        let (platform, pin) = manifest.host_platform_pin().unwrap();
+        let engine = EngineIdentity::for_unit_test(
+            crate::PINNED_RCLONE_VERSION,
+            pin.binary_sha256.clone(),
+            fake.path().to_path_buf(),
+            platform,
+        );
+        let req =
+            LsJsonRequest::new(engine, tmp.join("rclone.conf"), "fixture", false, None).unwrap();
+        let runner = FakeProcessRunner::new();
+        for _ in 0..3 {
+            runner.push_run(FakeRunScript::default());
+        }
+        let list = tmp.join("files.txt");
+        req.move_files("Data", "Recovery", &list, Some(8), &runner)
+            .unwrap();
+        req.move_files("Recovery", "Data", &list, None, &runner)
+            .unwrap();
+        req.fetch_marker("Data/RCLONE_TEST", &tmp.join("marker"), &runner)
+            .unwrap();
+
+        let specs = runner.spawned_specs();
+        let limited = &specs[0].args;
+        assert!(
+            limited
+                .windows(2)
+                .any(|pair| pair[0] == "--bwlimit" && pair[1] == "8M")
+        );
+        assert!(limited.iter().any(|arg| arg == "--max-transfer=0"));
+        for args in [
+            &specs[1].args,
+            &specs[2].args,
+            &req.to_args("Data").unwrap(),
+        ] {
+            assert!(!args.iter().any(|arg| arg == "--bwlimit"));
+        }
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

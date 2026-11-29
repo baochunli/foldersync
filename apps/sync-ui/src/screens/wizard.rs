@@ -2069,6 +2069,13 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
     let p = Palette::current();
     let c_change = ctrl.clone();
     let mut rec_checks = view().pt(px(8.0)).flex_col().gap(px(6.0));
+    if let Some(notice) = &draft.local_recovery_default_notice {
+        rec_checks = rec_checks.child(
+            text(notice.clone())
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+        );
+    }
     for chk in &draft.recovery_checks {
         rec_checks = rec_checks.child(check_row(
             if chk.ok {

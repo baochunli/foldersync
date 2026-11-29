@@ -54,7 +54,8 @@ use crate::{
         RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
         RunPhase, RunRecordSnapshot, ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode,
         Tone, TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts, VolumeSnapshot,
-        WizardCheck, WizardDraft, WizardStep, format_bytes, is_low_space,
+        WizardCheck, WizardDraft, WizardStep, default_local_recovery_path, format_bytes,
+        is_low_space,
     },
     system_actions::{
         LaunchAtLoginOutcome, SystemActionOutcome, SystemActionRequest, SystemActions,
@@ -2198,10 +2199,16 @@ fn handle_ui_command(
                 Some("Desktop notifications are not connected yet in this build.".to_owned());
             (None, None)
         }
-        UiCommand::SetBandwidthLimit(_) => {
-            state.status_notice = Some(
-                "Bandwidth limits are not connected to sync runs in this build yet.".to_owned(),
-            );
+        UiCommand::SetBandwidthLimit(limit) => {
+            if let Some(mgr) = &state.mgr {
+                record_mgr_result(state, mgr.set_bandwidth_limit(limit));
+            }
+            (None, None)
+        }
+        UiCommand::SetDefaultRecoveryFolder(path) => {
+            if let Some(mgr) = &state.mgr {
+                record_mgr_result(state, mgr.set_default_recovery_folder(path));
+            }
             (None, None)
         }
         UiCommand::WizardReset => {
@@ -2279,6 +2286,9 @@ fn handle_ui_command(
                 && (step < WizardStep::Location || state.wizard.has_cloud_folder())
             {
                 let previous = state.wizard.step;
+                if previous == WizardStep::Location && step > previous {
+                    update_wizard_recovery_default(state);
+                }
                 let label = state.wizard.transition_label(
                     step,
                     state.cloud_catalog.is_empty(),
@@ -2437,22 +2447,16 @@ fn handle_ui_command(
             state.wizard.location_check_pending = !state.wizard.local_path.is_empty();
             state.wizard.location_checks.clear();
             state.wizard.volume_free_bytes = None;
-            if state.wizard.local_recovery_path.is_empty()
-                && let Some(parent) = p.parent()
-                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+            update_wizard_recovery_default(state);
+            if state.wizard.drive_collection.is_none()
+                && state.wizard.cloud_recovery_path.is_empty()
+                && let (Some(parent), Some(name)) = (p.parent(), p.file_name())
             {
-                state.wizard.local_recovery_path = parent
-                    .join("FolderSyncRecovery")
+                state.wizard.cloud_recovery_path = parent
+                    .join("FolderSyncRecovery-Remote")
                     .join(name)
                     .to_string_lossy()
                     .into_owned();
-                if state.wizard.drive_collection.is_none() {
-                    state.wizard.cloud_recovery_path = parent
-                        .join("FolderSyncRecovery-Remote")
-                        .join(name)
-                        .to_string_lossy()
-                        .into_owned();
-                }
             }
             invalidate_wizard_confirmation(&mut state.wizard);
             (None, None)
@@ -2523,6 +2527,8 @@ fn handle_ui_command(
         UiCommand::WizardSetLocalRecoveryPath(path) => {
             state.wizard.local_recovery_path = path.trim().to_owned();
             state.wizard.local_recovery_volume = None;
+            state.wizard.local_recovery_overridden = true;
+            state.wizard.local_recovery_default_notice = None;
             invalidate_wizard_confirmation(&mut state.wizard);
             refresh_wizard_inventory(state);
             (None, None)
@@ -3997,6 +4003,37 @@ fn wizard_mapping_id(state: &WorkerState) -> MappingId {
         .unwrap_or_else(|| allocate_unique_mapping_id(state, state.wizard.selected_folder.trim()))
 }
 
+fn update_wizard_recovery_default(state: &mut WorkerState) {
+    let draft = &mut state.wizard;
+    if draft.editing_mapping_id.is_some() || draft.local_recovery_overridden {
+        return;
+    }
+    let local = Path::new(&draft.local_path);
+    draft.local_recovery_default_notice = None;
+    let preferred = state
+        .mgr
+        .as_ref()
+        .map(|mgr| mgr.suggest_local_recovery_folder(local));
+    let path = match preferred {
+        Some(Ok(Some(path))) => Some(path),
+        Some(Err(err)) => {
+            draft.local_recovery_default_notice = Some(format!(
+                "{} Using the usual recovery location beside the synced folder.",
+                err.cause(),
+            ));
+            default_local_recovery_path(local)
+        }
+        _ => default_local_recovery_path(local),
+    };
+    let path = path
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if draft.local_recovery_path != path {
+        draft.local_recovery_path = path;
+        draft.local_recovery_volume = None;
+    }
+}
+
 fn build_mapping_command(
     wizard: &WizardDraft,
     mapping_id: MappingId,
@@ -4015,11 +4052,8 @@ fn build_mapping_command(
         );
     }
     let local_rec = if wizard.local_recovery_path.trim().is_empty() {
-        PathBuf::from(local_str)
-            .parent()
+        default_local_recovery_path(Path::new(local_str))
             .ok_or_else(|| "Choose a local folder inside a mounted volume.".to_owned())?
-            .join("FolderSyncRecovery")
-            .join(mapping_id.as_str())
     } else {
         PathBuf::from(wizard.local_recovery_path.trim())
     };
@@ -5209,6 +5243,7 @@ fn project_ui_snapshot(
         volumes,
         mappings,
         active_run,
+        active_bandwidth_limit_mib_s: mgr_snap.active_bandwidth_limit_mib_s,
         archives: mgr_snap.archives,
         queue_order: mgr_snap.queue_order,
         active_job_mapping_id: mgr_snap.active_job_mapping_id,
@@ -5229,7 +5264,11 @@ fn project_ui_snapshot(
             }
             wizard
         },
-        preferences: state.preferences.clone(),
+        preferences: PreferencesSnapshot {
+            bandwidth_limit_mib_s: mgr_snap.bandwidth_limit_mib_s,
+            default_recovery_folder: mgr_snap.default_recovery_folder,
+            ..state.preferences.clone()
+        },
         reconnecting_account: state.reconnecting_account.clone(),
         account_operation_pending: state.account_worker.is_some(),
         authorization_canceling: state.reconnecting_account.is_some()
@@ -5644,6 +5683,8 @@ fn default_real_wizard() -> WizardDraft {
         show_default_exclusions: false,
         local_recovery_path: String::new(),
         local_recovery_volume: None,
+        local_recovery_overridden: false,
+        local_recovery_default_notice: None,
         cloud_recovery_path: String::new(),
         recovery_checks: vec![LocationCheck {
             ok: false,
@@ -5677,7 +5718,8 @@ fn default_real_preferences() -> PreferencesSnapshot {
         open_at_login_pending: false,
         notifications_enabled: false,
         finder_extension: FinderExtensionStatus::Disabled,
-        bandwidth_limit_mb_s: None,
+        bandwidth_limit_mib_s: None,
+        default_recovery_folder: None,
         app_version: format!("{} (dev)", env!("CARGO_PKG_VERSION")),
         engine_version: format!("rclone {} (pinned)", rclone_adapter::PINNED_RCLONE_VERSION),
         engine_checksum: "verified against packaging/qualification-manifest.toml".to_owned(),
@@ -5696,6 +5738,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
         volumes: Vec::new(),
         mappings: Vec::new(),
         active_run: None,
+        active_bandwidth_limit_mib_s: None,
         archives: Vec::new(),
         queue_order: Vec::new(),
         active_job_mapping_id: None,

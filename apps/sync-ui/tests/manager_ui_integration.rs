@@ -434,6 +434,101 @@ fn automatic_build_exclusion_updates_archive_eligibility() {
 }
 
 #[test]
+fn device_preferences_drive_new_recovery_suggestions_and_preserve_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (state, finder, remote_parent, remote, local, recovery_override) = setup_dirs(&root);
+    let mgr = ManagerSource::spawn_for_app(test_mgr_config(
+        state,
+        finder,
+        Arc::new(FakeBisyncLauncher::new()),
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    let timeout = Duration::from_secs(5);
+    configure_fixture_wizard(&mgr, &remote_parent, &remote, &local, &recovery_override);
+    mgr.dispatch(UiCommand::WizardSaveDraft);
+    let saved = wait_for_snapshot(&mgr, timeout, |s| s.mappings.len() == 1);
+    let saved_id = saved.mappings[0].id.clone();
+    mgr.dispatch(UiCommand::SetBandwidthLimit(Some(80)));
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.bandwidth_limit_mib_s == Some(80)
+    });
+    mgr.dispatch(UiCommand::SetBandwidthLimit(Some(0)));
+    let rejected = wait_for_snapshot(&mgr, timeout, |s| s.action_error.is_some());
+    assert_eq!(rejected.preferences.bandwidth_limit_mib_s, Some(80));
+    assert!(rejected.action_error.unwrap().contains("1 to 1000 MiB/s"));
+    mgr.dispatch(UiCommand::SetBandwidthLimit(None));
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.bandwidth_limit_mib_s.is_none()
+    });
+
+    let backup = root.join("Backup");
+    fs::create_dir(&backup).unwrap();
+    mgr.dispatch(UiCommand::SetDefaultRecoveryFolder(Some(backup.clone())));
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.default_recovery_folder.as_ref() == Some(&backup)
+    });
+    mgr.dispatch(UiCommand::ResumeDraft(saved_id));
+    let resumed = wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == recovery_override.to_str().unwrap()
+    });
+    assert_eq!(
+        resumed.mappings[0].local_recovery_path,
+        resumed.wizard.local_recovery_path
+    );
+
+    let local = root.join("new-local/Chairs");
+    fs::create_dir_all(&local).unwrap();
+    let choose_local = || mgr.dispatch(UiCommand::WizardSetLocalPath(local.display().to_string()));
+    mgr.dispatch(UiCommand::WizardReset);
+    choose_local();
+    let expected = backup.join("Chairs");
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == expected.to_str().unwrap()
+    });
+
+    let override_path = root.join("Custom").display().to_string();
+    mgr.dispatch(UiCommand::WizardSetLocalRecoveryPath(override_path.clone()));
+    let other_local = root.join("new-local/Tables");
+    fs::create_dir(&other_local).unwrap();
+    mgr.dispatch(UiCommand::WizardSetLocalPath(
+        other_local.display().to_string(),
+    ));
+    let edited = wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_path == other_local.to_str().unwrap()
+    });
+    assert_eq!(edited.wizard.local_recovery_path, override_path);
+
+    fs::rename(&backup, root.join("Disconnected")).unwrap();
+    mgr.dispatch(UiCommand::WizardReset);
+    choose_local();
+    let fallback = local.parent().unwrap().join("FolderSyncRecovery/Chairs");
+    let snap = wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == fallback.to_str().unwrap()
+    });
+    assert!(
+        snap.wizard
+            .local_recovery_default_notice
+            .unwrap()
+            .contains("is unavailable")
+    );
+
+    mgr.dispatch(UiCommand::SetDefaultRecoveryFolder(None));
+    mgr.dispatch(UiCommand::WizardReset);
+    choose_local();
+    let snap = wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.default_recovery_folder.is_none()
+            && s.wizard.local_recovery_path == fallback.to_str().unwrap()
+            && s.wizard.local_recovery_default_notice.is_none()
+    });
+    assert_eq!(
+        snap.mappings[0].local_recovery_path,
+        recovery_override.to_str().unwrap()
+    );
+    mgr.shutdown();
+}
+
+#[test]
 fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
     let tmp = tempfile::tempdir().unwrap();
     let original_root = fs::canonicalize(tmp.path()).unwrap().join("originals");

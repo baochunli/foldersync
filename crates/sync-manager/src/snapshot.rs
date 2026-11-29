@@ -170,6 +170,13 @@ pub struct StatusSnapshot {
     /// Global automatic-scheduling pause hold (D1: manual Sync now still works).
     #[serde(default)]
     pub scheduling_paused: bool,
+    #[serde(default)]
+    pub bandwidth_limit_mib_s: Option<u32>,
+    /// The cap captured for the active transfer run when it started.
+    #[serde(default)]
+    pub active_bandwidth_limit_mib_s: Option<u32>,
+    #[serde(default)]
+    pub default_recovery_folder: Option<PathBuf>,
     pub mappings: Vec<MappingStatusSnapshot>,
     #[serde(default)]
     pub folder_sizes: Vec<FolderSizeSnapshot>,

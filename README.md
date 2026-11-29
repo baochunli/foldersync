@@ -78,6 +78,11 @@ recovery inspection, and Finder status badges on mapped folder roots. Set
 supports Drive account checks and local sync fixtures with an explicit
 `--state-dir <dir>`.
 
+In **Preferences**, choose **Bandwidth** to cap uploads and downloads for
+syncs that start after the change. Choose **Default recovery folder** to
+suggest a local recovery subfolder for each new mapping. You can override the
+suggestion in setup.
+
 Use disposable data during prototype qualification. Local fixtures exercise
 sync behavior. The owner still needs to qualify real Google Drive OAuth and
 transfers, two-account sharing, physical disk unplug behavior, Developer ID

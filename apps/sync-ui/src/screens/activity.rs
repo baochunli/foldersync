@@ -28,7 +28,16 @@ pub fn activity_view(ctrl: AppController) -> impl IntoElement {
         let p = Palette::current();
 
         let current_card = match &snap.active_run {
-            Some(run) => render_active_run_card(ctrl.clone(), run),
+            Some(run) => render_active_run_card(ctrl.clone(), run).when_some(
+                snap.active_bandwidth_limit_mib_s,
+                |card, limit| {
+                    card.child(
+                        text(format!("Limited to {limit} MiB/s"))
+                            .text_size(px(S_SMALL))
+                            .text_color(p.muted),
+                    )
+                },
+            ),
             None => card()
                 .child(card_title("Current run"))
                 .child(text("No sync is running right now.").text_color(p.muted)),
