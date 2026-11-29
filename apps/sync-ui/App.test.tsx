@@ -529,6 +529,30 @@ test("Removing an existing custom exclusion requires filter review and confirmat
   expect(app.texts().join("\n")).not.toContain("*.lrdata/");
 });
 
+test("Preferences validates bandwidth before applying it", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:nav-preferences");
+  const input = "id:prefs-bandwidth-input";
+  const apply = "id:prefs-bandwidth-apply";
+  for (const invalid of ["0", "-1", "1.5", "1001", "999999999999999999999"]) {
+    await app.clear(input);
+    await app.paste(input, { text: invalid });
+    expect(app.texts()).toContain("Enter a whole number from 1 to 1000 MiB/s.");
+    expect(app.enabled(apply)).toBe(false);
+  }
+  await app.clear(input);
+  await app.type(input, "40");
+  expect(app.value(input)).toBe("40");
+  expect(app.enabled(apply)).toBe(true);
+  await app.press(apply);
+  expect(app.enabled(apply)).toBe(false);
+  await app.press("id:nav-overview");
+  await app.press("id:nav-preferences");
+  expect(app.value(input)).toBe("40");
+  await app.press("id:prefs-bandwidth-none");
+  expect(app.value(input)).toBe("20");
+});
+
 test("Preferences Diagnostics shows engine flags only there and Welcome states render", async () => {
   const app = await open(".", DESKTOP);
 

@@ -139,11 +139,14 @@ them to Git.
    **Review** marks folders you chose outside the suggestions as **your choice**.
    Leave active folders as ordinary files if you want individual edits to sync.
    [Archiving folders](household-guide.md#archive-folders-during-setup)
-5. In **Recovery copies**, review both paths. The default local path is
+5. In **Recovery copies**, review both paths. By default, local recovery uses
    `FolderSyncRecovery/<local-folder-name>` in the mapped folder's parent.
-   You can choose a different local recovery folder outside every synced
-   folder. Cloud copies go under `Recovery/<Drive-folder-ID>` in your Drive
-   parent.
+   If you have chosen a **Default recovery folder**, FolderSync suggests a
+   subfolder there named after the local folder. If the chosen drive is
+   unavailable, FolderSync explains why it is using the usual location.
+   Use **Change…** to choose a different local recovery folder outside every
+   synced folder. Cloud copies go under `Recovery/<Drive-folder-ID>` in your
+   Drive parent.
 6. In **Review**, check the direction shown and confirm that no other sync
    app manages the local folder. Choose **Start first sync** when the
    checks pass. Keep the destination folder unchanged until the first sync
@@ -163,6 +166,20 @@ them to Git.
    Then relaunch Finder (hold Option, right-click Finder in the Dock, and
    choose **Relaunch**) and open the parent folder. The badge appears on the
    mapped folder itself.
+
+## Preferences
+
+- **Bandwidth** caps how fast FolderSync uploads and downloads on this Mac.
+  Choose **No limit**, or enter a whole number from 1 to 1000 MiB/s and
+  apply it. A MiB is 1,048,576 bytes. The change applies to syncs that
+  start afterward. **Activity** shows the cap for the running sync.
+  CLI syncs use the same saved limit and `sync-cli status --json` reports it.
+- **Default recovery folder** suggests local recovery locations for new
+  mappings. Choose an existing folder outside every synced folder. For
+  example, choosing `~/Backup` suggests `~/Backup/Chairs` for the local
+  folder `Chairs`. If another mapping uses that path, FolderSync suggests
+  `Chairs (2)`, `Chairs (3)`, and so on. **Clear** restores the usual
+  suggestion. Existing mappings and saved drafts keep their chosen paths.
 
 ## Update FolderSync
 

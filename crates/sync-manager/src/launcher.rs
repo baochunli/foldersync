@@ -30,6 +30,7 @@ pub struct LaunchPlan {
     pub filters_file: PathBuf,
     pub check_filename: String,
     pub max_delete_percent: u8,
+    pub bandwidth_limit_mib_s: Option<u32>,
     pub backup_dir1: PathBuf,
     pub backup_dir2: BackupDir2,
 }
@@ -49,6 +50,7 @@ impl LaunchPlan {
             .filters_file(&self.filters_file)
             .check_filename(&self.check_filename)
             .max_delete_percent(self.max_delete_percent)
+            .bandwidth_limit_mib_s(self.bandwidth_limit_mib_s)
             .backup_dir1(&self.backup_dir1)
             .backup_dir2(self.backup_dir2.clone());
         if let Some(password_command) = &self.password_command {

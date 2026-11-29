@@ -5,7 +5,7 @@
 //! command lines.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sync_core::archive::ArchiveCandidate;
 use sync_core::{
@@ -1485,6 +1485,8 @@ pub struct WizardDraft {
     pub(crate) suggested_folders: BTreeMap<&'static str, SuggestedFolderInventory>,
     pub show_default_exclusions: bool,
     pub local_recovery_path: String,
+    pub(crate) local_recovery_overridden: bool,
+    pub local_recovery_default_notice: Option<String>,
     pub cloud_recovery_path: String,
     pub recovery_checks: Vec<LocationCheck>,
     pub review_scenario: ReviewScenario,
@@ -1515,6 +1517,15 @@ pub struct WizardDraft {
     pub first_sync_elapsed_secs: u64,
     pub first_sync_completed: bool,
     pub first_sync_error: Option<String>,
+}
+
+pub(crate) fn default_local_recovery_path(local: &Path) -> Option<PathBuf> {
+    Some(
+        local
+            .parent()?
+            .join("FolderSyncRecovery")
+            .join(local.file_name()?),
+    )
 }
 
 impl WizardDraft {
@@ -1915,7 +1926,8 @@ pub struct PreferencesSnapshot {
     pub open_at_login_pending: bool,
     pub notifications_enabled: bool,
     pub finder_extension: FinderExtensionStatus,
-    pub bandwidth_limit_mb_s: Option<u32>,
+    pub bandwidth_limit_mib_s: Option<u32>,
+    pub default_recovery_folder: Option<PathBuf>,
     pub app_version: String,
     pub engine_version: String,
     pub engine_checksum: String,
@@ -1947,6 +1959,7 @@ pub struct UiSnapshot {
     pub volumes: Vec<VolumeSnapshot>,
     pub mappings: Vec<MappingSnapshot>,
     pub active_run: Option<ActiveRunSnapshot>,
+    pub active_bandwidth_limit_mib_s: Option<u32>,
     pub archives: Vec<ArchiveStatus>,
     /// Actual ordered queue of waiting mapping IDs (front first, #6).
     pub queue_order: Vec<MappingId>,
@@ -2133,6 +2146,7 @@ pub enum UiCommand {
     SetOpenAtLogin(bool),
     SetNotifications(bool),
     SetBandwidthLimit(Option<u32>),
+    SetDefaultRecoveryFolder(Option<PathBuf>),
     WizardSetStep(WizardStep),
     WizardSelectAccount(AccountId),
     WizardSelectFolder(String),

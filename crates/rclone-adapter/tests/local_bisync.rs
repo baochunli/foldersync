@@ -319,7 +319,7 @@ fn verifies_and_moves_only_the_pinned_engines_nested_exclusion_matches() {
     };
     assert!(
         cloud
-            .move_files("path2", "recovery", &move_list, &fallback)
+            .move_files("path2", "recovery", &move_list, None, &fallback)
             .is_err()
     );
     assert_eq!(
@@ -329,7 +329,7 @@ fn verifies_and_moves_only_the_pinned_engines_nested_exclusion_matches() {
     assert!(!ws.root.join("recovery").join(&entry.path).exists());
 
     cloud
-        .move_files("path2", "recovery", &move_list, &runner)
+        .move_files("path2", "recovery", &move_list, Some(5), &runner)
         .unwrap();
     assert!(!ws.path2.join(&entry.path).exists());
     assert_eq!(
@@ -344,7 +344,7 @@ fn verifies_and_moves_only_the_pinned_engines_nested_exclusion_matches() {
     // A different file that appeared at the restore destination is preserved.
     write_file(&ws.path2, &entry.path, b"new build result");
     cloud
-        .move_files("recovery", "path2", &move_list, &runner)
+        .move_files("recovery", "path2", &move_list, Some(5), &runner)
         .unwrap();
     assert_eq!(
         fs::read(ws.path2.join(&entry.path)).unwrap(),

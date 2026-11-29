@@ -140,6 +140,24 @@ pub struct PasswordCommand {
     args: Vec<String>,
 }
 
+/// Largest supported device-wide transfer cap, in mebibytes per second.
+pub const MAX_BANDWIDTH_LIMIT_MIB_S: u32 = 1000;
+
+pub(crate) fn validate_bandwidth_limit(limit: Option<u32>) -> Result<(), RequestError> {
+    if let Some(value) = limit
+        && !(1..=MAX_BANDWIDTH_LIMIT_MIB_S).contains(&value)
+    {
+        return Err(RequestError::InvalidBandwidthLimit(value));
+    }
+    Ok(())
+}
+
+pub(crate) fn bandwidth_limit_args(limit: Option<u32>) -> impl Iterator<Item = OsString> {
+    limit
+        .into_iter()
+        .flat_map(|value| ["--bwlimit".into(), format!("{value}M").into()])
+}
+
 /// Validation errors returned when constructing a [`BisyncRequest`] or [`PasswordCommand`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RequestError {
@@ -190,6 +208,10 @@ pub enum RequestError {
     BackupDir2Mismatch { reason: &'static str },
     #[error("max_delete_percent must be within 1..=100, got {0}")]
     InvalidMaxDeletePercent(u8),
+    #[error(
+        "Bandwidth limit must be a whole number from 1 to {MAX_BANDWIDTH_LIMIT_MIB_S} MiB/s, got {0}."
+    )]
+    InvalidBandwidthLimit(u32),
     #[error(
         "check_filename must be a single non-empty filename without path separators, got `{0}`"
     )]
@@ -314,6 +336,7 @@ pub struct BisyncRequest {
     max_delete_percent: u8,
     backup_dir1: PathBuf,
     backup_dir2: BackupDir2,
+    bandwidth_limit_mib_s: Option<u32>,
 }
 
 /// Validating builder for [`BisyncRequest`].
@@ -331,6 +354,7 @@ pub struct BisyncRequestBuilder {
     max_delete_percent: Option<u8>,
     backup_dir1: Option<PathBuf>,
     backup_dir2: Option<BackupDir2>,
+    bandwidth_limit_mib_s: Option<u32>,
 }
 
 impl BisyncRequest {
@@ -456,6 +480,7 @@ impl BisyncRequest {
         args.push(OsString::from("INFO"));
         args.push(OsString::from("--stats"));
         args.push(OsString::from("2s"));
+        args.extend(bandwidth_limit_args(self.bandwidth_limit_mib_s));
 
         if self.path2.is_drive_remote() {
             args.push(OsString::from("--drive-skip-gdocs"));
@@ -756,6 +781,12 @@ impl BisyncRequestBuilder {
         self
     }
 
+    /// Optional transfer cap in MiB/s. An absent cap leaves rclone unlimited.
+    pub fn bandwidth_limit_mib_s(mut self, limit: Option<u32>) -> Self {
+        self.bandwidth_limit_mib_s = limit;
+        self
+    }
+
     /// Validates all fields against the embedded qualification manifest and
     /// constructs a [`BisyncRequest`].
     pub fn build(self) -> Result<BisyncRequest, RequestError> {
@@ -800,6 +831,8 @@ impl BisyncRequestBuilder {
         let max_delete_percent = self
             .max_delete_percent
             .unwrap_or(DEFAULT_MAX_DELETE_PERCENT);
+
+        validate_bandwidth_limit(self.bandwidth_limit_mib_s)?;
 
         // Enforce host-platform pinned engine qualification.
         let (host_platform, host_pin) = manifest
@@ -904,6 +937,7 @@ impl BisyncRequestBuilder {
             max_delete_percent,
             backup_dir1,
             backup_dir2,
+            bandwidth_limit_mib_s: self.bandwidth_limit_mib_s,
         })
     }
 }
@@ -990,6 +1024,19 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn bandwidth_limit_is_optional_for_normal_and_initial_bisync() {
+        let root = TestFixtureDir::new("bandwidth");
+        for mode in [RunMode::Normal, RunMode::Initialize(InitPreference::Path1)] {
+            let builder = base_drive_builder(&root).mode(mode);
+            let unlimited = args_as_strings(&builder.clone().build().unwrap());
+            assert!(!unlimited.iter().any(|arg| arg == "--bwlimit"));
+            let limited =
+                args_as_strings(&builder.bandwidth_limit_mib_s(Some(25)).build().unwrap());
+            assert!(limited.windows(2).any(|pair| pair == ["--bwlimit", "25M"]));
+        }
     }
 
     #[test]

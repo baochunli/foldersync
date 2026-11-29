@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 struct Migration {
     version: i64,
@@ -189,6 +189,17 @@ WHERE EXISTS (
         sql: r#"
 ALTER TABLE runs ADD COLUMN first_sync_total_files INTEGER;
 ALTER TABLE runs ADD COLUMN files_already_present INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+    Migration {
+        version: 6,
+        name: "device_transfer_and_recovery_preferences",
+        sql: r#"
+ALTER TABLE devices ADD COLUMN bandwidth_limit_mib_s INTEGER
+    CHECK (bandwidth_limit_mib_s BETWEEN 1 AND 1000);
+ALTER TABLE devices ADD COLUMN default_recovery_folder TEXT;
+ALTER TABLE devices ADD COLUMN default_recovery_volume_id TEXT
+    CHECK ((default_recovery_folder IS NULL) = (default_recovery_volume_id IS NULL));
 "#,
     },
 ];
@@ -885,6 +896,69 @@ impl SqliteStateStore {
                 params![device.as_str(), paused],
             )
             .map_err(|e| storage_err("Failed to save scheduling pause", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn bandwidth_limit_mib_s(
+        &self,
+        device: &DeviceId,
+    ) -> Result<Option<u32>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT bandwidth_limit_mib_s FROM devices WHERE id = ?1",
+                [device.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_err("Failed to read bandwidth limit", e))
+    }
+
+    pub(crate) fn set_bandwidth_limit(
+        &self,
+        device: &DeviceId,
+        limit: Option<u32>,
+    ) -> Result<(), ManagerError> {
+        self.conn
+            .execute(
+                "UPDATE devices SET bandwidth_limit_mib_s = ?2 WHERE id = ?1",
+                params![device.as_str(), limit],
+            )
+            .map_err(|e| storage_err("Failed to save bandwidth limit", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn default_recovery_folder(
+        &self,
+        device: &DeviceId,
+    ) -> Result<Option<(PathBuf, String)>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT default_recovery_folder, default_recovery_volume_id
+                 FROM devices WHERE id = ?1",
+                [device.as_str()],
+                |row| {
+                    if let Some(path) = row.get::<_, Option<String>>(0)? {
+                        Ok(Some((PathBuf::from(path), row.get(1)?)))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .map_err(|e| storage_err("Failed to read default recovery folder", e))
+    }
+
+    pub(crate) fn set_default_recovery_folder(
+        &self,
+        device: &DeviceId,
+        folder: Option<(&str, &str)>,
+    ) -> Result<(), ManagerError> {
+        let (path, volume_id) = folder.unzip();
+        self.conn
+            .execute(
+                "UPDATE devices SET default_recovery_folder = ?2, default_recovery_volume_id = ?3
+                 WHERE id = ?1",
+                params![device.as_str(), path, volume_id],
+            )
+            .map_err(|e| storage_err("Failed to save default recovery folder", e))?;
         Ok(())
     }
 
@@ -1964,6 +2038,64 @@ impl SqliteStateStore {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn device_preferences_migrate_from_v5_and_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.sqlite");
+        let device = DeviceRecord {
+            id: DeviceId::new("fixture"),
+            name: "Test device".into(),
+            created_at: "2026-11-20T00:00:00Z".into(),
+        };
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 5) {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations VALUES (?1, ?2, ?3)",
+                    params![migration.version, migration.name, device.created_at],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO devices (id, name, created_at, scheduling_paused) VALUES (?1, ?2, ?3, 1)",
+                params![device.id.as_str(), device.name, device.created_at],
+            ).unwrap();
+        }
+
+        let folder = tmp.path().join("Recovery");
+        {
+            let store = SqliteStateStore::open(&db).unwrap();
+            assert_eq!(store.applied_migrations().unwrap().last().unwrap().0, 6);
+            assert!(store.scheduling_paused(&device.id).unwrap());
+            assert_eq!(store.bandwidth_limit_mib_s(&device.id).unwrap(), None);
+            assert_eq!(store.default_recovery_folder(&device.id).unwrap(), None);
+            store.set_bandwidth_limit(&device.id, Some(40)).unwrap();
+            store
+                .set_default_recovery_folder(
+                    &device.id,
+                    Some((folder.to_str().unwrap(), "fixture-volume")),
+                )
+                .unwrap();
+        }
+        let store = SqliteStateStore::open(&db).unwrap();
+        assert_eq!(store.bandwidth_limit_mib_s(&device.id).unwrap(), Some(40));
+        assert_eq!(
+            store.default_recovery_folder(&device.id).unwrap(),
+            Some((folder, "fixture-volume".into()))
+        );
+        store.set_bandwidth_limit(&device.id, None).unwrap();
+        store.set_default_recovery_folder(&device.id, None).unwrap();
+        assert_eq!(store.bandwidth_limit_mib_s(&device.id).unwrap(), None);
+        assert_eq!(store.default_recovery_folder(&device.id).unwrap(), None);
+    }
 
     #[test]
     fn refuses_newer_schema_version_on_open() {

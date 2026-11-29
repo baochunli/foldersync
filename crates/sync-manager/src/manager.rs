@@ -20,7 +20,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rclone_adapter::{
     AuthUrlCallback, BackupDir2, InitPreference, LogEvent, LsJsonRequest, Outcome, OutputLimits,
     OutputLine, Path2, ProcessControl, RealProcessRunner, RunMode, SpawnOptions, StreamKind,
-    classify_run_outcome, parse_log_line,
+    classify_run_outcome, parse_log_line, request::MAX_BANDWIDTH_LIMIT_MIB_S,
 };
 use serde::{Deserialize, Serialize};
 use sync_core::{
@@ -32,7 +32,7 @@ use sync_core::{
     StdPathResolver, SupportedTypesPolicy, TransitionEffect, UserAction, apply_event,
     apply_user_action, available_actions, default_exclusion_patterns, status_text,
     validate_cloud_collection_identity_pair, validate_cloud_collections, validate_local_binding,
-    validate_local_layout,
+    validate_local_layout, validate_local_roots_disjoint,
 };
 use uuid::Uuid;
 
@@ -609,6 +609,8 @@ pub enum ManagerCommand {
     Resume {
         mapping_id: MappingId,
     },
+    SetBandwidthLimit(Option<u32>),
+    SetDefaultRecoveryFolder(Option<PathBuf>),
     SetSchedulingPaused {
         paused: bool,
     },
@@ -751,6 +753,8 @@ pub enum CommandOutcome {
     Resumed {
         mapping_id: MappingId,
     },
+    BandwidthLimitUpdated,
+    DefaultRecoveryFolderUpdated,
     SchedulingPauseUpdated {
         paused: bool,
     },
@@ -864,6 +868,55 @@ fn validate_recovery_root_dir_candidate(field: &str, path: &Path) -> Result<(), 
                     next_step: "Verify permissions on the recovery directory path.".to_string(),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+fn unavailable_default_recovery_folder(path: &Path) -> ManagerError {
+    ManagerError::PreflightRejected {
+        cause: format!(
+            "The default recovery folder `{}` is unavailable.",
+            path.display()
+        ),
+        next_step: "Reconnect its drive or choose an existing folder in Preferences.".into(),
+    }
+}
+
+fn recovery_preference_volume(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+) -> Result<MountedVolume, ManagerError> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        || !fs::canonicalize(path).is_ok_and(|actual| actual == path)
+    {
+        return Err(unavailable_default_recovery_folder(path));
+    }
+    probe
+        .probe(path)
+        .map_err(|_| unavailable_default_recovery_folder(path))
+}
+
+fn validate_recovery_preference_disjoint(base: &Path, synced: &Path) -> Result<(), ManagerError> {
+    validate_local_roots_disjoint(base, synced, &AncestorAwarePathResolver).map_err(|error| {
+        ManagerError::PreflightRejected {
+            cause: error.cause,
+            next_step: "Choose a default recovery folder outside all synced folders.".into(),
+        }
+    })
+}
+
+fn validate_recovery_preference_layout(
+    base: &Path,
+    mappings: &[MappingRecord],
+) -> Result<(), ManagerError> {
+    for mapping in mappings {
+        validate_recovery_preference_disjoint(base, &mapping.local_binding.resolved_path())?;
+        if let RemoteEndpoint::LocalDir(path) = RemoteEndpoint::from_db_cols(
+            &mapping.remote_endpoint_kind,
+            &mapping.remote_endpoint_value,
+        )? {
+            validate_recovery_preference_disjoint(base, &path)?;
         }
     }
     Ok(())
@@ -1164,6 +1217,7 @@ struct QueuedJob {
 struct ActiveRunControl {
     mapping_id: MappingId,
     run_id: RunId,
+    bandwidth_limit_mib_s: Option<u32>,
     stopper: Option<Arc<dyn LaunchStopper>>,
     stop_requested: bool,
     volume_lost: bool,
@@ -1275,6 +1329,8 @@ struct SharedState {
     archive_progress: Option<ArchiveStatus>,
     cancelled_init_attempts: BTreeSet<u64>,
     scheduling_paused: bool,
+    bandwidth_limit_mib_s: Option<u32>,
+    default_recovery_folder: Option<(PathBuf, String)>,
     schedules: Schedules,
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
     sizing: Option<ProcessControl>,
@@ -1429,6 +1485,8 @@ impl SyncManager {
         let (archive_originals, archive_problems) =
             recover_setup_archives(&state_dir, &store, volume_probe.as_ref())?;
         let scheduling_paused = store.scheduling_paused(&device.id)?;
+        let bandwidth_limit_mib_s = store.bandwidth_limit_mib_s(&device.id)?;
+        let default_recovery_folder = store.default_recovery_folder(&device.id)?;
         let opened_at = config.clock.now_utc();
         let schedules = restore_schedules(&store, opened_at)?;
 
@@ -1438,6 +1496,11 @@ impl SyncManager {
             active_job_mapping_id: None,
             queue_order: Vec::new(),
             scheduling_paused,
+            bandwidth_limit_mib_s,
+            active_bandwidth_limit_mib_s: None,
+            default_recovery_folder: default_recovery_folder
+                .as_ref()
+                .map(|(path, _)| path.clone()),
             mappings: Vec::new(),
             folder_sizes: Vec::new(),
             archives: Vec::new(),
@@ -1478,6 +1541,8 @@ impl SyncManager {
                 archive_progress: None,
                 cancelled_init_attempts: BTreeSet::new(),
                 scheduling_paused,
+                bandwidth_limit_mib_s,
+                default_recovery_folder,
                 schedules,
                 folder_sizes: BTreeMap::new(),
                 sizing: None,
@@ -2191,6 +2256,10 @@ impl SyncManager {
             ManagerCommand::SyncReadyMappings => self.handle_sync_ready_mappings(),
             ManagerCommand::Pause { mapping_id } => self.handle_pause(mapping_id),
             ManagerCommand::Resume { mapping_id } => self.handle_resume(mapping_id),
+            ManagerCommand::SetBandwidthLimit(limit) => self.handle_set_bandwidth_limit(limit),
+            ManagerCommand::SetDefaultRecoveryFolder(path) => {
+                self.handle_set_default_recovery_folder(path)
+            }
             ManagerCommand::SetSchedulingPaused { paused } => {
                 self.handle_set_scheduling_paused(paused)
             }
@@ -2351,6 +2420,68 @@ impl SyncManager {
         self.execute(ManagerCommand::Resume {
             mapping_id: mapping_id.into(),
         })
+    }
+
+    /// Saves the device-wide cap for transfers that have yet to start.
+    pub fn set_bandwidth_limit(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        self.execute(ManagerCommand::SetBandwidthLimit(limit))
+    }
+
+    pub fn set_default_recovery_folder(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        self.execute(ManagerCommand::SetDefaultRecoveryFolder(path))
+    }
+
+    /// Returns a unique child of the saved recovery folder for a new mapping.
+    /// If there is no preference, the caller uses the regular wizard default.
+    pub fn suggest_local_recovery_folder(
+        &self,
+        local: &Path,
+    ) -> Result<Option<PathBuf>, ManagerError> {
+        let guard = self.inner.state.lock().unwrap();
+        let Some((base, volume_id)) = &guard.default_recovery_folder else {
+            return Ok(None);
+        };
+        let volume = recovery_preference_volume(self.inner.volume_probe.as_ref(), base)?;
+        if &volume.identity.stable_id != volume_id {
+            return Err(unavailable_default_recovery_folder(base));
+        }
+        let mappings = guard.store.list_mappings()?;
+        validate_recovery_preference_layout(base, &mappings)?;
+        validate_recovery_preference_disjoint(base, local)?;
+        let name = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ManagerError::PreflightRejected {
+                cause: "The local folder needs a name for its recovery folder.".into(),
+                next_step: "Choose a local folder inside a mounted drive.".into(),
+            })?;
+        let used = mappings
+            .iter()
+            .map(|mapping| {
+                resolve_absolute_path("local recovery folder", &mapping.local_recovery_root)
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let mut candidate = base.join(name);
+        let mut suffix = 2;
+        loop {
+            validate_recovery_root_dir_candidate("Suggested recovery folder", &candidate)?;
+            let resolved =
+                reject_symlinks_under_root("suggested recovery folder", base, &candidate)?;
+            if !used.contains(&resolve_absolute_path(
+                "suggested recovery folder",
+                &resolved,
+            )?) {
+                return Ok(Some(resolved));
+            }
+            candidate = base.join(format!("{name} ({suffix})"));
+            suffix += 1;
+        }
     }
 
     pub fn set_scheduling_paused(&self, paused: bool) -> Result<CommandAcceptance, ManagerError> {
@@ -4213,6 +4344,70 @@ impl SyncManager {
                 mapping_ids: queued_ids,
             },
             snapshot,
+        })
+    }
+
+    fn handle_set_bandwidth_limit(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        if let Some(value) = limit
+            && !(1..=MAX_BANDWIDTH_LIMIT_MIB_S).contains(&value)
+        {
+            return Err(ManagerError::PreflightRejected {
+                cause: format!("Enter a whole number from 1 to {MAX_BANDWIDTH_LIMIT_MIB_S} MiB/s."),
+                next_step: "Choose No limit to remove the cap.".into(),
+            });
+        }
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.store.set_bandwidth_limit(&guard.device.id, limit)?;
+        guard.bandwidth_limit_mib_s = limit;
+        Ok(CommandAcceptance {
+            outcome: CommandOutcome::BandwidthLimitUpdated,
+            snapshot: publish_updated_snapshot(&self.inner, &mut guard)?,
+        })
+    }
+
+    fn handle_set_default_recovery_folder(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        let mut guard = self.inner.state.lock().unwrap();
+        let folder = path
+            .map(|path| {
+                if !path.is_absolute() {
+                    return Err(ManagerError::PreflightRejected {
+                        cause: "The default recovery folder must be an absolute path.".into(),
+                        next_step: "Choose an existing folder in Preferences.".into(),
+                    });
+                }
+                validate_recovery_root_dir_candidate("Default recovery folder", &path)?;
+                let canonical = fs::canonicalize(&path)
+                    .map_err(|_| unavailable_default_recovery_folder(&path))?;
+                let volume =
+                    recovery_preference_volume(self.inner.volume_probe.as_ref(), &canonical)?;
+                validate_recovery_preference_layout(&canonical, &guard.store.list_mappings()?)?;
+                Ok((canonical, volume.identity.stable_id))
+            })
+            .transpose()?;
+        let stored = folder
+            .as_ref()
+            .map(|(path, volume_id)| {
+                path.to_str()
+                    .map(|path| (path, volume_id.as_str()))
+                    .ok_or_else(|| ManagerError::PreflightRejected {
+                        cause: "The default recovery folder has an unsupported folder name.".into(),
+                        next_step: "Choose a different folder in Preferences.".into(),
+                    })
+            })
+            .transpose()?;
+        guard
+            .store
+            .set_default_recovery_folder(&guard.device.id, stored)?;
+        guard.default_recovery_folder = folder;
+        Ok(CommandAcceptance {
+            outcome: CommandOutcome::DefaultRecoveryFolderUpdated,
+            snapshot: publish_updated_snapshot(&self.inner, &mut guard)?,
         })
     }
 
@@ -6919,6 +7114,15 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .map(|job| job.mapping_id.clone())
             .collect(),
         scheduling_paused,
+        bandwidth_limit_mib_s: guard.bandwidth_limit_mib_s,
+        active_bandwidth_limit_mib_s: guard
+            .active_run
+            .as_ref()
+            .and_then(|run| run.bandwidth_limit_mib_s),
+        default_recovery_folder: guard
+            .default_recovery_folder
+            .as_ref()
+            .map(|(path, _)| path.clone()),
         mappings: views,
         folder_sizes: guard.folder_sizes.values().cloned().collect(),
         archives,
@@ -8089,6 +8293,7 @@ fn prepare_run_locked(
     guard.active_run = Some(ActiveRunControl {
         mapping_id: mapping.id.clone(),
         run_id: run_id.clone(),
+        bandwidth_limit_mib_s: guard.bandwidth_limit_mib_s,
         stopper: None,
         stop_requested: false,
         volume_lost: false,
@@ -8107,6 +8312,7 @@ fn prepare_run_locked(
         filters_file: generation.filters_file_path.clone(),
         check_filename: ACCESS_MARKER_FILENAME.to_string(),
         max_delete_percent: mapping.max_delete_percent,
+        bandwidth_limit_mib_s: guard.bandwidth_limit_mib_s,
         backup_dir1,
         backup_dir2,
     };

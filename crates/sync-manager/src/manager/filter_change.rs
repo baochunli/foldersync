@@ -821,7 +821,13 @@ impl Migration<'_> {
                 run,
                 first_move,
             };
-            if let Err(err) = drive.request.move_files(source, target, &list, &runner) {
+            if let Err(err) = drive.request.move_files(
+                source,
+                target,
+                &list,
+                prepared.plan.bandwidth_limit_mib_s,
+                &runner,
+            ) {
                 return Err(self.incomplete_move(
                     &mut prepared.log_file,
                     drive,

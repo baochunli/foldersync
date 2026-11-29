@@ -120,6 +120,7 @@ bisync
   --use-json-log
   --log-level INFO
   --stats 2s
+  [--bwlimit <N>M]                          # optional device cap in MiB/s
   [--drive-skip-gdocs --drive-skip-shortcuts]   # emitted only for Path2::DriveRemote
 ```
 
@@ -131,6 +132,22 @@ Initialization uses the same validated base profile, except:
 - `--resync-mode path1` (local has data, remote is newly empty) or
   `--resync-mode path2` (remote has data, local is empty) is emitted instead.
 - Ordinary runs never carry `--resync` or `--resync-mode`.
+
+### Optional bandwidth cap
+
+FolderSync captures the device preference when each transfer run starts.
+If set, it passes `--bwlimit <N>M` for first sync, resumed first sync,
+normal bisync, and the transfer phases of an exclusion change. First-sync
+archive uploads use the same bisync command. Rclone 1.76.0 interprets `M`
+as MiB/s (1,048,576 bytes per second) and applies the same rate to uploads
+and downloads. The allowed range is 1–1000 MiB/s. **No limit** omits the
+flag. A preference change takes effect on the next run without changing
+the active process or its configuration generation.
+
+Listings, marker checks, and config or authentication commands omit the
+flag. Exclusion moves retain their server-side-only safeguard
+(`--max-transfer=0`, `--cutoff-mode=hard`). The cap governs data moved by
+rclone on this device. Drive's server-side moves stay within Drive.
 
 ### Interrupted first-sync qualification
 

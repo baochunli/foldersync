@@ -367,3 +367,43 @@ fn retry_backoff_is_bounded_and_wake_revalidates_roots() {
     assert_eq!(fx.launcher.launched_plans().len(), 3);
     assert_eq!(fx.launcher.launched_plans()[2].mode, RunMode::Normal);
 }
+
+#[test]
+fn bandwidth_preference_is_captured_when_a_queued_run_starts() {
+    let fx = Fixture::new();
+    fx.add("first");
+    fx.initialize("first");
+    fx.add("second");
+    fx.initialize("second");
+
+    let manager = &fx.manager;
+    assert_eq!(manager.snapshot().bandwidth_limit_mib_s, None);
+    manager.set_bandwidth_limit(Some(25)).unwrap();
+    for invalid in [0, 1001, u32::MAX] {
+        let error = manager.set_bandwidth_limit(Some(invalid)).unwrap_err();
+        assert!(error.cause().contains("1 to 1000 MiB/s"));
+        assert_eq!(manager.snapshot().bandwidth_limit_mib_s, Some(25));
+    }
+    let (running, release) = fx.hold_next_run();
+    manager.run_now("first").unwrap();
+    running.recv_timeout(DEADLINE).unwrap();
+    fx.launcher.push_script(FakeLaunchScript::default());
+    let queued = manager.run_now("second").unwrap().snapshot;
+    assert_eq!(queued.queue_order, vec![MappingId::new("second")]);
+    let updated = manager.set_bandwidth_limit(Some(80)).unwrap().snapshot;
+    assert_eq!(updated.bandwidth_limit_mib_s, Some(80));
+    assert_eq!(updated.active_bandwidth_limit_mib_s, Some(25));
+    release.send(()).unwrap();
+    fx.idle();
+    let launched = fx.launcher.launched_plans();
+    assert_eq!(launched[2].bandwidth_limit_mib_s, Some(25));
+    assert_eq!(launched[3].bandwidth_limit_mib_s, Some(80));
+    assert_eq!(
+        manager
+            .set_bandwidth_limit(None)
+            .unwrap()
+            .snapshot
+            .bandwidth_limit_mib_s,
+        None
+    );
+}

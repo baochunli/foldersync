@@ -1435,6 +1435,9 @@ mod tests {
             run_args(&rt, &["--state-dir", state_arg, "scheduling", "pause"]).0,
             ExitCode::SUCCESS
         );
+        let manager = rt.open_manager(Some(state.clone()), None).unwrap();
+        manager.set_bandwidth_limit(Some(25)).unwrap();
+        manager.shutdown().unwrap();
         let store = SqliteStateStore::open(&state.join("state.sqlite")).unwrap();
         let device = store.get_default_device().unwrap().unwrap();
         secrets
@@ -1536,6 +1539,7 @@ mod tests {
         );
         assert_eq!(mapping["readiness"], "NeedsInitialization");
         assert_eq!(snapshot["scheduling_paused"], true);
+        assert_eq!(snapshot["bandwidth_limit_mib_s"], 25);
     }
 
     #[test]
