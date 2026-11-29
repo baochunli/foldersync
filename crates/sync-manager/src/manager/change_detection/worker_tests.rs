@@ -522,6 +522,120 @@ impl Fixture {
 }
 
 #[test]
+fn review2_stale_watch_falls_back_to_an_observation_before_skipping() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[(200, ROOT), (200, CLEAN), (200, ROOT), (200, CLEAN)]);
+    fx.open(feed);
+    fx.seed_live();
+    fx.manager()
+        .set_schedule_interval(fx.mapping.clone(), 60)
+        .unwrap();
+    assert!(fx.poll_live());
+    fx.automatic();
+    assert_eq!(fx.runs(), 1);
+    fx.automatic();
+    assert_eq!(
+        fx.runs(),
+        1,
+        "the fresh fallback observation should allow a skip"
+    );
+    assert_eq!(fx.skips(), 1);
+    assert_eq!(requests.join().unwrap().len(), 4);
+}
+
+#[test]
+fn review2_pending_change_counts_down_to_the_retry_deadline() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[(200, ROOT), (200, CLEAN)]);
+    fx.open(feed);
+    fx.seed_live();
+    assert!(fx.poll_live());
+    fx.sample_local();
+    let inner = &fx.manager().inner;
+    let now = fx.clock.now_utc();
+    let retry = now + TimeDelta::seconds(20);
+    let mut guard = inner.state.lock().unwrap();
+    let schedule = guard.schedules.get_mut(&fx.mapping).unwrap();
+    schedule.retry_at = Some(retry);
+    schedule.notice(now, ChangeCause::Local);
+    let snapshot = build_snapshot(&guard, fx.clock.as_ref()).unwrap();
+    let watch = snapshot.mappings[0].change_watch.as_ref().unwrap();
+    drop(guard);
+    assert_eq!(requests.join().unwrap().len(), 2);
+    assert_eq!(watch.pending_at, Some(retry));
+}
+
+fn manual_action_during_poll(
+    action: impl FnOnce(&SyncManager, MappingId) -> Result<CommandAcceptance, ManagerError>,
+) -> Option<CommandOutcome> {
+    let mut fx = Fixture::new()?;
+    let (feed, requests) = server(&[]);
+    fx.open(feed);
+    let manager = fx.manager();
+    let inner = &manager.inner;
+    let account = &fx.account;
+    let accepted = thread::scope(|scope| {
+        let (ready, poll_ready) = mpsc::sync_channel(1);
+        let poll = scope.spawn(move || {
+            let control = ProcessControl::default();
+            let held = inner.accounts.locked_drive(account, &control).unwrap();
+            inner.state.lock().unwrap().active_live_poll = Some(control.clone());
+            ready.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while control.check().is_ok() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let canceled = matches!(control.check(), Err(rclone_adapter::ProcessError::Canceled));
+            drop(held);
+            let mut guard = inner.state.lock().unwrap();
+            guard.active_live_poll = None;
+            inner.worker_cv.notify_all();
+            canceled
+        });
+        poll_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let result = action(manager, fx.mapping.clone());
+        assert!(
+            poll.join().unwrap(),
+            "manual action should cancel the live poll"
+        );
+        result.unwrap()
+    });
+    fx.idle();
+    assert!(requests.join().unwrap().is_empty());
+    Some(accepted.outcome)
+}
+
+#[test]
+fn review2_sync_now_cancels_a_live_poll_before_endpoint_preflight() {
+    let Some(outcome) = manual_action_during_poll(|manager, mapping| manager.run_now(mapping))
+    else {
+        return;
+    };
+    assert!(matches!(outcome, CommandOutcome::RunQueued { .. }));
+}
+
+#[test]
+fn review2_sync_all_cancels_a_live_poll_before_endpoint_preflight() {
+    let Some(outcome) = manual_action_during_poll(|manager, _| manager.sync_ready_mappings())
+    else {
+        return;
+    };
+    assert!(
+        matches!(outcome, CommandOutcome::ReadyMappingsQueued { mapping_ids } if mapping_ids.len() == 1)
+    );
+}
+
+#[test]
+fn review2_remove_mapping_cancels_a_live_poll() {
+    let Some(outcome) =
+        manual_action_during_poll(|manager, mapping| manager.remove_mapping(mapping))
+    else {
+        return;
+    };
+    assert!(matches!(outcome, CommandOutcome::MappingRemoved { .. }));
+}
+
+#[test]
 fn live_poll_reuses_proof_backs_off_and_checks_once_on_wake() {
     let Some(mut fx) = Fixture::new() else { return };
     let (feed, requests) = server(&[

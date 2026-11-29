@@ -1327,6 +1327,31 @@ fn cancel_live_poll(guard: &SharedState) {
     }
 }
 
+struct ManualSyncPriority<'a>(&'a ManagerInner);
+
+impl<'a> ManualSyncPriority<'a> {
+    fn acquire(inner: &'a ManagerInner) -> Self {
+        let mut guard = inner.state.lock().unwrap();
+        guard.manual_sync_preflights += 1;
+        cancel_live_poll(&guard);
+        // The scheduler clears this reservation only after releasing the
+        // account lock. Manual endpoint checks acquire that same lock.
+        drop(
+            inner
+                .worker_cv
+                .wait_while(guard, |state| state.active_live_poll.is_some())
+                .unwrap(),
+        );
+        Self(inner)
+    }
+}
+
+impl Drop for ManualSyncPriority<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().manual_sync_preflights -= 1;
+    }
+}
+
 fn cancel_auxiliary_operations(guard: &SharedState) {
     cancel_live_poll(guard);
     if let Some((_, control)) = &guard.active_unchanged_check {
@@ -1399,6 +1424,7 @@ struct SharedState {
     drive_poll_backoff: BTreeMap<AccountId, Instant>,
     drive_watches: BTreeMap<AccountId, change_detection::DriveWatch>,
     active_live_poll: Option<ProcessControl>,
+    manual_sync_preflights: usize,
     live_online: bool,
     offline_since: Option<DateTime<Utc>>,
     active_unchanged_check: Option<(MappingId, ProcessControl)>,
@@ -1646,6 +1672,7 @@ impl SyncManager {
                 drive_poll_backoff: BTreeMap::new(),
                 drive_watches: BTreeMap::new(),
                 active_live_poll: None,
+                manual_sync_preflights: 0,
                 live_online: false,
                 offline_since: None,
                 active_unchanged_check: None,
@@ -4360,6 +4387,7 @@ impl SyncManager {
     }
 
     fn handle_run_now(&self, mapping_id: MappingId) -> Result<CommandAcceptance, ManagerError> {
+        let _priority = ManualSyncPriority::acquire(&self.inner);
         let mut checked = read_mapping_check(&self.inner, &mapping_id)?;
         let mut guard = self.inner.state.lock().unwrap();
         if guard.storage_blocked_mappings.contains(&mapping_id) {
@@ -4523,6 +4551,7 @@ impl SyncManager {
     }
 
     fn handle_sync_ready_mappings(&self) -> Result<CommandAcceptance, ManagerError> {
+        let _priority = ManualSyncPriority::acquire(&self.inner);
         let candidates = mapping_check_inputs(&self.inner, true)?;
         let checks = candidates
             .into_iter()
@@ -5003,6 +5032,7 @@ impl SyncManager {
         guard.storage_blocked_mappings.remove(&mapping.id);
         // Deletes only DB records; local folder, cloud folder, and recovery copies stay untouched (§7).
         guard.store.delete_mapping_cascade(&mapping.id)?;
+        cancel_live_poll(&guard);
         guard.skip_baselines.remove(&mapping.id);
         journal.forget_completed()?;
         guard.volumes.remove(&mapping.id);
@@ -7913,11 +7943,10 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                     return None;
                 }
                 Some(ChangeWatchSnapshot {
-                    pending_at: schedule.pending.as_ref().map(|pending| {
-                        schedule
-                            .retry_at
-                            .map_or(pending.due_at(), |retry| retry.max(pending.due_at()))
-                    }),
+                    pending_at: schedule
+                        .pending
+                        .as_ref()
+                        .map(|pending| schedule.retry_at.unwrap_or_else(|| pending.due_at())),
                     local_checked_at: schedule.local_checked_at,
                     drive_checked_at: drive.last_checked,
                 })

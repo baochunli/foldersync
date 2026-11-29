@@ -372,6 +372,7 @@ pub(super) fn next_account_poll(
         || guard.scheduling_paused
         || guard.shutdown
         || !guard.job_queue.is_empty()
+        || guard.manual_sync_preflights != 0
         || guard.preflight_mapping.is_some()
         || guard.active_live_poll.is_some()
     {
@@ -626,11 +627,9 @@ fn remote_version(
                     .last_checked
                     .is_some_and(|at| now >= at && now - at <= WATCH_POLL_INTERVAL)
                 && watch.cursor == guard.store.drive_change_cursor(&drive.account.id)?;
-            return if fresh {
-                guard.store.drive_change_version(mapping_id).map(Some)
-            } else {
-                Ok(None)
-            };
+            if fresh {
+                return guard.store.drive_change_version(mapping_id).map(Some);
+            }
         }
     }
     Ok(observe_remote(inner, drive, mapping_id))

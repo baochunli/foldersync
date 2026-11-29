@@ -240,6 +240,23 @@ mod macos {
         }
     }
 
+    pub(super) fn state_ignore_prefix(
+        path: &Path,
+        volume: &MountedVolume,
+        device: u64,
+    ) -> Option<PathBuf> {
+        let path = fs::canonicalize(path).ok()?;
+        let metadata = fs::metadata(&path).ok()?;
+        if metadata.dev() != device {
+            return None;
+        }
+        let relative = path
+            .strip_prefix(&volume.mount_path)
+            .or_else(|_| path.strip_prefix(volume.binding_mount(&path)))
+            .ok()?;
+        (!relative.as_os_str().is_empty()).then(|| relative.to_owned())
+    }
+
     fn checkpoint(
         streams: &mut BTreeMap<libc::dev_t, Stream>,
         root: &Path,
@@ -281,17 +298,8 @@ mod macos {
             if streams.len() >= 32 {
                 streams.clear();
             }
-            let ignored = state_dir.and_then(|path| {
-                let metadata = fs::metadata(path).ok()?;
-                if metadata.dev() != identity.dev() {
-                    return None;
-                }
-                let relative = path
-                    .strip_prefix(&volume.mount_path)
-                    .or_else(|_| path.strip_prefix(volume.binding_mount(path)))
-                    .ok()?;
-                (!relative.as_os_str().is_empty()).then(|| relative.to_owned())
-            });
+            let ignored =
+                state_dir.and_then(|path| state_ignore_prefix(path, volume, identity.dev()));
             streams.insert(
                 device,
                 Stream::start(
@@ -487,6 +495,47 @@ mod tests {
         assert!(point.same_tree(&journal.checkpoint(root, 7).unwrap()));
         journal.observe(Some(Path::new("Mapped/from-bisync")), 22, false);
         assert!(!point.same_tree(&journal.checkpoint(root, 7).unwrap()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn review2_ignores_canonical_state_events_when_state_uses_an_alias() {
+        use std::{
+            fs,
+            os::unix::fs::{MetadataExt, symlink},
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let mount = fs::canonicalize(scratch.path()).unwrap();
+        let state_dir = mount.join("private/state");
+        fs::create_dir_all(&state_dir).unwrap();
+        symlink(mount.join("private"), mount.join("alias")).unwrap();
+        let volume = MountedVolume {
+            identity: sync_core::VolumeIdentity::new(sync_core::VolumeKind::Internal, "fixture"),
+            mount_path: mount.clone(),
+            display_name: "Fixture".into(),
+            filesystem: "apfs".into(),
+            space: super::super::DiskSpaceInfo {
+                free_bytes: 0,
+                total_bytes: 0,
+            },
+        };
+        let mut journal = JournalState::new("journal".into());
+        journal.ignored = macos::state_ignore_prefix(
+            &mount.join("alias/state"),
+            &volume,
+            fs::metadata(&mount).unwrap().dev(),
+        );
+        let mapping = Path::new("Mapped");
+        let fence = journal.checkpoint(mapping, 7).unwrap();
+        journal.observe(
+            Some(Path::new("private/state/runs/output.ndjson")),
+            21,
+            true,
+        );
+        assert!(fence.same_tree(&journal.checkpoint(mapping, 7).unwrap()));
+        journal.observe(Some(Path::new("elsewhere/hardlink")), 22, true);
+        assert!(!fence.same_tree(&journal.checkpoint(mapping, 7).unwrap()));
     }
 
     #[test]
