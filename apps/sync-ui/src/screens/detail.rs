@@ -1020,6 +1020,7 @@ mod tests {
     fn DetailFixture() -> impl IntoElement {
         let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
         let mapping_id = MappingId::new("documents");
+        ctrl.navigate(ScreenRoute::MappingDetail(mapping_id.clone()));
         ctrl.snapshot.update(|snap| {
             for (folder, path) in [
                 ("Retained", Some("/Fixture/Originals/Documents/Retained")),
@@ -1047,6 +1048,8 @@ mod tests {
                 })
                 .child(text(label))
         };
+        let reopen = ctrl.clone();
+        let reopen_id = mapping_id.clone();
         view()
             .child(choose_recovery(
                 "Choose connected test folder",
@@ -1056,6 +1059,14 @@ mod tests {
                 "Choose disconnected test folder",
                 "/Volumes/PhotoSSD/Recovery",
             ))
+            .child(
+                nsh_base::button()
+                    .on_press(move || {
+                        reopen.navigate(ScreenRoute::Overview);
+                        reopen.navigate(ScreenRoute::MappingDetail(reopen_id.clone()));
+                    })
+                    .child(text("Reopen mapping")),
+            )
             .child(detail_view(ctrl, mapping_id))
     }
 
@@ -1088,6 +1099,9 @@ mod tests {
 
         app.press("text:Choose disconnected test folder").unwrap();
         assert!(content(&app).contains("Local recovery folder must be on a connected volume."));
+        assert!(content(&app).contains("/Volumes/WorkSSD/ChosenRecovery"));
+        app.press("text:Reopen mapping").unwrap();
+        assert!(!content(&app).contains("Local recovery folder must be on a connected volume."));
         assert!(content(&app).contains("/Volumes/WorkSSD/ChosenRecovery"));
     }
 

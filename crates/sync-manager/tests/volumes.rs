@@ -117,6 +117,13 @@ fn recovery_location_validates_overlap_symlinks_and_disconnected_volumes() {
     let fixture = Fixture::new();
     let (manager, probe) = open_with_fixture_disk(&fixture);
     let id = MappingId::new("notes");
+    assert_eq!(
+        manager
+            .change_local_recovery_root(&id, Path::new(""))
+            .unwrap_err()
+            .cause(),
+        "The local recovery folder path is empty."
+    );
     for folder in [
         "other-local",
         "other-remote",
@@ -257,6 +264,11 @@ fn recovery_location_changes_next_run_and_preserves_old_recovery_copies() {
         original.backup_dir1
     );
 
+    for number in 0..5 {
+        manager
+            .change_local_recovery_root(&id, &fixture.path(&format!("empty-recovery-{number}")))
+            .unwrap();
+    }
     let final_root = fixture.path("final-recovery/notes");
     let change = manager
         .change_local_recovery_root(&id, &final_root)
@@ -300,6 +312,39 @@ fn recovery_location_changes_next_run_and_preserves_old_recovery_copies() {
     assert!(run.backup_dir1.starts_with(final_root));
     assert!(Path::new(&run.backup_dir2).starts_with(fixture.path("remote-recovery")));
     assert!(original.backup_dir1.join("previous.txt").is_file());
+}
+
+#[test]
+fn recovery_location_retains_history_when_an_old_volume_is_disconnected() {
+    let fixture = Fixture::new();
+    let (manager, probe) = open_with_fixture_disk(&fixture);
+    let id = MappingId::new("notes");
+    let old_root = probe.original.join("old-recovery");
+    manager.change_local_recovery_root(&id, &old_root).unwrap();
+    fs::write(old_root.join("earlier.txt"), b"earlier recovery copy").unwrap();
+
+    // Simulate an unmounted disk leaving an empty mount path behind.
+    let offline = fixture.path("offline-recovery");
+    fs::rename(&old_root, &offline).unwrap();
+    fs::create_dir(&old_root).unwrap();
+    probe.set(Mount::Missing);
+    for number in 0..6 {
+        manager
+            .change_local_recovery_root(&id, &fixture.path(&format!("empty-recovery-{number}")))
+            .unwrap();
+    }
+
+    fs::remove_dir(&old_root).unwrap();
+    fs::rename(offline, &old_root).unwrap();
+    probe.set(Mount::Connected);
+    let change = manager
+        .change_local_recovery_root(&id, &fixture.path("final-recovery"))
+        .unwrap();
+    assert!(
+        change.snapshot.mappings[0]
+            .previous_local_recovery_roots
+            .contains(&old_root)
+    );
 }
 
 #[test]

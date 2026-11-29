@@ -91,6 +91,11 @@ impl DemoSource {
                 snap.status_notice = None;
             }
             UiCommand::PollFinderActions => {}
+            UiCommand::DismissRecoveryChangeError(id) => {
+                if let Some(mapping) = snap.mappings.iter_mut().find(|mapping| mapping.id == id) {
+                    mapping.recovery_change_error = None;
+                }
+            }
             UiCommand::RefreshArchivedOriginals(_) => {}
             UiCommand::ChangeLocalRecoveryFolder { mapping_id, path } => {
                 let path = normalize_path(&path);
@@ -1284,9 +1289,9 @@ impl DemoSource {
                 // #3: Persist an Unconfigured draft mapping into the list so it can be resumed later.
                 let id = upsert_wizard_mapping(&mut snap, MappingState::unconfigured());
                 snap.wizard.editing_mapping_id = Some(id.clone());
-                self.saved_wizards
-                    .borrow_mut()
-                    .insert(id, snap.wizard.clone());
+                let mut saved = snap.wizard.clone();
+                saved.archived_originals_root = saved.selected_archived_originals_root();
+                self.saved_wizards.borrow_mut().insert(id, saved);
                 let name = snap.wizard.selected_folder.clone();
                 self.push_event(
                     &mut snap,
@@ -2042,9 +2047,9 @@ fn upsert_wizard_mapping(snap: &mut UiSnapshot, state: MappingState) -> MappingI
         false,
     );
 
+    new_record.archived_originals_root = draft.selected_archived_originals_root();
     new_record.custom_exclusions = draft.custom_patterns;
     new_record.local_recovery_volume = draft.local_recovery_volume;
-    new_record.archived_originals_root = draft.archived_originals_root;
     if let Some(existing) = snap.mappings.iter_mut().find(|m| m.id == id) {
         *existing = new_record;
     } else {
@@ -4050,4 +4055,70 @@ fn low_space_recovery_folder_matches_mapping_volume() {
         &item.kind,
         AttentionKind::LowSpaceAdvisory { recovery_path: Some(path), .. } if path == on_volume
     )));
+}
+
+#[cfg(test)]
+fn demo_with_archive_choices() -> DemoSource {
+    let demo = DemoSource::default();
+    demo.dispatch(UiCommand::WizardSetLocalPath(
+        "/Volumes/WorkSSD/Projects".to_owned(),
+    ));
+    demo.dispatch(UiCommand::WizardSetReviewScenario(
+        ReviewScenario::LocalToCloud,
+    ));
+    let snapshot = demo.dispatch(UiCommand::WizardSetStep(WizardStep::Subfolders));
+    assert!(snapshot.wizard.selected_archives().next().is_some());
+    demo
+}
+
+#[cfg(test)]
+#[test]
+fn archive_destination_resets_after_switching_synced_volumes() {
+    use std::path::Path;
+
+    let demo = demo_with_archive_choices();
+    let original_root = "/Volumes/WorkSSD/Originals";
+    let chosen = demo.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        original_root.to_owned(),
+    ));
+    assert_eq!(
+        chosen.wizard.archived_originals_root.as_deref(),
+        Some(Path::new(original_root))
+    );
+    assert!(chosen.wizard.archive_errors.is_empty());
+
+    demo.dispatch(UiCommand::WizardSetStep(WizardStep::Location));
+    let changed = demo.dispatch(UiCommand::WizardSetLocalPath(
+        "/Fixture/Projects".to_owned(),
+    ));
+    assert_eq!(changed.wizard.volume_name, "Internal SSD");
+    assert!(changed.wizard.archived_originals_root.is_none());
+    assert!(changed.wizard.archive_errors.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn archive_destination_is_omitted_from_unarchived_demo_drafts() {
+    let demo = demo_with_archive_choices();
+    let invalid = demo.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        "/Fixture/Originals".to_owned(),
+    ));
+    assert!(!invalid.wizard.archive_errors.is_empty());
+    demo.dispatch(UiCommand::WizardSetAllArchives(
+        crate::contract::ArchiveBulkAction::UntickAll,
+    ));
+
+    let saved = demo.dispatch(UiCommand::WizardSaveDraft);
+    let id = saved.wizard.editing_mapping_id.clone().unwrap();
+    assert!(
+        saved
+            .mapping(&id)
+            .unwrap()
+            .archived_originals_root
+            .is_none()
+    );
+    demo.dispatch(UiCommand::WizardReset);
+    let resumed = demo.dispatch(UiCommand::ResumeDraft(id));
+    assert!(resumed.wizard.archived_originals_root.is_none());
+    assert!(resumed.wizard.selected_archives().next().is_none());
 }

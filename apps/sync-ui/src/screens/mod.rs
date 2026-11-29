@@ -194,9 +194,15 @@ impl AppController {
 
     /// Navigates to a route in the content area.
     pub fn navigate(&self, route: ScreenRoute) {
-        if route != ScreenRoute::AddMapping && self.route.get_untracked() == ScreenRoute::AddMapping
-        {
-            self.send(UiCommand::WizardLeave);
+        let previous = self.route.get_untracked();
+        if route != previous {
+            match previous {
+                ScreenRoute::AddMapping => self.send(UiCommand::WizardLeave),
+                ScreenRoute::MappingDetail(id) => {
+                    self.send(UiCommand::DismissRecoveryChangeError(id))
+                }
+                _ => {}
+            }
         }
         if let ScreenRoute::MappingDetail(id) = &route {
             self.send(UiCommand::RefreshArchivedOriginals(id.clone()));

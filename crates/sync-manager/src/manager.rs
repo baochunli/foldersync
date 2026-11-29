@@ -4696,6 +4696,12 @@ impl SyncManager {
             });
         }
 
+        if path.as_os_str().is_empty() {
+            return Err(ManagerError::PreflightRejected {
+                cause: "The local recovery folder path is empty.".to_owned(),
+                next_step: "Choose a folder on a connected drive.".to_owned(),
+            });
+        }
         let path = std::path::absolute(path).map_err(|err| ManagerError::PreflightRejected {
             cause: format!("Could not resolve the selected recovery folder. {err}"),
             next_step: "Choose a folder on a connected drive.".to_owned(),
@@ -4794,10 +4800,14 @@ impl SyncManager {
         }
 
         let old_root = std::mem::replace(&mut mapping.local_recovery_root, recovery_root);
-        mapping
-            .previous_local_recovery_roots
-            .retain(|path| path != &mapping.local_recovery_root);
         mapping.previous_local_recovery_roots.insert(0, old_root);
+        mapping.previous_local_recovery_roots.retain(|path| {
+            // An unavailable drive may still contain earlier recovery copies.
+            let known_empty = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+                && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+                && self.detect_recovery_volume(path).is_ok();
+            path != &mapping.local_recovery_root && !known_empty
+        });
         mapping
             .previous_local_recovery_roots
             .truncate(MAX_PREVIOUS_RECOVERY_ROOTS);
@@ -6609,7 +6619,12 @@ fn validate_archive_layout(
                 "Choose an ordinary archived-originals folder.",
             ));
         }
-        let chosen = reject_symlinks_under_root("archived originals", Path::new("/"), chosen)?;
+        let chosen = reject_symlinks_under_root("archived originals", Path::new("/"), chosen)
+            .map_err(|_| {
+                archive_rejected(
+                    "Choose an accessible folder for archived originals with no symbolic links in its path.",
+                )
+            })?;
         let actual = detect_directory_volume_with(
             inner.volume_probe.as_ref(),
             &chosen,

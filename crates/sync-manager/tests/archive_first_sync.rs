@@ -449,7 +449,10 @@ fn archived_originals_folder_rejects_other_volumes_overlap_and_symlinks() {
         (fixture.local.parent().unwrap().to_owned(), "overlaps"),
         (neighbor.join("originals"), "overlaps"),
         (command.local_recovery_root.join("originals"), "overlaps"),
-        (alias, "symbolic link"),
+        (
+            alias,
+            "Choose an accessible folder for archived originals with no symbolic links in its path.",
+        ),
     ] {
         command.archived_originals_root = Some(candidate.clone());
         let preview = manager
@@ -487,7 +490,9 @@ fn archived_originals_folder_rejects_other_volumes_overlap_and_symlinks() {
         &ProcessControl::default(),
         &mut sync_manager::WizardInventoryCache::default(),
     );
-    assert!(actual.err().unwrap().cause().contains("symbolic link"));
+    assert!(actual.err().unwrap().cause().contains(
+        "Choose an accessible folder for archived originals with no symbolic links in its path."
+    ));
     assert!(fixture.local.join("Finished").is_dir());
     assert!(!fixture.local.join("Finished.zip").exists());
     manager.shutdown().unwrap();

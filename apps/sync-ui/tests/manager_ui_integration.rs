@@ -525,6 +525,89 @@ fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
 }
 
 #[test]
+fn unticking_all_archives_allows_saving_and_starting_after_an_invalid_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
+        setup_dirs(tmp.path());
+    let active = local_folder.join("Active");
+    fs::create_dir(&active).unwrap();
+    fs::write(active.join("notes.txt"), b"recent").unwrap();
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    launcher.push_script(FakeLaunchScript::default());
+    let mgr = ManagerSource::spawn_for_app(test_mgr_config(
+        state_dir,
+        finder_dir,
+        launcher,
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    configure_fixture_wizard(
+        &mgr,
+        &remote_parent,
+        &remote_folder,
+        &local_folder,
+        &local_recovery,
+    );
+    mgr.dispatch(UiCommand::WizardSetStep(WizardStep::Subfolders));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.step == WizardStep::Subfolders && !s.wizard.location_check_pending
+    });
+    mgr.dispatch(UiCommand::WizardToggleArchive("Active".into()));
+    let invalid = fs::canonicalize(&local_folder).unwrap().join("originals");
+    mgr.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        invalid.to_string_lossy().into_owned(),
+    ));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard
+            .archive_errors
+            .iter()
+            .any(|error| error.contains("overlaps"))
+    });
+    mgr.dispatch(UiCommand::WizardSetAllArchives(
+        nsh_app_sync_ui::contract::ArchiveBulkAction::UntickAll,
+    ));
+    mgr.dispatch(UiCommand::WizardSaveDraft);
+    let save_completed = drain_control_until(&mgr, Duration::from_secs(5), |event| {
+        matches!(event, UiControlEvent::Navigate(ScreenRoute::Overview))
+    });
+    let saved = mgr.snapshot();
+    assert!(save_completed.is_some(), "{:?}", saved.action_error);
+    let id = saved.mappings[0].id.clone();
+    assert!(saved.mappings[0].archived_originals_root.is_none());
+    mgr.dispatch(UiCommand::ResumeDraft(id.clone()));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.editing_mapping_id.as_ref() == Some(&id)
+            && s.wizard.step == WizardStep::Location
+            && !s.wizard.location_check_pending
+    });
+    mgr.dispatch(UiCommand::WizardSetStep(WizardStep::Review));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.step == WizardStep::Review && !s.wizard.location_check_pending
+    });
+    mgr.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    mgr.dispatch(UiCommand::WizardStartFirstSync);
+    let ready = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.first_sync_error.is_some()
+            || s.mapping(&id)
+                .is_some_and(|m| m.state.readiness() == Readiness::Ready)
+    });
+    assert!(
+        ready.wizard.first_sync_error.is_none(),
+        "{:?}",
+        ready.wizard.first_sync_error
+    );
+    assert!(
+        ready
+            .mapping(&id)
+            .unwrap()
+            .archived_originals_root
+            .is_none()
+    );
+    assert!(active.join("notes.txt").is_file());
+    assert!(!invalid.exists());
+    mgr.shutdown();
+}
+
+#[test]
 fn manager_source_add_init_sync_now_real_pinned_rclone() {
     let Some(rclone_bin) = pinned_rclone_path() else {
         eprintln!(

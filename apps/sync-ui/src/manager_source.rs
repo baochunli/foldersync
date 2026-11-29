@@ -1684,7 +1684,9 @@ fn handle_ui_command(
 ) -> (Option<ScreenRoute>, Option<(u64, SystemActionRequest)>) {
     if !matches!(
         cmd,
-        UiCommand::WizardLeave | UiCommand::RefreshArchivedOriginals(_)
+        UiCommand::WizardLeave
+            | UiCommand::DismissRecoveryChangeError(_)
+            | UiCommand::RefreshArchivedOriginals(_)
     ) {
         state.status_notice = None;
         state.action_error = None;
@@ -1715,6 +1717,13 @@ fn handle_ui_command(
                     .err()
                     .map(|error| (mapping_id, manager_error_text(error)));
             }
+            (None, None)
+        }
+        UiCommand::DismissRecoveryChangeError(id) => {
+            state.recovery_change_error = state
+                .recovery_change_error
+                .take()
+                .filter(|(mapping_id, _)| *mapping_id != id);
             (None, None)
         }
         UiCommand::RefreshArchivedOriginals(id) => {
@@ -4012,8 +4021,7 @@ fn build_mapping_command(
         )
         .map_err(|err| format!("{} {}", err.cause(), err.next_step()))?;
         cmd.extra_exclusions = wizard.extra_exclusions();
-        cmd.archived_originals_root
-            .clone_from(&wizard.archived_originals_root);
+        cmd.archived_originals_root = wizard.selected_archived_originals_root();
         return Ok(cmd);
     }
     let remote_rec = if wizard.cloud_recovery_path.trim().is_empty() {
@@ -4037,8 +4045,7 @@ fn build_mapping_command(
     .map_err(|err| format!("{} {}", err.cause(), err.next_step()))?;
 
     cmd.extra_exclusions = wizard.extra_exclusions();
-    cmd.archived_originals_root
-        .clone_from(&wizard.archived_originals_root);
+    cmd.archived_originals_root = wizard.selected_archived_originals_root();
     Ok(cmd)
 }
 

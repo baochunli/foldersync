@@ -1605,6 +1605,11 @@ impl WizardDraft {
             .filter(|item| self.archive_origin(item) != ArchiveChoiceOrigin::Declined)
     }
 
+    pub(crate) fn selected_archived_originals_root(&self) -> Option<PathBuf> {
+        self.selected_archives().next()?;
+        self.archived_originals_root.clone()
+    }
+
     pub(crate) fn selected_archive_choices(&self) -> ArchiveChoices {
         self.selected_archives()
             .map(|item| {
@@ -1673,6 +1678,7 @@ impl WizardDraft {
         self.archive_choices.clear();
         self.checked_archives.clear();
         self.archive_holding_folder = None;
+        self.archived_originals_root = None;
         self.archive_errors.clear();
     }
 
@@ -2131,6 +2137,7 @@ pub enum UiCommand {
         mapping_id: MappingId,
         path: String,
     },
+    DismissRecoveryChangeError(MappingId),
     RefreshArchivedOriginals(MappingId),
     PreviewFilterChange,
     ApplyFilterChange,
