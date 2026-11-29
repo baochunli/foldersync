@@ -416,19 +416,13 @@ fn recovery_folder_card(ctrl: AppController, folder: Option<&std::path::Path>) -
                 .child(app_button(
                     "Choose…", BtnKind::Default, true, false, None, None,
                     move || {
-                        let choose = choose.clone();
-                        let answer = pick_paths(
+                        let receiver = choose.clone();
+                        choose.pick_path(
                             OpenDialog::folders()
                                 .title("Choose default recovery folder")
                                 .button_label("Choose"),
+                            move |path| receiver.send(UiCommand::SetDefaultRecoveryFolder(Some(path))),
                         );
-                        spawn(async move {
-                            if let Ok(Some(paths)) = answer.await
-                                && let Some(path) = paths.into_iter().next()
-                            {
-                                choose.send(UiCommand::SetDefaultRecoveryFolder(Some(path)));
-                            }
-                        });
                     },
                 ).test_id("prefs-recovery-choose"))
                 .child(app_button(

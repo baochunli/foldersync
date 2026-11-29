@@ -53,11 +53,23 @@ fn finder_status_json_is_valid_v1_atomic_and_updated_on_state_changes() {
         "Darwin snapshot notification must be posted after initial status.json write"
     );
 
-    // Check atomic write left no temp files and used private permissions.
-    let entries: Vec<String> = fs::read_dir(&finder_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    // Check atomic writes leave no temp files and use private permissions. The
+    // scheduling loop may publish again right after startup, so allow an
+    // in-flight write to finish before checking for leftovers.
+    let list = || -> Vec<String> {
+        let mut entries: Vec<String> = fs::read_dir(&finder_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut entries = list();
+    while entries != ["status.json"] && std::time::Instant::now() < settle_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        entries = list();
+    }
     assert_eq!(entries, vec!["status.json".to_string()]);
     let mode = fs::metadata(&status_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);

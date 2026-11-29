@@ -529,25 +529,21 @@ pub fn run_inspection_view(
                                     let c = c_copy.clone();
                                     let rid_c = rid.clone();
                                     let rel_c = rel.clone();
-                                    let answer = pick_paths(
+                                    c_copy.pick_path(
                                         OpenDialog::folders()
                                             .title(
                                                 "Choose inspection folder (outside synced folders)",
                                             )
                                             .button_label("Copy here"),
-                                    );
-                                    spawn(async move {
-                                        if let Ok(Some(paths)) = answer.await
-                                            && let Some(first) = paths.first()
-                                        {
+                                        move |first| {
                                             c.send(UiCommand::CopyRecoveryCopyToInspection {
                                                 run_id: rid_c,
                                                 is_remote,
                                                 relative_path: rel_c,
                                                 dest_dir: first.to_string_lossy().into_owned(),
                                             });
-                                        }
-                                    });
+                                        },
+                                    );
                                 },
                             )
                             .test_id(&btn_tid),

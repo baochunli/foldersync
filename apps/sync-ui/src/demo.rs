@@ -55,6 +55,8 @@ pub struct DemoSource {
     snapshot: RefCell<UiSnapshot>,
     saved_wizards: RefCell<BTreeMap<MappingId, WizardDraft>>,
     preview_wizard_check: Cell<bool>,
+    next_folder_creation: Cell<u64>,
+    folder_creation: RefCell<Option<(u64, String)>>,
     next_event_id: RefCell<u64>,
     prior_account_status: RefCell<BTreeMap<AccountId, AccountStatus>>,
     system_actions: Arc<dyn SystemActions>,
@@ -80,6 +82,8 @@ impl DemoSource {
             snapshot: RefCell::new(snap),
             saved_wizards: RefCell::new(BTreeMap::new()),
             preview_wizard_check: Cell::new(false),
+            next_folder_creation: Cell::new(0),
+            folder_creation: RefCell::new(None),
             next_event_id: RefCell::new(100),
             prior_account_status: RefCell::new(BTreeMap::new()),
             system_actions,
@@ -91,12 +95,59 @@ impl DemoSource {
         self.snapshot.borrow().clone()
     }
 
+    pub(crate) fn pending_folder_creation(&self) -> Option<u64> {
+        self.folder_creation.borrow().as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn finish_folder_creation(&self, id: u64) -> Option<UiSnapshot> {
+        if self.pending_folder_creation() != Some(id) {
+            return None;
+        }
+        let (_, name) = self.folder_creation.borrow_mut().take()?;
+        let mut snap = self.snapshot.borrow_mut();
+        snap.wizard.transition_check = None;
+        if snap
+            .cloud_catalog
+            .iter()
+            .any(|item| item.name.eq_ignore_ascii_case(&name))
+        {
+            snap.action_error = Some(format!(
+                "The name `{name}` is already used in Data. Choose a different folder name."
+            ));
+        } else {
+            snap.cloud_catalog.push(CloudFolderCandidate {
+                name: name.clone(),
+                collection: None,
+                size: FolderSize::Known {
+                    bytes: 0,
+                    files: Some(0),
+                    measured_at: None,
+                },
+                on_this_mac: None,
+                used_by_other_computer: false,
+            });
+            apply_wizard_folder_selection(&mut snap, &name);
+            snap.wizard.review_scenario = ReviewScenario::LocalToCloud;
+            snap.wizard.marker_reused = false;
+            snap.wizard.cloud_file_count = Some(0);
+            snap.wizard.cloud_total_bytes = Some(0);
+            snap.wizard.local_file_count = Some(240);
+            snap.wizard.local_total_bytes = Some(1_200_000_000);
+            recompute_wizard_checks(&mut snap);
+        }
+        Some(snap.clone())
+    }
+
     /// Applies a `UiCommand` strictly in memory and returns the updated snapshot.
     pub fn dispatch(&self, cmd: UiCommand) -> UiSnapshot {
         let mut snap = self.snapshot.borrow_mut();
+        if self.pending_folder_creation().is_some() && cmd.conflicts_with_folder_creation() {
+            return snap.clone();
+        }
         snap.status_notice = None;
         match cmd {
             UiCommand::DemoSetPreset(preset) => {
+                self.folder_creation.borrow_mut().take();
                 self.saved_wizards.borrow_mut().clear();
                 *snap = build_snapshot(preset);
                 self.prior_account_status.borrow_mut().clear();
@@ -1093,6 +1144,9 @@ impl DemoSource {
             UiCommand::WizardSelectAccount(acct) => {
                 cancel_demo_size(&mut snap);
                 if snap.wizard.selected_account != acct {
+                    if self.folder_creation.borrow_mut().take().is_some() {
+                        snap.wizard.transition_check = None;
+                    }
                     snap.wizard.reset_suggestions();
                     snap.wizard.reset_archive_choices();
                 }
@@ -1121,6 +1175,7 @@ impl DemoSource {
             }
             UiCommand::WizardCancelFolderSize => cancel_demo_size(&mut snap),
             UiCommand::WizardLeave => {
+                self.folder_creation.borrow_mut().take();
                 self.preview_wizard_check.set(false);
                 if snap.wizard.transition_check.take().is_some() {
                     snap.wizard.location_check_pending = false;
@@ -1143,34 +1198,16 @@ impl DemoSource {
             }
             UiCommand::WizardCreateNewFolder(name) => {
                 let name = name.trim();
-                if snap
-                    .cloud_catalog
-                    .iter()
-                    .any(|item| item.name.eq_ignore_ascii_case(name))
+                if !name.is_empty()
+                    && snap.wizard.step == WizardStep::Folder
+                    && snap.wizard.transition_check.is_none()
+                    && !snap.folder_size_pending
                 {
-                    snap.action_error = Some(format!(
-                        "The name `{name}` is already used in Data. Choose a different folder name."
-                    ));
-                } else if !name.is_empty() {
-                    snap.cloud_catalog.push(CloudFolderCandidate {
-                        name: name.to_owned(),
-                        collection: None,
-                        size: FolderSize::Known {
-                            bytes: 0,
-                            files: Some(0),
-                            measured_at: None,
-                        },
-                        on_this_mac: None,
-                        used_by_other_computer: false,
-                    });
-                    apply_wizard_folder_selection(&mut snap, name);
-                    snap.wizard.review_scenario = ReviewScenario::LocalToCloud;
-                    snap.wizard.marker_reused = false;
-                    snap.wizard.cloud_file_count = Some(0);
-                    snap.wizard.cloud_total_bytes = Some(0);
-                    snap.wizard.local_file_count = Some(240);
-                    snap.wizard.local_total_bytes = Some(1_200_000_000);
-                    recompute_wizard_checks(&mut snap);
+                    let id = self.next_folder_creation.get() + 1;
+                    self.next_folder_creation.set(id);
+                    self.folder_creation.replace(Some((id, name.to_owned())));
+                    snap.action_error = None;
+                    snap.wizard.transition_check = Some(WizardCheck::creating_folder());
                 }
             }
             UiCommand::WizardSetRemotePath(path) => {
@@ -1553,6 +1590,7 @@ impl DemoSource {
                 }
             }
             UiCommand::WizardReset => {
+                self.folder_creation.borrow_mut().take();
                 cancel_demo_size(&mut snap);
                 let skip_acct = snap
                     .accounts

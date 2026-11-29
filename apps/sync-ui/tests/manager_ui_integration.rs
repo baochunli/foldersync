@@ -297,6 +297,7 @@ fn suggested_exclusions_reset_dismissals_when_choosing_another_folder() {
     mgr.dispatch(UiCommand::WizardSetStep(WizardStep::Folder));
     let same = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
         s.wizard.step == WizardStep::Folder
+            && s.cloud_catalog.iter().any(|folder| folder.name == "Other")
     });
     assert_eq!(same.wizard.custom_patterns, ["*.bak"]);
     assert_eq!(same.wizard.cloud_total_bytes, Some(9));
@@ -1245,21 +1246,13 @@ fn wizard_saves_edits_exclusions_persists_accounts_and_invalidates_confirmation(
         ),
         Arc::new(RecordingSystemActions::new()),
     );
-    let reopened = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| s.accounts.len() == 2);
-    assert!(
-        !reopened.cloud_catalog.is_empty(),
-        "persisted account parent path must populate catalog after restart (HIGH #3)"
-    );
-    mgr.dispatch(UiCommand::WizardReset);
-    let reset_snap = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
-        s.wizard.step == WizardStep::Account
+    let reopened = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.accounts.len() == 2 && !s.cloud_catalog.is_empty()
     });
-    assert_eq!(reset_snap.wizard.step, WizardStep::Account);
+    assert_eq!(reopened.wizard.step, WizardStep::Account);
+    assert_eq!(reopened.wizard.selected_account.as_str(), "acct-1");
 
     // 2. Save draft 1 with custom pattern `*.bak`.
-    mgr.dispatch(UiCommand::WizardSelectAccount(sync_core::AccountId::new(
-        "acct-1",
-    )));
     mgr.dispatch(UiCommand::WizardSelectFolder("Projects".to_owned()));
     mgr.dispatch(UiCommand::WizardSetLocalPath(
         local_folder.to_string_lossy().into_owned(),
@@ -1279,6 +1272,9 @@ fn wizard_saves_edits_exclusions_persists_accounts_and_invalidates_confirmation(
     mgr.dispatch(UiCommand::WizardSelectAccount(sync_core::AccountId::new(
         "acct-2",
     )));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.selected_account.as_str() == "acct-2" && !s.cloud_catalog.is_empty()
+    });
     mgr.dispatch(UiCommand::WizardSelectFolder("Projects".to_owned()));
     mgr.dispatch(UiCommand::WizardSetLocalPath(
         local_folder_2.to_string_lossy().into_owned(),
@@ -1929,12 +1925,20 @@ fn drive_wizard_saves_after_size_cancellation_and_initializes_collection() {
     let lock =
         AccountConfigLock::acquire(&config_path.parent().unwrap().join("config.lock")).unwrap();
     let waiting_since = Instant::now();
+    let custom_recovery = local_recovery
+        .with_file_name("custom-recovery")
+        .display()
+        .to_string();
+    mgr.dispatch(UiCommand::WizardSetLocalRecoveryPath(
+        custom_recovery.clone(),
+    ));
     mgr.dispatch(UiCommand::WizardCheckAgain);
     let waiting = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
         s.wizard.waiting_for_account()
     });
     assert!(waiting.wizard.location_checks.is_empty());
     assert!(waiting.wizard.recovery_checks.is_empty());
+    assert_eq!(waiting.wizard.local_recovery_path, custom_recovery);
     assert_eq!(waiting.action_error, None);
     std::thread::sleep(Duration::from_millis(160));
     drop(lock);
@@ -1944,6 +1948,7 @@ fn drive_wizard_saves_after_size_cancellation_and_initializes_collection() {
     });
     assert_eq!(refreshed.action_error, None);
     assert_eq!(refreshed.wizard.cloud_file_count, Some(2));
+    assert_eq!(refreshed.wizard.local_recovery_path, custom_recovery);
     assert!(refreshed.wizard.recovery_valid());
     assert_eq!(runner.inventory_calls.load(Ordering::Relaxed), scans + 1);
     eprintln!(
@@ -2013,7 +2018,11 @@ fn drive_wizard_saves_after_size_cancellation_and_initializes_collection() {
 #[test]
 fn manager_source_reports_pending_verified_and_held_drive_access() {
     use nsh_app_sync_ui::contract::{AccountStatus, FolderSize};
-    use rclone_adapter::{FakeProcessRunner, FakeRunScript};
+    use rclone_adapter::{
+        AccountConfigLock, FakeProcessRunner, FakeRunScript, ProcessError, ProcessRunner,
+        ProcessSpec, RunHandle, SpawnOptions,
+    };
+    use std::sync::{Mutex, mpsc};
     use sync_core::{AccountId, DeviceId};
     use sync_manager::{
         AccountRecord, AccountService, AccountServiceConfig, InMemorySecretStore, SecretStore,
@@ -2068,7 +2077,35 @@ fn manager_source_reports_pending_verified_and_held_drive_access() {
     secrets
         .create_secret(&key, &SecretString::new("fixture"))
         .unwrap();
-    let runner = Arc::new(FakeProcessRunner::new());
+    struct CreateGate {
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    #[derive(Default)]
+    struct GatedRunner {
+        fake: FakeProcessRunner,
+        create_gate: Mutex<Option<CreateGate>>,
+    }
+
+    impl ProcessRunner for GatedRunner {
+        fn spawn(
+            &self,
+            spec: &ProcessSpec,
+            options: SpawnOptions,
+        ) -> Result<RunHandle, ProcessError> {
+            if spec.args.iter().any(|arg| arg == "mkdir")
+                && let Some(gate) = self.create_gate.lock().unwrap().take()
+            {
+                let _ = gate.started.send(());
+                let _ = gate.release.recv_timeout(Duration::from_secs(10));
+            }
+            self.fake.spawn(spec, options)
+        }
+    }
+
+    let gated_runner = Arc::new(GatedRunner::default());
+    let runner = &gated_runner.fake;
     let script = |stream, text: &str| FakeRunScript {
         lines: vec![OutputLine {
             stream,
@@ -2091,7 +2128,7 @@ fn manager_source_reports_pending_verified_and_held_drive_access() {
         let mut config = AccountServiceConfig::with_state_dir(&state_dir);
         config.rclone_binary_override = Some(binary.clone());
         config.secret_store = secrets.clone();
-        config.process_runner = runner.clone();
+        config.process_runner = gated_runner.clone();
         config
     };
     let manager_accounts = account_config();
@@ -2210,6 +2247,74 @@ fn manager_source_reports_pending_verified_and_held_drive_access() {
             .action_error
             .unwrap()
             .contains("already used in Data")
+    );
+
+    let (started, creating) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    *gated_runner.create_gate.lock().unwrap() = Some(CreateGate {
+        started,
+        release: wait_for_release,
+    });
+    listing(research);
+    runner.push_run(FakeRunScript::default());
+    let abandoned = r#"[{"Name":"Abandoned","Path":"Abandoned","IsDir":true,"ID":"abandoned-id"}]"#;
+    listing(abandoned);
+    listing(abandoned);
+    mgr.dispatch(UiCommand::WizardCreateNewFolder("Abandoned".to_owned()));
+    creating.recv_timeout(Duration::from_secs(5)).unwrap();
+    mgr.dispatch(UiCommand::WizardLeave);
+    mgr.dispatch(UiCommand::WizardReset);
+    mgr.dispatch(UiCommand::SetNotifications(false));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let responsive = loop {
+        if mgr.snapshot().status_notice.is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    release.send(()).unwrap();
+    assert!(
+        responsive,
+        "wizard leave and reset must run while mkdir is blocked"
+    );
+    let reopened = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.cloud_catalog
+            .iter()
+            .any(|folder| folder.name == "Abandoned")
+    });
+    assert!(reopened.wizard.selected_folder.is_empty());
+    assert!(!reopened.folder_size_pending);
+
+    let lock = AccountConfigLock::acquire(&account_dir.join("config.lock")).unwrap();
+    mgr.dispatch(UiCommand::WizardCreateNewFolder("Held".to_owned()));
+    let busy = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.status_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Try again when the account is available."))
+    });
+    assert_eq!(busy.action_error, None);
+    drop(lock);
+
+    let fresh = r#"[{"Name":"Fresh","Path":"Fresh","IsDir":true,"ID":"fresh-id"}]"#;
+    listing(abandoned);
+    runner.push_run(FakeRunScript::default());
+    listing(fresh);
+    listing(fresh);
+    runner.push_run(script(
+        StreamKind::Stdout,
+        r#"{"count":0,"bytes":0,"sizeless":0}"#,
+    ));
+    listing(fresh);
+    mgr.dispatch(UiCommand::WizardCreateNewFolder("Fresh".to_owned()));
+    let selected = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.selected_folder == "Fresh" && !s.folder_size_pending
+    });
+    assert_eq!(
+        selected.wizard.drive_collection.unwrap().folder_id,
+        "fresh-id"
     );
 
     secrets.set_locked(true);

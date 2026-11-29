@@ -25,6 +25,7 @@ pub(crate) const STOPPED_RUN_MESSAGE: &str =
     "Stopped. Nothing was lost — the next sync picks up where this one stopped.";
 
 pub(crate) const SYNC_ALL_NOW_LABEL: &str = "Sync all now";
+pub(crate) const CHANGE_NOTICED_LABEL: &str = "Change noticed — syncing shortly";
 
 /// Top-level route shown in the main window content area.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1513,6 +1514,7 @@ pub(crate) struct WizardCheck {
     pub files_counted: usize,
     pub started: std::time::Instant,
     pub keep_content: bool,
+    pub creating_folder: bool,
     pub saving_draft: bool,
     pub waiting: bool,
     pub holder: Option<MappingId>,
@@ -1525,9 +1527,18 @@ impl WizardCheck {
             files_counted: 0,
             started: std::time::Instant::now(),
             keep_content: false,
+            creating_folder: false,
             saving_draft: false,
             waiting: false,
             holder: None,
+        }
+    }
+
+    pub fn creating_folder() -> Self {
+        Self {
+            keep_content: true,
+            creating_folder: true,
+            ..Self::new("Creating…")
         }
     }
 }
@@ -2300,6 +2311,20 @@ pub enum UiCommand {
     DemoAction(String),
     /// Controlled quit handler (marks active run stopping and shuts down manager).
     RequestControlledQuit,
+}
+
+impl UiCommand {
+    pub(crate) fn conflicts_with_folder_creation(&self) -> bool {
+        matches!(
+            self,
+            Self::WizardSetStep(_)
+                | Self::WizardSelectFolder(_)
+                | Self::WizardCreateNewFolder(_)
+                | Self::WizardRefreshFolders
+                | Self::WizardSaveDraft
+                | Self::WizardStartFirstSync
+        )
+    }
 }
 
 /// Determines whether the main window should be shown at launch when

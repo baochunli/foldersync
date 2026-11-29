@@ -145,6 +145,25 @@ fn update_activation_policy(policy: NSApplicationActivationPolicy) {
     }
 }
 
+fn start_ui_timers(ctrl: &AppController) {
+    // Only progress text subscribes to the one-second tick.
+    let c_tick = ctrl.clone();
+    let tick_task = set_interval(Duration::from_secs(1), move || {
+        if c_tick.snapshot.with_untracked(|snap| {
+            snap.active_run.is_some() || snap.wizard.transition_check.is_some()
+        }) {
+            c_tick.elapsed_offset.update(|v| *v = v.saturating_add(1));
+        }
+    });
+    cleanup(move || tick_task.cancel());
+
+    let schedule_clock = ctrl.schedule_clock;
+    let schedule_tick = set_interval(Duration::from_secs(30), move || {
+        schedule_clock.set(chrono::Utc::now());
+    });
+    cleanup(move || schedule_tick.cancel());
+}
+
 /// The FolderSync desktop application root component.
 #[component]
 pub fn App() -> impl IntoElement {
@@ -429,38 +448,7 @@ pub fn App() -> impl IntoElement {
         });
     }
 
-    // Throttled 1 Hz progress refresh (~1 update/sec per §5.5 & §16).
-    // Updates only the fine-grained `elapsed_offset` signal so views, inputs, and
-    // focus never rebuild on timer ticks.
-    {
-        let c_tick = ctrl.clone();
-        let tick_task = set_interval(Duration::from_secs(1), move || {
-            let (show_elapsed, show_countdown) = c_tick.snapshot.with_untracked(|s| {
-                (
-                    s.active_run.is_some() || s.wizard.transition_check.is_some(),
-                    s.mappings.iter().any(|mapping| {
-                        mapping
-                            .change_watch
-                            .as_ref()
-                            .is_some_and(|watch| watch.pending_at.is_some())
-                    }),
-                )
-            });
-            if show_elapsed {
-                c_tick.elapsed_offset.update(|v| *v = v.saturating_add(1));
-            }
-            if show_countdown {
-                c_tick.schedule_clock.set(chrono::Utc::now());
-            }
-        });
-        cleanup(move || tick_task.cancel());
-    }
-
-    let schedule_clock = ctrl.schedule_clock;
-    let schedule_tick = set_interval(Duration::from_secs(30), move || {
-        schedule_clock.set(chrono::Utc::now());
-    });
-    cleanup(move || schedule_tick.cancel());
+    start_ui_timers(&ctrl);
 
     let c_content = ctrl.clone();
     let c_banners = ctrl.clone();
@@ -613,6 +601,88 @@ mod tests {
     use crate::contract::{DemoPreset, ReviewScenario, UiCommand};
     use crate::demo::DemoSource;
     use crate::theme::{PAPER_MONO_FONT, mono_font_family};
+
+    use super::{AppController, detail_view, overview_view, start_ui_timers};
+    use nsh_core::prelude::*;
+
+    #[component]
+    fn PendingChangeFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(DemoSource::default()));
+        let id = MappingId::new("documents");
+        ctrl.snapshot.update(|snap| {
+            snap.active_run = None;
+            snap.mappings.retain(|mapping| mapping.id == id);
+            let mapping = &mut snap.mappings[0];
+            assert_eq!(mapping.state.execution, Execution::Idle);
+            mapping.next_check = Some(crate::contract::ScheduledCheck {
+                at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                retry: false,
+            });
+            mapping.change_watch.as_mut().unwrap().pending_at =
+                Some(chrono::Utc::now() + chrono::Duration::seconds(45));
+        });
+        start_ui_timers(&ctrl);
+        let clock = ctrl.schedule_clock;
+        view()
+            .child(overview_view(ctrl.clone()))
+            .child(detail_view(ctrl, id))
+            .child(text(move || clock.get().to_rfc3339()))
+    }
+
+    #[test]
+    fn idle_pending_change_leaves_controls_mounted_and_schedule_clock_idle_between_refreshes() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, SystemTime};
+
+        use nsh_core::{MountItem, element::Root, time::Clock};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<PendingChangeFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        config.clock = Clock::manual(SystemTime::now());
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let overview_button = app.screen().id("id:sync-now-documents").unwrap();
+        let detail_button = app.screen().id("id:detail-sync-now").unwrap();
+        let initial = app.screen().texts().join("\n");
+        let remounted = Arc::new(AtomicBool::new(false));
+        let observed = remounted.clone();
+        app.observe(move |_, batch| {
+            if batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::Create { .. }
+                        | MountItem::Insert { .. }
+                        | MountItem::Remove { .. }
+                        | MountItem::Delete { .. }
+                )
+            }) {
+                observed.store(true, Ordering::Relaxed);
+            }
+        });
+
+        app.run_for(Duration::from_secs(5)).unwrap();
+        let after = app.screen();
+        assert!(
+            after.texts().join("\n") == initial,
+            "the idle UI changed on a one-second tick"
+        );
+        assert!(!remounted.load(Ordering::Relaxed));
+        assert_eq!(after.id("id:sync-now-documents").unwrap(), overview_button);
+        assert_eq!(after.id("id:detail-sync-now").unwrap(), detail_button);
+        assert_eq!(
+            after
+                .texts()
+                .iter()
+                .filter(|text| **text == "Change noticed — syncing shortly")
+                .count(),
+            2
+        );
+    }
 
     #[test]
     fn paper_mono_font_asset_and_theme_parse_cleanly() {

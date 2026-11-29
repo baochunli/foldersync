@@ -5,7 +5,7 @@ use nsh_base::{
     button, checkbox, input, radio, radio_group, table, table_body, table_cell, table_head,
     table_header, table_row, tooltip,
 };
-use nsh_core::{SubmitBehavior, file_dialog::OpenDialog, prelude::*};
+use nsh_core::{KeyframeAnimation, Keyframes, SubmitBehavior, file_dialog::OpenDialog, prelude::*};
 use sync_core::{
     DEFAULT_EXCLUSIONS, DEFAULT_MAX_DELETE_PERCENT, SUGGESTED_EXCLUSIONS, VolumeKind,
     archive::ArchiveCandidate, policy::ARCHIVE_MIN_FILES,
@@ -104,7 +104,11 @@ pub fn wizard_view(ctrl: AppController) -> impl IntoElement {
         }
 
         let mut body = view().flex_col().gap(px(12.0));
-        if draft.transition_check.is_some() {
+        if draft
+            .transition_check
+            .as_ref()
+            .is_some_and(|check| !check.creating_folder)
+        {
             body = body.child(render_wizard_check(ctrl.clone(), &snap));
         }
         if draft
@@ -614,7 +618,13 @@ fn render_step_folder(
 ) -> View {
     let p = Palette::current();
     let selected_folder = &snap.wizard.selected_folder;
-    let can_create = snap.is_demo_mode
+    let creating = snap
+        .wizard
+        .transition_check
+        .as_ref()
+        .is_some_and(|check| check.creating_folder);
+    let can_create = creating
+        || snap.is_demo_mode
         || snap.accounts.iter().any(|a| {
             a.id == snap.wizard.selected_account
                 && a.is_drive
@@ -629,6 +639,8 @@ fn render_step_folder(
         let name = item.name.clone();
 
         let mut inner = view()
+            .disabled(already_mapped || creating)
+            .disabled_style(|s| s.opacity(0.65))
             .w_full()
             .flex_row()
             .items_center()
@@ -737,7 +749,7 @@ fn render_step_folder(
                 "Try again",
                 BtnKind::Default,
                 true,
-                false,
+                creating,
                 None,
                 None,
                 move || c.send(UiCommand::WizardRefreshFolders),
@@ -766,10 +778,15 @@ fn render_step_folder(
                     "New folder in Data…",
                     BtnKind::Default,
                     true,
-                    snap.folder_size_pending,
+                    snap.folder_size_pending || creating,
                     Some(IconKind::Plus),
                     snap.folder_size_pending.then_some("Finish or cancel the size check first"),
-                    move || new_folder_open.set(true),
+                    move || {
+                        if !new_folder_open.get_untracked() {
+                            new_folder_name.set(String::new());
+                            new_folder_open.set(true);
+                        }
+                    },
                 ).test_id("wizard-new-folder-btn"))
                 .child(
                     text("Only folders directly inside Data are offered, so collections never overlap.")
@@ -777,7 +794,7 @@ fn render_step_folder(
                         .text_color(p.muted),
                 ),
         );
-        if new_folder_open.get() {
+        if new_folder_open.get() || creating {
             folder_footer = folder_footer.child(
                 view()
                     .flex_row()
@@ -785,6 +802,7 @@ fn render_step_folder(
                     .gap(px(8.0))
                     .child(
                         input()
+                            .disabled(creating)
                             .test_id("wizard-new-folder-name")
                             .placeholder("Folder name")
                             .flex_1()
@@ -805,7 +823,7 @@ fn render_step_folder(
                             "Cancel",
                             BtnKind::Default,
                             true,
-                            false,
+                            creating,
                             None,
                             None,
                             move || {
@@ -817,11 +835,15 @@ fn render_step_folder(
                     )
                     .child(dynamic(move || {
                         let c = c.clone();
-                        app_button(
-                            "Create folder",
+                        let mut create = app_button(
+                            if creating {
+                                "Creating…"
+                            } else {
+                                "Create folder"
+                            },
                             BtnKind::Primary,
                             true,
-                            new_folder_name.get().trim().is_empty() || size_pending,
+                            creating || new_folder_name.get().trim().is_empty() || size_pending,
                             None,
                             None,
                             move || {
@@ -829,11 +851,20 @@ fn render_step_folder(
                                     new_folder_name.get_untracked(),
                                 ));
                                 new_folder_open.set(false);
-                                new_folder_name.set(String::new());
                             },
                         )
-                        .test_id("wizard-create-folder-btn")
-                        .into_element()
+                        .test_id("wizard-create-folder-btn");
+                        if creating {
+                            let mut spinner = view()
+                                .test_id("wizard-create-folder-spinner")
+                                .child(icon(IconKind::Sync, 13.0, p.primary_fg));
+                            if !reduce_motion() {
+                                spinner =
+                                    spinner.animation(KeyframeAnimation::new(Keyframes::Spin));
+                            }
+                            create = create.child(spinner);
+                        }
+                        create.into_element()
                     })),
             );
         }
@@ -920,7 +951,7 @@ fn render_step_folder(
                 .text_color(p.muted),
         );
     }
-    if matches!(selected_size, Some(FolderSize::WaitingForAccount(_))) {
+    if !creating && matches!(selected_size, Some(FolderSize::WaitingForAccount(_))) {
         let c = ctrl.clone();
         let folder = selected_folder.clone();
         fit_card = fit_card.child(link_button("Try again", S_SMALL, move || {
@@ -1089,21 +1120,11 @@ fn render_step_location(ctrl: AppController, draft: &WizardDraft, is_demo: bool)
                     None,
                     None,
                     move || {
-                        let c = c_pick.clone();
-                        let answer = pick_paths(
-                            OpenDialog::folders()
-                                .title("Choose local folder")
-                                .button_label("Choose"),
+                        choose_folder(
+                            c_pick.clone(),
+                            "Choose local folder",
+                            UiCommand::WizardSetLocalPath,
                         );
-                        spawn(async move {
-                            if let Ok(Some(paths)) = answer.await
-                                && let Some(first) = paths.first()
-                            {
-                                c.send(UiCommand::WizardSetLocalPath(
-                                    first.to_string_lossy().into_owned(),
-                                ));
-                            }
-                        });
                     },
                 )
                 .test_id("wizard-choose-folder-btn"),
@@ -2109,22 +2130,29 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
                         .text_size(px(S_COMPACT))
                         .text_color(p.muted),
                 )
-                .child(mono_text(draft.local_recovery_path.clone(), S_SMALL, p.fg))
-                .child(app_button(
-                    "Change…",
-                    BtnKind::Default,
-                    true,
-                    false,
-                    None,
-                    None,
-                    move || {
-                        choose_folder(
-                            c_change.clone(),
-                            "Choose local recovery folder",
-                            UiCommand::WizardSetLocalRecoveryPath,
-                        );
-                    },
-                )),
+                .child(
+                    mono_text(draft.local_recovery_path.clone(), S_SMALL, p.fg)
+                        .flex_1()
+                        .min_w(px(0.0)),
+                )
+                .child(
+                    app_button(
+                        "Change…",
+                        BtnKind::Default,
+                        true,
+                        false,
+                        None,
+                        None,
+                        move || {
+                            choose_folder(
+                                c_change.clone(),
+                                "Choose local recovery folder",
+                                UiCommand::WizardSetLocalRecoveryPath,
+                            );
+                        },
+                    )
+                    .test_id("wizard-change-local-recovery"),
+                ),
         )
         .child(
             view()
@@ -2147,14 +2175,13 @@ pub(super) fn choose_folder(
     title: &'static str,
     command: impl FnOnce(String) -> UiCommand + 'static,
 ) {
-    let answer = pick_paths(OpenDialog::folders().title(title).button_label("Choose"));
-    spawn(async move {
-        if let Ok(Some(paths)) = answer.await
-            && let Some(first) = paths.first()
-        {
-            ctrl.send(command(first.to_string_lossy().into_owned()));
-        }
-    });
+    let receiver = ctrl.clone();
+    ctrl.pick_path(
+        OpenDialog::folders().title(title).button_label("Choose"),
+        move |path| {
+            receiver.send(command(path.to_string_lossy().into_owned()));
+        },
+    );
 }
 
 fn archive_destination_row(ctrl: AppController, draft: &WizardDraft, id: &'static str) -> View {
@@ -3071,6 +3098,7 @@ fn render_wizard_footer(
     let c_cancel = ctrl.clone();
     let c_save = ctrl.clone();
     let check = draft.transition_check.as_ref();
+    let creating = check.is_some_and(|check| check.creating_folder);
     let mut row = view()
         .flex_row()
         .items_center()
@@ -3097,7 +3125,7 @@ fn render_wizard_footer(
                 },
                 BtnKind::Default,
                 false,
-                check.is_some_and(|check| check.saving_draft),
+                creating || check.is_some_and(|check| check.saving_draft),
                 None,
                 None,
                 move || {
@@ -3121,7 +3149,7 @@ fn render_wizard_footer(
         );
     }
 
-    if demo {
+    if demo && !creating {
         let c = ctrl.clone();
         let (label, command, id) = if check.is_some() {
             (
@@ -3161,7 +3189,7 @@ fn render_wizard_footer(
         );
     }
 
-    if check.is_some() {
+    if check.is_some() && !creating {
         return row.child(
             app_button(
                 "Checking…",
@@ -3213,7 +3241,8 @@ fn render_wizard_footer(
         }
     } else if let Some(next) = draft.step.next() {
         let c_next = ctrl.clone();
-        let next_disabled = !draft.can_visit_step(next)
+        let next_disabled = creating
+            || !draft.can_visit_step(next)
             || (draft.step == WizardStep::Account && !account_ready)
             || (draft.step == WizardStep::Folder && !folder_ready);
         let tip = if draft.step == WizardStep::Location
@@ -3388,6 +3417,114 @@ mod tests {
     use super::*;
 
     #[component]
+    fn FolderActionsFixture() -> impl IntoElement {
+        let demo = std::rc::Rc::new(crate::demo::DemoSource::default());
+        let ctrl = AppController::new_demo(demo);
+        wizard_view(ctrl)
+    }
+
+    #[test]
+    fn wizard_folder_create_shows_progress_and_disables_conflicting_controls() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<FolderActionsFixture>())).unwrap();
+        app.first_render().unwrap();
+        app.press("id:wizard-continue-btn").unwrap();
+        app.press("id:wizard-new-folder-btn").unwrap();
+        app.type_text("id:wizard-new-folder-name", "New-Folder")
+            .unwrap();
+        app.press("id:wizard-create-folder-btn").unwrap();
+
+        assert!(app.screen().texts().contains(&"Creating…"));
+        assert!(
+            app.screen()
+                .matches("id:wizard-create-folder-spinner")
+                .unwrap()
+        );
+        for id in [
+            "wizard-new-folder-name",
+            "wizard-cancel-new-folder-btn",
+            "wizard-create-folder-btn",
+            "wizard-folder-Projects",
+            "wizard-continue-btn",
+            "wizard-step-3",
+            "wizard-save-draft-btn",
+        ] {
+            assert!(!app.screen().enabled(&format!("id:{id}")).unwrap(), "{id}");
+        }
+        app.wait_for("Where New-Folder fits").unwrap();
+        assert!(app.screen().enabled("id:wizard-continue-btn").unwrap());
+    }
+
+    #[component]
+    fn RebuildingPickerFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let revision = signal(0);
+        let path = ctrl.snapshot;
+        view()
+            .child(dynamic(move || {
+                let ctrl = ctrl.clone();
+                app_button(
+                    format!("Choose folder {}", revision.get()),
+                    BtnKind::Default,
+                    false,
+                    false,
+                    None,
+                    None,
+                    move || {
+                        choose_folder(
+                            ctrl.clone(),
+                            "Choose local folder",
+                            UiCommand::WizardSetLocalPath,
+                        );
+                        revision.update(|value| *value += 1);
+                    },
+                )
+                .test_id("rebuilding-picker")
+                .into_element()
+            }))
+            .child(text(move || path.get().wizard.local_path))
+    }
+
+    #[test]
+    fn wizard_folder_picker_keeps_first_selection_across_view_rebuild() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<RebuildingPickerFixture>())).unwrap();
+        app.first_render().unwrap();
+        let picked = "/Fixture/Projects";
+        app.on_pick_paths(vec![picked.into()]).unwrap();
+        app.press("id:rebuilding-picker").unwrap();
+        assert_eq!(app.screen().file_requests().len(), 1);
+        assert!(app.screen().texts().contains(&picked));
+    }
+
+    #[test]
+    fn wizard_folder_picker_uses_first_click_from_location_step() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<FolderActionsFixture>());
+        config.viewport = size(px(1120.0), px(900.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("id:wizard-continue-btn").unwrap();
+        app.press("id:wizard-step-3").unwrap();
+        let picked = "/Fixture/FirstChoice";
+        app.on_pick_paths(vec![picked.into()]).unwrap();
+        app.press("id:wizard-choose-folder-btn").unwrap();
+        assert_eq!(app.screen().file_requests().len(), 1);
+        assert!(app.screen().texts().contains(&picked));
+    }
+
+    #[component]
     fn RecoveryDriveFixture() -> impl IntoElement {
         let demo = std::rc::Rc::new(crate::demo::DemoSource::default());
         demo.dispatch(UiCommand::WizardSetLocalPath(
@@ -3395,25 +3532,8 @@ mod tests {
         ));
         demo.dispatch(UiCommand::WizardSetStep(WizardStep::Recovery));
         let ctrl = AppController::new_demo(demo);
-        let change_recovery = |label, path: &str| {
-            let ctrl = ctrl.clone();
-            let path = path.to_owned();
-            button()
-                .on_press(move || {
-                    ctrl.send(UiCommand::WizardSetLocalRecoveryPath(path.clone()));
-                })
-                .child(text(label))
-        };
-        view()
-            .child(change_recovery(
-                "Choose internal test folder",
-                "/Fixture/Recovery",
-            ))
-            .child(change_recovery(
-                "Choose disconnected test folder",
-                "/Volumes/PhotoSSD/Recovery",
-            ))
-            .child(wizard_view(ctrl))
+        ctrl.navigate(ScreenRoute::AddMapping);
+        wizard_view(ctrl)
     }
 
     #[test]
@@ -3422,8 +3542,9 @@ mod tests {
         use nsh_engine::EngineConfig;
         use nsh_testing::Headless;
 
-        let mut app =
-            Headless::start(EngineConfig::new(Root::of::<RecoveryDriveFixture>())).unwrap();
+        let mut config = EngineConfig::new(Root::of::<RecoveryDriveFixture>());
+        config.viewport = size(px(1120.0), px(900.0));
+        let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
         let warning = "If that drive fails, its recovery copies are lost too.";
         let success =
@@ -3433,13 +3554,19 @@ mod tests {
         assert!(content(&app).contains(&format!(
             "The local recovery folder is on WorkSSD. {warning}"
         )));
-        app.press("text:Choose internal test folder").unwrap();
+        let override_path = "/Fixture/Recovery";
+        app.on_pick_paths(vec![override_path.into()]).unwrap();
+        app.press("id:wizard-change-local-recovery").unwrap();
+        assert!(content(&app).contains(override_path));
         assert!(content(&app).contains(success));
         app.press("id:wizard-check-again").unwrap();
+        assert!(content(&app).contains(override_path));
         assert!(content(&app).contains(success));
         assert!(!content(&app).contains(warning));
 
-        app.press("text:Choose disconnected test folder").unwrap();
+        app.on_pick_paths(vec!["/Volumes/PhotoSSD/Recovery".into()])
+            .unwrap();
+        app.press("id:wizard-change-local-recovery").unwrap();
         app.press("id:wizard-check-again").unwrap();
         assert!(content(&app).contains("Local recovery folder must be on a connected volume."));
         assert!(!content(&app).contains("The local recovery folder is on"));

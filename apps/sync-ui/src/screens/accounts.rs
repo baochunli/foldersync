@@ -52,15 +52,11 @@ pub fn accounts_view(ctrl: AppController) -> impl IntoElement {
                                 None,
                                 move || {
                                     let c = c_local.clone();
-                                    let answer = pick_paths(
+                                    c_local.pick_path(
                                         OpenDialog::folders()
                                             .title("Choose parent folder for local test account")
                                             .button_label("Use folder"),
-                                    );
-                                    spawn(async move {
-                                        if let Ok(Some(paths)) = answer.await
-                                            && let Some(first) = paths.first()
-                                        {
+                                        move |first| {
                                             let dir_str = first.to_string_lossy().into_owned();
                                             let name = first
                                                 .file_name()
@@ -86,8 +82,8 @@ pub fn accounts_view(ctrl: AppController) -> impl IntoElement {
                                                 display_name: format!("{name} (local folder)"),
                                                 parent_dir: dir_str,
                                             });
-                                        }
-                                    });
+                                        },
+                                    );
                                 },
                             )
                             .test_id("accounts-add-local-fixture-btn")
@@ -253,6 +249,7 @@ fn drive_setup_form(
             ));
     }
     if is_import {
+        let picker = ctrl.clone();
         body = body.child(account_field("Remote name", remote)).child(
             view()
                 .flex_row()
@@ -267,14 +264,12 @@ fn drive_setup_form(
                     None,
                     None,
                     move || {
-                        let answer = pick_paths(
+                        picker.pick_path(
                             OpenDialog::files().title("Choose exported configuration file"),
+                            move |path| {
+                                source.try_set(Some(path));
+                            },
                         );
-                        spawn(async move {
-                            if let Ok(Some(paths)) = answer.await {
-                                source.set(paths.into_iter().next());
-                            }
-                        });
                     },
                 ))
                 .child(dynamic(move || {
