@@ -494,6 +494,32 @@ fn force_stopping_a_claimed_poll_restarts_the_interval() {
     assert_eq!(fx.launcher.launched_plans().len(), 2);
 }
 
+#[test]
+fn resume_hint_restarts_a_stopped_mapping_after_the_cooldown() {
+    let fx = Fixture::new();
+    interrupt_claimed_poll(&fx, false);
+    fx.manager.pause("notes").unwrap();
+    fx.tick(302, &[]);
+    let resume = fx.manager.resume("notes").unwrap();
+    assert_eq!(
+        resume.snapshot.mappings[0].next_poll_at,
+        Some(fx.epoch + TimeDelta::seconds(331))
+    );
+    fx.launcher.push_script(FakeLaunchScript::default());
+
+    for second in [314, 326, 330] {
+        fx.tick(second, &[&fx.root("notes")]);
+        assert_eq!(fx.launcher.launched_plans().len(), 1);
+    }
+    // A filesystem event on this tick must not replace the explicit hint.
+    fx.tick(331, &[&fx.root("notes")]);
+    assert_eq!(
+        fx.idle().mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+}
+
 fn interrupt_claimed_poll(fx: &Fixture, force_stop: bool) {
     fx.add("notes");
     fx.initialize("notes");

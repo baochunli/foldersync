@@ -11,13 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::{TimeDelta, Utc};
 use sync_core::{
     Execution, Intent, LocalBinding, MappingId, Readiness, RunOutcome, VolumeIdentity, VolumeKind,
 };
 use sync_manager::{
-    AddMappingCommand, DiskSpaceInfo, FakeBisyncLauncher, FakeLaunchScript, InitializeCommand,
-    ManagerConfig, MountedVolume, OsVolumeProbe, RecoveryCopySide, StatusSnapshot, SyncManager,
-    VolumeProbe, detect_volume_identity,
+    AddMappingCommand, DiskSpaceInfo, FakeBisyncLauncher, FakeLaunchScript, FixedClock,
+    InitializeCommand, ManagerConfig, MountedVolume, OsVolumeProbe, RecoveryCopySide,
+    StatusSnapshot, SyncManager, VolumeProbe, detect_volume_identity,
 };
 use tempfile::TempDir;
 
@@ -627,7 +628,13 @@ fn watcher_stops_active_child_once_and_waits_for_the_bound_disk() {
     use std::sync::mpsc;
 
     let fixture = Fixture::new();
-    let (manager, probe) = open_with_fixture_disk(&fixture);
+    let epoch = "2026-01-01T00:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let clock = Arc::new(FixedClock::new(epoch));
+    let mut config = fixture.config();
+    config.clock = clock.clone();
+    let (manager, probe) = open_with_fixture_disk_config(&fixture, config);
     let (entered_tx, entered_rx) = mpsc::channel();
     fixture.launcher.push_script(FakeLaunchScript {
         wait_for_stop: true,
@@ -665,10 +672,25 @@ fn watcher_stops_active_child_once_and_waits_for_the_bound_disk() {
     assert!(run.workdir_path.is_dir());
     assert!(run.log_path.is_file());
 
+    for side in ["path1", "path2"] {
+        fs::write(
+            run.workdir_path.join(format!("fixture.{side}.lst")),
+            "# bisync listing v1 from 2026-01-01T00:00:00.000000000+0000\n",
+        )
+        .unwrap();
+    }
+    fixture.launcher.push_script(FakeLaunchScript::default());
+    clock.set(epoch + TimeDelta::seconds(31));
     probe.set(Mount::Connected);
     let snapshot = wait_for_snapshot(&manager, |s| s.mappings[0].volume_space.is_some());
     assert_eq!(snapshot.mappings[0].readiness, Readiness::Ready);
     assert_eq!(snapshot.mappings[0].counters.open_recovery_cases, 0);
+
+    clock.set(epoch + TimeDelta::seconds(34));
+    wait_for_snapshot(&manager, |s| {
+        s.mappings[0].last_run_outcome == Some(RunOutcome::Success)
+    });
+    assert_eq!(fixture.launcher.launched_plans().len(), 3);
 }
 
 #[test]

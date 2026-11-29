@@ -1406,8 +1406,17 @@ fn verify_normal_stop_and_resume(point: NormalStopPoint) {
             assert_eq!(tree_hashes(&fx.remote_dir), baseline);
         }
         NormalStopPoint::Transfer => {
+            // The interrupt handler can remove the partial before the copy
+            // finishes, which can suppress bisync's shutdown-completed log.
             assert!(
-                log.contains("Graceful shutdown completed successfully"),
+                run.exit_code == Some(130)
+                    || (run.exit_code == Some(8)
+                        && log.contains("Graceful shutdown completed successfully")),
+                "{log}"
+            );
+            assert!(
+                log.contains("Signal received: interrupt")
+                    && log.contains("Attempting to gracefully shutdown"),
                 "{log}"
             );
             let copied = tree_hashes(&fx.remote_dir);

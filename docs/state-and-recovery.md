@@ -62,8 +62,10 @@ waiting for that exit is impractical. A run stopped by FolderSync records
 `stopped` after the child exits. Stop preserves the mapping's enabled or paused
 intent. **Pause** requests the same graceful stop and holds that mapping
 until **Resume**. Mapping Detail shows **Stopped — will continue at**
-followed by the next scheduled time when one is available. **Sync now** can
-start a stopped regular sync immediately if the mapping is eligible.
+followed by the next scheduled time when one is available. For a stopped
+regular sync, choosing **Resume** or reconnecting the expected disk can bring
+that check forward after the short cooldown. **Sync now** can start an
+eligible regular sync immediately.
 
 After a stop, the manager can remove a stale bisync lock only after confirming
 that it belonged to the exact child and that the child has exited. It preserves

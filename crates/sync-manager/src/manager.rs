@@ -1342,6 +1342,26 @@ fn cancel_unchanged_check(guard: &SharedState, mapping: &MappingId) {
     }
 }
 
+fn cancel_mapping_jobs(guard: &mut SharedState, mapping_id: &MappingId) {
+    cancel_unchanged_check(guard, mapping_id);
+    if let Some((id, attempt)) = &guard.active_init_attempt
+        && id == mapping_id
+    {
+        guard.cancelled_init_attempts.insert(*attempt);
+        guard.active_init_attempt = None;
+    }
+    guard.job_queue.retain(|job| {
+        if &job.mapping_id != mapping_id {
+            return true;
+        }
+        if let QueuedJobKind::InitializePreflight { attempt_id, .. } = job.kind {
+            guard.cancelled_init_attempts.insert(attempt_id);
+        }
+        false
+    });
+    guard.cancel_filter_change(mapping_id);
+}
+
 pub(crate) fn drive_error(error: AccountError) -> ManagerError {
     match error {
         AccountError::Manager(error) => *error,
@@ -5186,52 +5206,49 @@ impl SyncManager {
     }
 
     fn handle_pause(&self, mapping_id: MappingId) -> Result<CommandAcceptance, ManagerError> {
-        let mut guard = self.inner.state.lock().unwrap();
-        cancel_unchanged_check(&guard, &mapping_id);
-        let mut mapping =
-            guard
-                .store
-                .get_mapping(&mapping_id)?
-                .ok_or_else(|| ManagerError::NotFound {
-                    cause: format!("Mapping `{mapping_id}` does not exist."),
-                    next_step: "Check the mapping ID with `status`.".to_string(),
+        let stopper =
+            {
+                let mut guard = self.inner.state.lock().unwrap();
+                let mut mapping = guard.store.get_mapping(&mapping_id)?.ok_or_else(|| {
+                    ManagerError::NotFound {
+                        cause: format!("Mapping `{mapping_id}` does not exist."),
+                        next_step: "Check the mapping ID with `status`.".to_string(),
+                    }
                 })?;
 
-        let transition = apply_user_action(mapping.state, UserAction::Pause);
-        mapping.state = transition.state;
-        mapping.updated_at = self.inner.clock.now_rfc3339();
+                let transition = apply_user_action(mapping.state, UserAction::Pause);
+                mapping.state = transition.state;
+                mapping.updated_at = self.inner.clock.now_rfc3339();
 
-        // Persist BEFORE mutating in-memory queue or acknowledging!
-        guard.store.update_mapping_runtime(&mapping)?;
-        guard.job_queue.retain(|j| j.mapping_id != mapping.id);
-        if let Some((id, attempt)) = &guard.active_init_attempt
-            && id == &mapping.id
+                guard.store.update_mapping_runtime(&mapping)?;
+                cancel_mapping_jobs(&mut guard, &mapping_id);
+                if let Some(schedule) = guard.schedules.get_mut(&mapping_id) {
+                    schedule.hint_at = None;
+                }
+                if transition.effect == TransitionEffect::RequestGracefulStop
+                    && let Some(active) = guard
+                        .active_run
+                        .as_mut()
+                        .filter(|run| run.mapping_id == mapping_id)
+                {
+                    active.stop_requested = true;
+                    active.stopper.as_ref().map(Arc::clone)
+                } else {
+                    None
+                }
+            };
+
+        if let Some(stopper) = stopper
+            && let Err(err) = stopper.request_stop()
         {
-            let attempt = *attempt;
-            guard.cancelled_init_attempts.insert(attempt);
-            guard.active_init_attempt = None;
+            eprintln!("Could not signal the active sync while pausing `{mapping_id}`: {err}");
         }
-        if let Some(schedule) = guard.schedules.get_mut(&mapping.id) {
-            schedule.hint_at = None;
-        }
-        if transition.effect == TransitionEffect::RequestGracefulStop
-            && let Some(active) = guard
-                .active_run
-                .as_mut()
-                .filter(|run| run.mapping_id == mapping.id)
-        {
-            active.stop_requested = true;
-            if let Some(stopper) = &active.stopper {
-                stopper.request_stop()?;
-            }
-        }
+        let mut guard = self.inner.state.lock().unwrap();
         let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
         self.inner.idle_cv.notify_all();
 
         Ok(CommandAcceptance {
-            outcome: CommandOutcome::Paused {
-                mapping_id: mapping.id,
-            },
+            outcome: CommandOutcome::Paused { mapping_id },
             snapshot,
         })
     }
@@ -5311,28 +5328,7 @@ impl SyncManager {
                 mapping.state = transition.state;
                 mapping.updated_at = self.inner.clock.now_rfc3339();
                 guard.store.update_mapping_runtime(&mapping)?;
-                cancel_unchanged_check(&guard, &mapping.id);
-                // Cancel any active or queued initialization preflight attempt for this mapping (HIGH #5).
-                if let Some((active_mid, attempt_id)) = guard.active_init_attempt.as_ref()
-                    && active_mid == &mapping.id
-                {
-                    let cancelled_id = *attempt_id;
-                    guard.cancelled_init_attempts.insert(cancelled_id);
-                    guard.active_init_attempt = None;
-                }
-                let queued_attempts: Vec<u64> = guard
-                    .job_queue
-                    .iter()
-                    .filter(|j| j.mapping_id == mapping.id)
-                    .filter_map(|j| match j.kind {
-                        QueuedJobKind::InitializePreflight { attempt_id, .. } => Some(attempt_id),
-                        QueuedJobKind::Prepared { .. } | QueuedJobKind::FilterChange(_) => None,
-                    })
-                    .collect();
-                for attempt_id in queued_attempts {
-                    guard.cancelled_init_attempts.insert(attempt_id);
-                }
-                guard.job_queue.retain(|j| j.mapping_id != mapping.id);
+                cancel_mapping_jobs(&mut guard, &mapping.id);
                 if mapping.state.execution == Execution::Idle
                     && let Some(schedule) = guard.schedules.get_mut(&mapping.id)
                 {
@@ -5340,7 +5336,6 @@ impl SyncManager {
                     schedule.hint_at = None;
                 }
 
-                guard.cancel_filter_change(&mapping.id);
                 if matches!(
                     transition.effect,
                     TransitionEffect::RequestGracefulStop | TransitionEffect::ForceTerminateChild
@@ -5975,19 +5970,16 @@ fn schedule_tick(
             if schedule.generation != generation {
                 *schedule = Schedule::new(generation.clone(), now);
             }
-            if hint && mapping.last_run_outcome != Some(RunOutcome::Stopped) {
+            let stopped = mapping.last_run_outcome == Some(RunOutcome::Stopped);
+            if hint && !stopped {
                 schedule.hint_at = Some(now);
             }
-            let due = if mapping.last_run_outcome == Some(RunOutcome::Stopped) {
-                now >= schedule.next_poll(mapping.schedule_interval_secs)
-            } else {
-                let safety_check_due = guard
+            let safety_check_due = !stopped
+                && guard
                     .skip_baselines
                     .get(&mapping.id)
                     .is_some_and(|baseline| baseline.full_due(now));
-                safety_check_due || schedule.due(now, mapping.schedule_interval_secs)
-            };
-            if !due {
+            if !safety_check_due && !schedule.due(now, mapping.schedule_interval_secs) {
                 continue;
             }
             QueuedJobKind::Prepared {
@@ -6548,11 +6540,9 @@ fn valid_bisync_listing(path: &Path) -> bool {
                 .is_some_and(|size| size.parse::<i64>().is_ok())
             || !fields.next().is_some_and(|hash| {
                 hash == "-"
-                    || hash.split_once(':').is_some_and(|(kind, value)| {
-                        !kind.is_empty()
-                            && !value.is_empty()
-                            && value.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
+                    || hash
+                        .split_once(':')
+                        .is_some_and(|(kind, value)| !kind.is_empty() && !value.is_empty())
             })
             || fields.next() != Some("-")
             || !fields.next().is_some_and(date)
@@ -7757,10 +7747,10 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
         let next_poll_at = schedule
             .filter(|_| retry_at.is_none())
             .map(|schedule| {
-                let next = schedule.next_poll(m.schedule_interval_secs);
                 if m.last_run_outcome == Some(RunOutcome::Stopped) {
-                    return next;
+                    return schedule.next_check(m.schedule_interval_secs);
                 }
+                let next = schedule.next_poll(m.schedule_interval_secs);
                 guard.skip_baselines.get(&m.id).map_or(next, |baseline| {
                     next.min(baseline.finished_at + change_detection::FULL_CHECK_INTERVAL)
                 })
@@ -11138,6 +11128,166 @@ fn finalize_completed_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pause_fixture() -> (tempfile::TempDir, SyncManager, MappingId) {
+        let scratch = tempfile::tempdir().unwrap();
+        let manager =
+            SyncManager::open(ManagerConfig::with_state_dir(scratch.path().join("state"))).unwrap();
+        manager
+            .register_local_fixture_account("local", "Local fixture")
+            .unwrap();
+        let id = MappingId::new("notes");
+        let [local, remote, recovery, remote_recovery] =
+            ["local", "remote", "recovery", "remote-recovery"].map(|name| {
+                let path = scratch.path().join(name);
+                fs::create_dir(&path).unwrap();
+                path
+            });
+        manager
+            .add_mapping(
+                AddMappingCommand::local_fixture(
+                    id.clone(),
+                    "local",
+                    "Data/Notes",
+                    local,
+                    remote,
+                    recovery,
+                    remote_recovery,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        (scratch, manager, id)
+    }
+
+    #[test]
+    fn pause_records_cancelled_queued_initialization() {
+        let (_scratch, manager, id) = pause_fixture();
+        let attempt_id = 4;
+        {
+            let mut guard = manager.inner.state.lock().unwrap();
+            let mut mapping = lookup_mapping(&guard.store, &id).unwrap();
+            mapping.state.execution = Execution::Queued;
+            guard.store.update_mapping_runtime(&mapping).unwrap();
+            // A preflight reservation keeps the worker from claiming this queued attempt.
+            guard.preflight_mapping = Some(MappingId::new("other"));
+            guard.job_queue.push_back(QueuedJob {
+                ticket: Uuid::new_v4(),
+                automatic: false,
+                mapping_id: id.clone(),
+                kind: QueuedJobKind::InitializePreflight {
+                    expected_direction: None,
+                    attempt_id,
+                },
+            });
+        }
+        manager.pause(id).unwrap();
+        let (queue_empty, cancelled) = {
+            let guard = manager.inner.state.lock().unwrap();
+            (
+                guard.job_queue.is_empty(),
+                guard.cancelled_init_attempts.contains(&attempt_id),
+            )
+        };
+        assert!(queue_empty);
+        assert!(cancelled);
+    }
+
+    #[test]
+    fn pause_publishes_after_a_stop_signal_error_and_cancels_filter_work() {
+        struct FailedStop {
+            inner: std::sync::Weak<ManagerInner>,
+            saw_unlocked_state: Arc<AtomicBool>,
+        }
+        impl LaunchStopper for FailedStop {
+            fn request_stop(&self) -> Result<(), ManagerError> {
+                let inner = self.inner.upgrade().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < deadline {
+                    if inner.state.try_lock().is_ok() {
+                        self.saw_unlocked_state.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(ManagerError::Io {
+                    cause: "Fixture could not signal the child.".into(),
+                    next_step: "Check the child.".into(),
+                })
+            }
+
+            fn force_stop(&self) -> Result<(), ManagerError> {
+                unreachable!("Pause should request a graceful stop")
+            }
+        }
+
+        let (_scratch, manager, id) = pause_fixture();
+        let control = ProcessControl::default();
+        let saw_unlocked_state = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = manager.inner.state.lock().unwrap();
+            let mut mapping = lookup_mapping(&guard.store, &id).unwrap();
+            mapping.state =
+                MappingState::new(Readiness::Ready, Execution::Running, Intent::Enabled);
+            guard.store.update_mapping_runtime(&mapping).unwrap();
+            guard.active_run = Some(ActiveRunControl {
+                mapping_id: id.clone(),
+                run_id: RunId::new("running"),
+                bandwidth_limit_mib_s: None,
+                stopper: Some(Arc::new(FailedStop {
+                    inner: Arc::downgrade(&manager.inner),
+                    saw_unlocked_state: saw_unlocked_state.clone(),
+                })),
+                stop_requested: false,
+                volume_lost: false,
+                timed_out_during_shutdown: false,
+            });
+            guard.active_filter_change = Some(ActiveFilterChange {
+                mapping_id: id.clone(),
+                control: control.clone(),
+                phase: FilterMigrationPhase::CatchUp,
+            });
+        }
+
+        let accepted = manager.pause(id);
+        let active = manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .active_run
+            .take()
+            .unwrap();
+        assert!(
+            saw_unlocked_state.load(Ordering::Relaxed),
+            "Pause signaled with the state lock held"
+        );
+        let accepted = accepted.unwrap();
+        assert_eq!(accepted.snapshot.mappings[0].intent, Intent::Paused);
+        assert_eq!(accepted.snapshot.mappings[0].execution, Execution::Stopping);
+        assert!(control.check().is_err());
+        assert!(active.stop_requested);
+    }
+
+    #[test]
+    fn bisync_listing_accepts_non_hex_hash_values() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("fixture.path1.lst");
+        let header = "# bisync listing v1 from 2026-01-01T00:00:00.000000000+0000";
+        for (hash, valid) in [
+            ("quickxor:Ab+/xyz=", true),
+            ("-", true),
+            ("quickxor:", false),
+            (":abc", false),
+        ] {
+            fs::write(
+                &path,
+                format!("{header}\n- 4 {hash} - 2026-01-01T00:00:00.000000000+0000 \"note.txt\"\n"),
+            )
+            .unwrap();
+            assert_eq!(valid_bisync_listing(&path), valid, "hash {hash:?}");
+        }
+    }
 
     #[test]
     fn archive_staging_filter_requires_a_selected_archive() {

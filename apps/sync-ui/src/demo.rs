@@ -12,8 +12,8 @@ use std::sync::Arc;
 use sync_core::archive::archive_candidate;
 use sync_core::{
     AccountId, Execution, Intent, LastRunSummary, MappingId, MappingState, ObservedEvent,
-    PostRecoveryReadiness, Readiness, RunId, RunOutcome, UserAction, VolumeIdentity, VolumeKind,
-    WallTime, apply_event, apply_user_action, available_actions,
+    PostRecoveryReadiness, Readiness, RunId, RunOutcome, TransitionEffect, UserAction,
+    VolumeIdentity, VolumeKind, WallTime, apply_event, apply_user_action, available_actions,
 };
 use sync_manager::{
     ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase, NameRename,
@@ -315,10 +315,7 @@ impl DemoSource {
                 if let Some(m) = snap.mappings.iter_mut().find(|m| m.id == id) {
                     let res = apply_user_action(m.state, UserAction::Pause);
                     m.state = res.state;
-                    if m.state.execution == Execution::Running {
-                        m.state = apply_user_action(m.state, UserAction::StopRun).state;
-                        stop_active = true;
-                    }
+                    stop_active = res.effect == TransitionEffect::RequestGracefulStop;
                     if m.state.execution != Execution::Queued {
                         remove_from_queue = true;
                     }

@@ -1310,6 +1310,7 @@ fn run_failure_reason(outcome: &str) -> &'static str {
         "retryable" => "a temporary problem interrupted the sync",
         "invalid_config" => "the sync settings need review",
         "corrupt_state" => "the sync history needs review",
+        "continuation_failed" => "FolderSync could not resume the stopped sync",
         "launch_error" => "FolderSync could not start the sync",
         "deletion_guard_aborted" => "the deletion limit was reached",
         "interrupted" | "force_stopped" => "the sync was interrupted",
@@ -1383,6 +1384,11 @@ fn activity_finish_messages_show_transfer_counts_and_plain_outcomes() {
             "stopped by the deletion limit",
         ),
         ("auth_failure", None, "failed: sign-in is required"),
+        (
+            "continuation_failed",
+            None,
+            "failed: FolderSync could not resume the stopped sync",
+        ),
         (
             "unexpected_code",
             None,

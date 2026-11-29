@@ -783,6 +783,21 @@ mod tests {
     }
 
     #[test]
+    fn demo_pausing_a_running_mapping_also_stops_the_active_run() {
+        use crate::contract::RunPhase;
+
+        let demo = DemoSource::new(DemoPreset::HouseholdOnly);
+        let running = demo.snapshot().active_run.unwrap();
+        let paused = demo.dispatch(UiCommand::PauseMapping(running.mapping_id.clone()));
+        let mapping = paused.mapping(&running.mapping_id).unwrap();
+        assert_eq!(mapping.state.intent, Intent::Paused);
+        assert_eq!(mapping.state.execution, Execution::Stopping);
+        let active = paused.active_run.unwrap();
+        assert_eq!(active.run_id, running.run_id);
+        assert!(matches!(active.phase, RunPhase::Stopping { .. }));
+    }
+
+    #[test]
     fn wizard_gating_blocks_invalid_steps_and_resets_consent_on_plan_change() {
         use crate::contract::WizardStep;
         let demo = DemoSource::new(DemoPreset::AllStates);
