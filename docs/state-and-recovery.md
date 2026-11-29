@@ -84,7 +84,8 @@ see that file as a new file and copy it to the other folder. This is a
 limitation of forced stops during an unfinished write.
 [Bisync recovery](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/operations.go#L295-L345),
 [listing generation](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/march.go#L26-L71),
-[lock handling](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/lockfile.go#L27-L61).
+[lock handling](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/lockfile.go#L27-L61),
+[temporary transfer cleanup](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/fs/operations/copy.go#L244-L251).
 
 A stopped first sync uses the existing resume path at the next scheduled
 time. It revalidates the original setup and checks files already copied

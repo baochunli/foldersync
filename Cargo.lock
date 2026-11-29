@@ -2800,6 +2800,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
 dependencies = [
+ "dispatch2",
  "libc",
  "objc2-core-foundation",
 ]
@@ -3496,8 +3497,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "zeroize",
 ]
 
 [[package]]
@@ -4218,8 +4221,12 @@ dependencies = [
  "core-foundation-sys",
  "crc32fast",
  "directories",
+ "dispatch2",
  "libc",
+ "log",
  "notify",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "rclone-adapter",
  "rusqlite",
  "serde",
@@ -4228,7 +4235,9 @@ dependencies = [
  "sync-core",
  "tempfile",
  "thiserror 2.0.21",
+ "ureq",
  "uuid",
+ "zeroize",
  "zip",
 ]
 

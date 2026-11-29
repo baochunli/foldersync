@@ -650,6 +650,9 @@ fn suggested_directory_rules_exclude_root_and_nested_directories_only() {
         );
     }
     write_rel(&fx.local_dir, "buildings/x", b"ordinary directory");
+    write_rel(&fx.local_dir, "repo/.git/objects/fixture", b"git object");
+    write_rel(&fx.local_dir, "repo/.gitignore", b"ignore rules");
+    write_rel(&fx.local_dir, "repo/.github/workflow.yml", b"workflow");
     mgr.add_mapping(command).unwrap();
     let id = MappingId::new("research");
     mgr.initialize(InitializeCommand {
@@ -663,6 +666,16 @@ fn suggested_directory_rules_exclude_root_and_nested_directories_only() {
         .unwrap()
         .unwrap();
     let rendered = fs::read_to_string(generation.filters_file_path).unwrap();
+    assert!(rendered.lines().any(|line| line == "- .git/**"));
+    assert!(!fx.remote_dir.join("repo/.git").exists());
+    assert_eq!(
+        fs::read(fx.remote_dir.join("repo/.gitignore")).unwrap(),
+        b"ignore rules"
+    );
+    assert_eq!(
+        fs::read(fx.remote_dir.join("repo/.github/workflow.yml")).unwrap(),
+        b"workflow"
+    );
     for suggestion in SUGGESTED_EXCLUSIONS {
         let name = suggestion.pattern.strip_suffix("/**").unwrap();
         assert!(rendered.lines().any(|line| line == format!("- {name}/**")));

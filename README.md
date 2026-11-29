@@ -109,7 +109,12 @@ Choose its polling interval in the mapping’s **Schedule** section. Use
 button to stop its active run and hold the mapping until you resume it.
 Activity shows the pending run order. Overview and Mapping Detail show the
 estimated next check or retry when one is scheduled. Local changes can prompt
-an earlier check.
+an earlier check. On a qualified APFS mapping to a shared My Drive folder,
+an automatic check can skip a full scan when neither side reports changes.
+Mapping Detail and Activity show the skipped check and the last full check.
+FolderSync runs a full check at least every 24 hours while the mapping is
+eligible, including the first automatic check after a restart and any check
+with uncertain evidence. **Sync now** requests a full run.
 
 After first sync, use **Change…** under **Recovery locations** in Mapping Detail
 while the mapping is idle. The next run uses the new local folder. Earlier
@@ -118,8 +123,9 @@ copies stay where they were.
 Overview and Mapping Detail show reported disk capacity and filesystem.
 Use **Change subfolders…** to review a replacement selection. On an established
 mapping with files on both sides, you can add exclusions, including suggested
-build and cache folders. After catch-up, FolderSync moves matching Drive files
-to Recovery and keeps the copies on this Mac in place.
+Git, build, and cache folders. Saved exclusions stay in effect until you change
+them. After catch-up, FolderSync moves matching Drive files to Recovery and
+keeps the copies on this Mac in place.
 
 Accounts supports browser sign-in, import from an explicitly chosen exported
 configuration, reconnect, and checking access to the shared parent folder.
@@ -142,10 +148,13 @@ in Mapping Detail under **Name changes on this Mac**. Rename an affected item
 directly in Google Drive if FolderSync flags its name there. To undo a local
 rename, change the name by hand. The next sync can change it again.
 
-In **Choose what to include**, use **Left out of Google Drive: build and cache
-folders** to review the default build and cache exclusions. Before a first
-upload to an empty Drive folder, choose **Upload as one archive** for any
-included top-level subfolder with files. FolderSync preselects folders with
+In **Choose what to include**, review **Suggested exclusions**. Matching Git
+data, build outputs, and caches are left out by default. Untick `.git/` to sync
+repository history and include it in any ZIPs made during setup. Standalone
+`.git` files used by worktrees and submodules stay included under this rule.
+
+Before a first upload to an empty Drive folder, choose **Upload as one archive**
+for any included top-level subfolder with files. FolderSync preselects folders with
 at least 100 included files and no included file changed in the past 12 months.
 Use **Tick all**, **Tick all suggested**, or **Untick all** to change the selection.
 Leave folders you edit often as ordinary files to keep syncing individual

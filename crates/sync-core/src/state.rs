@@ -215,7 +215,7 @@ impl MappingState {
 pub enum UserAction {
     /// Hide the UI window while keeping the manager running.
     CloseWindow,
-    /// Pause future scheduling without stopping a currently active run.
+    /// Pause future scheduling and request a graceful stop if a run is active.
     Pause,
     /// Clear user pause; starts or queues a run only when [`Readiness::Ready`].
     Resume,
@@ -223,7 +223,7 @@ pub enum UserAction {
     RunNow,
     /// Request graceful cancellation of an active run.
     StopRun,
-    /// Emergency forced termination retaining an interrupted recovery state.
+    /// Request forced termination while keeping the mapping in Stopping until exit.
     ForceStop,
     /// Explicit application quit requesting controlled shutdown.
     QuitRequested,

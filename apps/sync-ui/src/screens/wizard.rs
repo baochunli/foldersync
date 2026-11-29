@@ -408,7 +408,7 @@ fn render_filter_change(
         content = content.child(
             view().items_start().child(
                 app_button(
-                    "Leave out build and cache folders",
+                    "Add suggested exclusions",
                     BtnKind::Default,
                     false,
                     suggestions_added,
@@ -1322,9 +1322,9 @@ fn render_suggestions(ctrl: AppController, draft: &WizardDraft) -> View {
             .on_change(move |_: &bool| c_all.send(UiCommand::WizardSetAllSuggestions(!all)))
             .child(
                 view().flex_1().min_w(px(0.0))
-                    .child(section_label("Left out of Google Drive: build and cache folders")),
+                    .child(section_label("Suggested exclusions")),
             ))
-        .child(text("FolderSync suggests leaving these out. They are rebuilt by your tools and would slow the first sync.")
+        .child(text("Leave out Git history, build outputs, and caches to speed up the first sync. Clear a checkbox to include that folder type.")
             .text_size(px(S_SMALL)).text_color(p.muted));
     for suggestion in SUGGESTED_EXCLUSIONS {
         let Some(counts) = draft.suggested_folders.get(suggestion.pattern) else {
@@ -3576,13 +3576,13 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {prefix} at {width} × {height}"))
             };
             for prefix in [
-                "Left out of Google Drive:",
-                "FolderSync suggests leaving these out.",
+                "Suggested exclusions",
+                "Leave out Git history, build outputs, and caches",
             ] {
                 fits(side, text_node(prefix));
             }
             fits(side, node("wizard-suggestions-checkbox"));
-            for pattern in ["build/**", "Pods/**", ".venv/**"] {
+            for pattern in [".git/**", "build/**", "Pods/**", ".venv/**"] {
                 fits(side, node(&format!("wizard-suggestion-{pattern}")));
             }
             fits(side, node("wizard-pattern-input"));

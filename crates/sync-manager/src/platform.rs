@@ -2,8 +2,10 @@
 //! path-ID/containment validation, exclusive OS file locking (`flock`), and
 //! live process identity inspection.
 
+mod journal;
 mod volume;
 
+pub(crate) use journal::{LocalCheckpoint, LocalJournal, NativeLocalJournal};
 pub(crate) use volume::space_and_writability;
 pub use volume::{DiskSpaceInfo, MountedVolume, OsVolumeProbe, VolumeProbe, disk_space_for_path};
 

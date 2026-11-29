@@ -14,12 +14,16 @@ use sync_core::{
 
 use crate::{
     archive_setup::{ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices},
+    drive_changes::DirtyMappings,
     error::ManagerError,
-    platform::{ensure_private_dir, reject_symlinks_under_root, set_private_file_permissions},
+    platform::{
+        LocalCheckpoint, ensure_private_dir, reject_symlinks_under_root,
+        set_private_file_permissions,
+    },
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 11;
 
 struct Migration {
     version: i64,
@@ -212,6 +216,38 @@ ALTER TABLE devices ADD COLUMN default_recovery_volume_id TEXT
     CHECK ((default_recovery_folder IS NULL) = (default_recovery_volume_id IS NULL));
 "#,
     },
+    Migration {
+        version: 9,
+        name: "drive_change_frontier",
+        sql: r#"
+ALTER TABLE accounts ADD COLUMN drive_change_cursor TEXT;
+ALTER TABLE mappings ADD COLUMN drive_change_version INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+    Migration {
+        version: 10,
+        name: "local_event_checkpoint",
+        sql: r#"
+ALTER TABLE mappings ADD COLUMN local_journal_generation TEXT;
+ALTER TABLE mappings ADD COLUMN local_journal_uuid TEXT;
+ALTER TABLE mappings ADD COLUMN local_event_id TEXT;
+"#,
+    },
+    Migration {
+        version: 11,
+        name: "skipped_unchanged_history",
+        sql: r#"
+ALTER TABLE runs ADD COLUMN last_full_check_at TEXT CHECK (
+    status <> 'skipped_unchanged' OR (
+        last_full_check_at IS NOT NULL AND workdir_path = '' AND backup_dir1 = ''
+        AND backup_dir2 = '' AND run_dir = '' AND log_path = ''
+        AND child_pid IS NULL AND engine_version IS NULL AND exit_code IS NULL
+    )
+);
+CREATE INDEX idx_engine_runs_mapping_started ON runs(mapping_id, started_at DESC)
+    WHERE status <> 'skipped_unchanged';
+"#,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +315,22 @@ pub struct GenerationRecord {
     pub workdir_path: PathBuf,
     pub filters_file_path: PathBuf,
     pub created_at: String,
+}
+
+/// An automatic check ended without starting a bisync run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCheck {
+    pub id: RunId,
+    pub mapping_id: MappingId,
+    pub checked_at: String,
+    pub last_full_check_at: String,
+}
+
+/// A check has no engine artifacts. Only the engine variant carries paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunHistoryEntry {
+    Engine(Box<RunRecord>),
+    Skipped(SkippedCheck),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,8 +630,40 @@ impl SqliteStateStore {
             });
         }
 
+        let mut applied = self.applied_migrations()?;
+        // A previous sync-t25 build used versions 6–8 before those numbers
+        // landed on main. Move only the known earlier migration records.
+        let legacy = [
+            (6, "drive_change_frontier"),
+            (7, "local_event_checkpoint"),
+            (8, "skipped_unchanged_history"),
+        ];
+        if applied
+            .iter()
+            .any(|(version, name)| legacy.contains(&(*version, name.as_str())))
+        {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| storage_err("Failed to start migration renumbering", e))?;
+            for (version, name) in &mut applied {
+                if legacy.contains(&(*version, name.as_str())) {
+                    tx.execute(
+                        "UPDATE schema_migrations SET version = ?2 WHERE version = ?1 AND name = ?3",
+                        params![*version, *version + 3, name.as_str()],
+                    ).map_err(|e| storage_err("Failed to renumber earlier change-tracking migrations", e))?;
+                    *version += 3;
+                }
+            }
+            tx.commit()
+                .map_err(|e| storage_err("Failed to commit migration renumbering", e))?;
+        }
+
         for migration in MIGRATIONS {
-            if migration.version <= current_max {
+            if applied
+                .iter()
+                .any(|(version, _)| *version == migration.version)
+            {
                 continue;
             }
             let tx = self
@@ -678,7 +762,8 @@ impl SqliteStateStore {
                     remote_root_folder_id = excluded.remote_root_folder_id,
                     config_path = excluded.config_path,
                     auth_status = excluded.auth_status,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    drive_change_cursor = NULL",
                 params![
                     account.id.as_str(),
                     account.display_name,
@@ -693,6 +778,85 @@ impl SqliteStateStore {
             )
             .map_err(|e| storage_err("Failed to persist account record", e))?;
         Ok(())
+    }
+
+    pub(crate) fn drive_change_cursor(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<String>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT drive_change_cursor FROM accounts WHERE id = ?1",
+                [account.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_err("Failed to read Drive change checkpoint", e))
+    }
+
+    pub(crate) fn drive_change_version(&self, mapping: &MappingId) -> Result<i64, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT drive_change_version FROM mappings WHERE id = ?1",
+                [mapping.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_err("Failed to read mapping change version", e))
+    }
+
+    /// Advance a complete account feed together with its sticky mapping marks.
+    /// Keeping the same cursor with `All` records a failed observation.
+    pub(crate) fn commit_drive_changes(
+        &mut self,
+        account: &AccountRecord,
+        previous: Option<&str>,
+        next: Option<&str>,
+        dirty: &DirtyMappings,
+    ) -> Result<bool, ManagerError> {
+        let failure = |e| storage_err("Failed to commit Drive change observation", e);
+        let tx = self.conn.transaction().map_err(failure)?;
+        let matched = tx
+            .execute(
+                "UPDATE accounts SET drive_change_cursor = ?2
+             WHERE id = ?1 AND drive_change_cursor IS ?3 AND auth_status = 'ready'
+               AND updated_at = ?4 AND remote_root_folder_id = ?5 AND remote_name = ?6",
+                params![
+                    account.id.as_str(),
+                    next,
+                    previous,
+                    account.updated_at,
+                    account.remote_root_folder_id,
+                    account.remote_name
+                ],
+            )
+            .map_err(failure)?;
+        if matched != 1 {
+            return Ok(false);
+        }
+        match dirty {
+            DirtyMappings::All => {
+                tx.execute(
+                    "UPDATE mappings SET drive_change_version = drive_change_version + 1
+                     WHERE account_id = ?1",
+                    [account.id.as_str()],
+                )
+                .map_err(failure)?;
+            }
+            DirtyMappings::Known(mappings) => {
+                let mut update = tx
+                    .prepare(
+                        "UPDATE mappings SET drive_change_version = drive_change_version + 1
+                     WHERE account_id = ?1 AND id = ?2",
+                    )
+                    .map_err(failure)?;
+                for mapping in mappings {
+                    update
+                        .execute(params![account.id.as_str(), mapping.as_str()])
+                        .map_err(failure)?;
+                }
+            }
+        }
+        tx.commit().map_err(failure)?;
+        Ok(true)
     }
 
     pub fn get_account(&self, id: &AccountId) -> Result<Option<AccountRecord>, ManagerError> {
@@ -1553,7 +1717,7 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE id = ?1",
+                 FROM runs WHERE id = ?1 AND status <> 'skipped_unchanged'",
                 params![run_id.as_str()],
                 Self::map_run_row,
             )
@@ -1593,7 +1757,7 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE status NOT IN ('starting', 'running') ORDER BY started_at DESC",
+                 FROM runs WHERE status NOT IN ('starting', 'running', 'skipped_unchanged') ORDER BY started_at DESC",
             )
             .map_err(|e| storage_err("Failed to query terminal runs", e))?;
         let rows = stmt
@@ -1617,7 +1781,8 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC",
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 ORDER BY started_at DESC, rowid DESC",
             )
             .map_err(|e| storage_err("Failed to query runs for mapping", e))?;
         let rows = stmt
@@ -1643,7 +1808,8 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
             )
             .map_err(|e| storage_err("Failed to query recent runs for mapping", e))?;
         let rows = stmt
@@ -1670,12 +1836,101 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
                 params![mapping_id.as_str()],
                 Self::map_run_row,
             )
             .optional()
             .map_err(|e| storage_err("Failed to query latest run for mapping", e))
+    }
+
+    pub(crate) fn commit_skipped_check(
+        &mut self,
+        mapping: &MappingRecord,
+        generation: &GenerationId,
+        check: &SkippedCheck,
+    ) -> Result<(), ManagerError> {
+        let mut state = mapping.state;
+        state.execution = Execution::Idle;
+        let state_json = serde_json::to_string(&state)
+            .map_err(|e| storage_err("Failed to serialize skipped mapping state", e))?;
+        let failure = |e| storage_err("Failed to commit unchanged check", e);
+        let tx = self.conn.transaction().map_err(failure)?;
+        let changed = tx
+            .execute(
+                "UPDATE mappings SET state_json = ?3, execution = 'idle', updated_at = ?4
+             WHERE id = ?1 AND active_generation_id = ?2 AND execution = 'queued'
+               AND readiness = 'ready' AND intent = 'enabled'",
+                params![
+                    mapping.id.as_str(),
+                    generation.as_str(),
+                    state_json,
+                    check.checked_at
+                ],
+            )
+            .map_err(failure)?;
+        if changed != 1 {
+            return Err(storage_err(
+                "Failed to commit unchanged check",
+                "mapping no longer eligible",
+            ));
+        }
+        // The existing schema requires text in its path columns. These empty
+        // values encode absence and are never decoded into engine paths.
+        tx.execute(
+            "INSERT INTO runs (
+                id, mapping_id, generation_id, mode, status, started_at, finished_at,
+                workdir_path, backup_dir1, backup_dir2, run_dir, log_path, outcome_kind,
+                conflict_paths_json, last_verified_phase, last_full_check_at
+            ) VALUES (?1, ?2, ?3, 'normal', 'skipped_unchanged', ?4, ?4,
+                '', '', '', '', '', 'skipped_unchanged', '[]', 'unchanged_check', ?5)",
+            params![
+                check.id.as_str(),
+                mapping.id.as_str(),
+                generation.as_str(),
+                check.checked_at,
+                check.last_full_check_at,
+            ],
+        )
+        .map_err(failure)?;
+        tx.commit().map_err(failure)
+    }
+
+    pub fn list_recent_history(
+        &self,
+        mapping_id: &MappingId,
+        limit: usize,
+    ) -> Result<Vec<RunHistoryEntry>, ManagerError> {
+        let failure = |e| storage_err("Failed to read recent sync history", e);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, mapping_id, generation_id, mode, status, started_at, finished_at,
+                workdir_path, backup_dir1, backup_dir2, run_dir, log_path,
+                child_pid, child_start_time_kind, child_start_time_value, child_executable,
+                engine_version, engine_sha256, engine_platform, exit_code, exit_signal,
+                outcome_kind, outcome_detail, conflict_paths_json, last_verified_phase,
+                files_checked, files_transferred, bytes_transferred, conflict_count,
+                first_sync_total_files, files_already_present, last_full_check_at
+             FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
+            )
+            .map_err(failure)?;
+        let rows = stmt
+            .query_map(params![mapping_id.as_str(), limit.max(1) as i64], |row| {
+                if row.get::<_, String>(4)? == "skipped_unchanged" {
+                    Ok(RunHistoryEntry::Skipped(SkippedCheck {
+                        id: RunId::new(row.get::<_, String>(0)?),
+                        mapping_id: MappingId::new(row.get::<_, String>(1)?),
+                        checked_at: row.get(5)?,
+                        last_full_check_at: row.get(31)?,
+                    }))
+                } else {
+                    Ok(RunHistoryEntry::Engine(Box::new(Self::map_run_row(row)?)))
+                }
+            })
+            .map_err(failure)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(failure)
     }
 
     pub fn insert_recovery_case(&self, case: &RecoveryCaseRecord) -> Result<(), ManagerError> {
@@ -1783,6 +2038,16 @@ impl SqliteStateStore {
         mapping: Option<&MappingRecord>,
         recovery_case: Option<&RecoveryCaseRecord>,
     ) -> Result<(), ManagerError> {
+        self.commit_run_terminal_with_checkpoint(run, mapping, recovery_case, None)
+    }
+
+    pub(crate) fn commit_run_terminal_with_checkpoint(
+        &mut self,
+        run: &RunRecord,
+        mapping: Option<&MappingRecord>,
+        recovery_case: Option<&RecoveryCaseRecord>,
+        local: Option<&LocalCheckpoint>,
+    ) -> Result<(), ManagerError> {
         let conflict_json = serde_json::to_string(&run.conflict_paths)
             .map_err(|e| storage_err("Failed to serialize conflict_paths", e))?;
         let tx = self
@@ -1867,6 +2132,25 @@ impl SqliteStateStore {
                 ],
             )
             .map_err(|e| storage_err("Failed to update mapping state in transaction", e))?;
+        }
+
+        if let Some(local) = local
+            && run.outcome_kind.as_deref() == Some("success")
+            && run.mode == "normal"
+        {
+            tx.execute(
+                "UPDATE mappings SET local_journal_generation = ?2,
+                    local_journal_uuid = ?3, local_event_id = ?4
+                 WHERE id = ?1 AND active_generation_id = ?2 AND last_run_id = ?5",
+                params![
+                    run.mapping_id.as_str(),
+                    run.generation_id.as_str(),
+                    local.journal_id,
+                    local.event_id.map(|id| id.to_string()),
+                    run.id.as_str(),
+                ],
+            )
+            .map_err(|err| storage_err("Failed to save the local event checkpoint", err))?;
         }
 
         if mapping.is_some_and(|m| m.active_generation_id.as_ref() == Some(&run.generation_id))
@@ -2142,7 +2426,7 @@ mod tests {
         {
             let store = SqliteStateStore::open(&db).unwrap();
             assert_eq!(
-                store.applied_migrations().unwrap()[5..],
+                store.applied_migrations().unwrap()[5..8],
                 [
                     (6, "previous_local_recovery_roots".into()),
                     (7, "archived_originals_root".into()),
@@ -2173,6 +2457,80 @@ mod tests {
     }
 
     #[test]
+    fn main_and_previous_branch_databases_migrate_to_the_same_schema() {
+        for previous_branch in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let db = tmp.path().join("state.sqlite");
+            let time = "2026-11-20T00:00:00Z";
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+                 )",
+            )
+            .unwrap();
+            for migration in MIGRATIONS {
+                let version = match migration.version {
+                    1..=5 => migration.version,
+                    6..=8 if !previous_branch => migration.version,
+                    9..=11 if previous_branch => migration.version - 3,
+                    _ => continue,
+                };
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations VALUES (?1, ?2, ?3)",
+                    params![version, migration.name, time],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO devices (id, name, created_at) VALUES ('fixture', 'Test device', ?1)",
+                [time],
+            )
+            .unwrap();
+            if !previous_branch {
+                conn.execute("UPDATE devices SET bandwidth_limit_mib_s = 40", [])
+                    .unwrap();
+            } else {
+                conn.execute(
+                    "INSERT INTO accounts (id, display_name, kind, remote_name,
+                       remote_root_folder_id, config_path, auth_status, created_at,
+                       updated_at, drive_change_cursor)
+                     VALUES ('fixture', 'Test account', 'drive', 'fixture', 'parent',
+                       'fixture.conf', 'ready', ?1, ?1, 'saved-cursor')",
+                    [time],
+                )
+                .unwrap();
+            }
+            drop(conn);
+
+            let store = SqliteStateStore::open(&db).unwrap();
+            assert_eq!(
+                store.applied_migrations().unwrap(),
+                MIGRATIONS
+                    .iter()
+                    .map(|m| (m.version, m.name.to_owned()))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                store
+                    .bandwidth_limit_mib_s(&DeviceId::new("fixture"))
+                    .unwrap(),
+                (!previous_branch).then_some(40),
+            );
+            if previous_branch {
+                assert_eq!(
+                    store
+                        .drive_change_cursor(&AccountId::new("fixture"))
+                        .unwrap()
+                        .as_deref(),
+                    Some("saved-cursor")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn refuses_newer_schema_version_on_open() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("state.sqlite");
@@ -2188,11 +2546,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn commit_run_terminal_rolls_back_atomically_on_constraint_error() {
+    fn store_with_mapping() -> (TempDir, SqliteStateStore, MappingRecord) {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("state.sqlite");
-        let mut store = SqliteStateStore::open(&db).unwrap();
+        let store = SqliteStateStore::open(&db).unwrap();
 
         let dev = DeviceRecord {
             id: DeviceId::new("dev-1"),
@@ -2249,6 +2606,71 @@ mod tests {
             updated_at: "2026-11-20T00:00:00Z".to_string(),
         };
         store.insert_mapping(&mapping).unwrap();
+
+        (tmp, store, mapping)
+    }
+
+    #[test]
+    fn drive_checkpoint_and_dirty_marks_commit_together_and_reopen() {
+        let (tmp, mut store, mapping) = store_with_mapping();
+        let account = store.get_account(&mapping.account_id).unwrap().unwrap();
+        let mut paused = mapping.clone();
+        paused.id = MappingId::new("paused");
+        paused.state.intent = Intent::Paused;
+        store.insert_mapping(&paused).unwrap();
+
+        assert!(
+            store
+                .commit_drive_changes(&account, None, Some("start"), &DirtyMappings::All)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .commit_drive_changes(&account, None, Some("stale"), &DirtyMappings::All)
+                .unwrap()
+        );
+        assert_eq!(store.drive_change_version(&paused.id).unwrap(), 1);
+        let known = DirtyMappings::Known([mapping.id.clone()].into());
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_dirty BEFORE UPDATE OF drive_change_version ON mappings
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .commit_drive_changes(&account, Some("start"), Some("next"), &known)
+                .is_err()
+        );
+        assert_eq!(
+            store.drive_change_cursor(&account.id).unwrap().as_deref(),
+            Some("start")
+        );
+        store.conn.execute_batch("DROP TRIGGER fail_dirty").unwrap();
+        assert!(
+            store
+                .commit_drive_changes(&account, Some("start"), Some("next"), &known)
+                .unwrap()
+        );
+        drop(store);
+
+        let store = SqliteStateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        assert_eq!(
+            store.drive_change_cursor(&account.id).unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(store.drive_change_version(&mapping.id).unwrap(), 2);
+        assert_eq!(store.drive_change_version(&paused.id).unwrap(), 1);
+        store.upsert_account(&account).unwrap();
+        assert!(store.drive_change_cursor(&account.id).unwrap().is_none());
+    }
+
+    fn insert_test_generation(
+        store: &SqliteStateStore,
+        mapping: &MappingRecord,
+        root: &Path,
+    ) -> GenerationRecord {
         let gen_rec = GenerationRecord {
             id: GenerationId::new("g1"),
             mapping_id: mapping.id.clone(),
@@ -2272,11 +2694,59 @@ mod tests {
                 },
             },
             initial_direction: Some("path1".to_string()),
-            workdir_path: tmp.path().join("wd"),
-            filters_file_path: tmp.path().join("filters.txt"),
+            workdir_path: root.join("wd"),
+            filters_file_path: root.join("filters.txt"),
             created_at: "2026-11-20T00:00:00Z".to_string(),
         };
         store.insert_generation(&gen_rec).unwrap();
+        gen_rec
+    }
+
+    #[test]
+    fn skipped_history_is_durable_and_never_decoded_as_engine_artifacts() {
+        let (tmp, mut store, mut mapping) = store_with_mapping();
+        let generation = insert_test_generation(&store, &mapping, tmp.path());
+        mapping.active_generation_id = Some(generation.id.clone());
+        mapping.state.execution = Execution::Queued;
+        store.update_mapping_runtime(&mapping).unwrap();
+        let check = SkippedCheck {
+            id: RunId::new("skip-1"),
+            mapping_id: mapping.id.clone(),
+            checked_at: "2026-11-20T00:05:00Z".into(),
+            last_full_check_at: "2026-11-20T00:00:00Z".into(),
+        };
+        store
+            .commit_skipped_check(&mapping, &generation.id, &check)
+            .unwrap();
+        drop(store);
+
+        let store = SqliteStateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        assert!(store.get_run(&check.id).unwrap().is_none());
+        assert!(store.list_terminal_runs().unwrap().is_empty());
+        assert!(
+            store
+                .get_latest_run_for_mapping(&mapping.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .list_recent_runs_for_mapping(&mapping.id, 5)
+                .unwrap()
+                .is_empty()
+        );
+        let history = store.list_recent_history(&mapping.id, 5).unwrap();
+        assert!(matches!(history.as_slice(), [RunHistoryEntry::Skipped(saved)] if saved == &check));
+        let saved = store.get_mapping(&mapping.id).unwrap().unwrap();
+        assert_eq!(saved.state.execution, Execution::Idle);
+        assert!(saved.last_run_id.is_none());
+        assert!(!tmp.path().join("runs").exists());
+    }
+
+    #[test]
+    fn commit_run_terminal_rolls_back_atomically_on_constraint_error() {
+        let (tmp, mut store, mapping) = store_with_mapping();
+        let gen_rec = insert_test_generation(&store, &mapping, tmp.path());
         let mut run = RunRecord {
             id: RunId::new("run-1"),
             mapping_id: mapping.id.clone(),

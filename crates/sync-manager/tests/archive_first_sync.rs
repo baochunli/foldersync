@@ -345,15 +345,63 @@ fn declined_archives_allow_download_first_sync_setup() {
 }
 
 #[test]
+fn nested_git_is_suggested_without_rewriting_a_saved_mapping() {
+    let fixture = Fixture::new();
+    let repo = fixture.local.join("a/b/repo");
+    fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    fs::write(repo.join(".git/objects/fixture"), b"pack").unwrap();
+    fs::write(repo.join(".git/index"), b"index").unwrap();
+    fs::write(repo.join(".gitignore"), b"scratch").unwrap();
+    let mut command = fixture.command(&fixture.local, "one");
+    command.extra_exclusions.insert("*.bak".into());
+
+    let manager = fixture.manager("state");
+    manager.add_mapping(command.clone()).unwrap();
+    let saved = manager
+        .list_mappings_records()
+        .unwrap()
+        .remove(0)
+        .exclusions;
+    assert!(saved.iter().any(|pattern| pattern == "*.bak"));
+    assert!(!saved.iter().any(|pattern| pattern == ".git/**"));
+    manager.shutdown().unwrap();
+
+    let reopened = fixture.manager("state");
+    let preview = reopened
+        .preflight_mapping_preview(&command, Some(&fixture.id))
+        .unwrap();
+    let inventory = preview.local_inventory.unwrap();
+    let git = &inventory.suggested_folders[".git/**"];
+    assert_eq!(
+        (git.folder_count, git.file_count, git.total_bytes),
+        (1, 2, Some(9))
+    );
+    assert_eq!(inventory.file_count, 3);
+    assert_eq!(
+        reopened.list_mappings_records().unwrap()[0].exclusions,
+        saved
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
 fn explicitly_chosen_recent_folder_passes_review_and_is_archived_on_start() {
     let fixture = Fixture::new();
     let folder = fixture.local.join("Active");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("draft.txt"), b"scratch draft").unwrap();
+    fs::create_dir_all(folder.join("repo/.git/objects")).unwrap();
+    fs::create_dir(folder.join("repo/.github")).unwrap();
+    fs::create_dir(folder.join("worktree")).unwrap();
+    fs::write(folder.join("repo/.git/objects/fixture"), b"git object").unwrap();
+    fs::write(folder.join("repo/.gitignore"), b"ignore rules").unwrap();
+    fs::write(folder.join("repo/.github/workflow.yml"), b"workflow").unwrap();
+    fs::write(folder.join("worktree/.git"), b"gitdir: ../repo/.git").unwrap();
     let mut config = fixture.config("state");
     config.launcher = Arc::new(FakeBisyncLauncher::new());
     let manager = fixture.open(config);
-    let command = fixture.command(&fixture.local, "one");
+    let mut command = fixture.command(&fixture.local, "one");
+    command.extra_exclusions.insert(".git/**".into());
 
     let automatic = archive_choices("Active", ArchiveChoiceOrigin::Suggested);
     let preview = manager
@@ -396,7 +444,17 @@ fn explicitly_chosen_recent_folder_passes_review_and_is_archived_on_start() {
                 .as_path()
         )
     );
-    assert!(fixture.local.join("Active.zip").is_file());
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(fixture.local.join("Active.zip")).unwrap()).unwrap();
+    assert!(zip.by_name("Active/repo/.git/objects/fixture").is_err());
+    for name in [
+        "draft.txt",
+        "repo/.gitignore",
+        "repo/.github/workflow.yml",
+        "worktree/.git",
+    ] {
+        assert!(zip.by_name(&format!("Active/{name}")).is_ok(), "{name}");
+    }
     assert!(!folder.exists());
     assert_eq!(
         fs::read(

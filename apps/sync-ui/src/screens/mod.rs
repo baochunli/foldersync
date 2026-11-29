@@ -312,8 +312,8 @@ impl AppController {
         match &self.source {
             AppDataSource::Manager(mgr) => {
                 // Worker thread stops scheduling, gracefully stops any active run,
-                // waits up to the bounded timeout and persists the result
-                // on timeout, and sends `UiUpdate::QuitReady` to terminate cleanly.
+                // waits for a bounded time, then emits `UiUpdate::QuitReady`.
+                // Startup checks any unfinished run.
                 mgr.request_controlled_shutdown();
             }
             AppDataSource::Demo(_) => {

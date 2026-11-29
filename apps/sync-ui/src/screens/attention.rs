@@ -54,24 +54,23 @@ pub fn attention_view(ctrl: AppController) -> impl IntoElement {
 }
 
 fn latest_run_id_for(snap: &UiSnapshot, mid: &MappingId) -> RunId {
-    if let Some(m) = snap.mapping(mid)
-        && let Some(first) = m.recent_runs.first()
-    {
-        return first.run_id.clone();
-    }
-    RunId::new(format!("run-{mid}-latest"))
+    snap.mapping(mid)
+        .and_then(|mapping| {
+            mapping
+                .recent_runs
+                .iter()
+                .find(|run| run.can_inspect)
+                .map(|run| run.run_id.clone())
+                .or_else(|| mapping.last_engine_run_id.clone())
+        })
+        .unwrap_or_else(|| RunId::new(format!("run-{mid}-latest")))
 }
 
 fn conflict_run_id_for(snap: &UiSnapshot, mid: &MappingId) -> RunId {
-    if let Some(m) = snap.mapping(mid) {
-        if let Some(unrev) = &m.unreviewed_conflicts {
-            return unrev.run_id.clone();
-        }
-        if let Some(first) = m.recent_runs.first() {
-            return first.run_id.clone();
-        }
-    }
-    RunId::new(format!("run-{mid}-latest"))
+    snap.mapping(mid)
+        .and_then(|mapping| mapping.unreviewed_conflicts.as_ref())
+        .map(|unreviewed| unreviewed.run_id.clone())
+        .unwrap_or_else(|| latest_run_id_for(snap, mid))
 }
 
 fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) -> View {
@@ -982,4 +981,36 @@ fn check_line(icon_kind: IconKind, tint: AdaptiveColor, line: &str) -> View {
         .py(px(2.0))
         .child(icon(icon_kind, 15.0, tint))
         .child(text(line.to_owned()).flex_1().text_color(p.fg))
+}
+
+#[test]
+fn attention_opens_the_last_engine_run_when_skips_lead_history() {
+    use crate::{contract::DemoPreset, demo::DemoSource};
+
+    let mut snap = DemoSource::new(DemoPreset::AllStates).snapshot();
+    let mapping = snap
+        .mappings
+        .iter_mut()
+        .find(|mapping| mapping.recent_runs.iter().any(|run| run.can_inspect))
+        .unwrap();
+    let id = mapping.id.clone();
+    let engine = mapping
+        .recent_runs
+        .iter()
+        .find(|run| run.can_inspect)
+        .unwrap()
+        .clone();
+    let mut skip = engine.clone();
+    skip.run_id = RunId::new("check-fixture");
+    skip.can_inspect = false;
+    mapping.last_engine_run_id = Some(engine.run_id.clone());
+    mapping.recent_runs = vec![skip, engine.clone()];
+    assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
+    let mapping = snap
+        .mappings
+        .iter_mut()
+        .find(|mapping| mapping.id == id)
+        .unwrap();
+    mapping.recent_runs.truncate(1);
+    assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
 }
