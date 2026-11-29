@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -227,6 +228,9 @@ class QualificationHarnessTests(unittest.TestCase):
             skip_plan = " ".join(plan["owner_skip_unchanged_plan"])
             for expected in ("skipped_unchanged", "RCLONE_TEST", "bearer expiry", "different volume UUID", "24-hour"):
                 self.assertIn(expected, skip_plan)
+            live_plan = " ".join(plan["owner_live_sync_plan"])
+            for expected in ("within one poll", "Rename or move", "one minute", "45-second", "changes.list", "90-second"):
+                self.assertIn(expected, live_plan)
             self.assertNotIn("drive_bisync_listing_timing", plan["scenarios"])
             self.assertFalse((Path(tmp) / "state").exists())
 
@@ -587,45 +591,94 @@ class QualificationHarnessTests(unittest.TestCase):
     def test_interruption_mid_transfer_predicate_requires_post_signal_and_log_evidence(self) -> None:
         import run_local_qualification as rlq
 
-        # Signal sent after destination already reached total (500/500) must NOT verify.
-        self.assertFalse(
-            rlq.is_mid_transfer_interruption_verified(
-                signal_confirmed=True,
-                count_before_signal=4,
-                count_after_signal=500,
-                count_after_exit=500,
-                batch_count=500,
-                cli_returncode=1,
-                readiness="RecoveryRequired",
-                run_log_or_outcome_shows_interrupt=True,
-            )
-        )
-        # Missing run-log/outcome interrupt evidence must NOT verify.
-        self.assertFalse(
-            rlq.is_mid_transfer_interruption_verified(
-                signal_confirmed=True,
-                count_before_signal=4,
-                count_after_signal=12,
-                count_after_exit=20,
-                batch_count=500,
-                cli_returncode=1,
-                readiness="RecoveryRequired",
-                run_log_or_outcome_shows_interrupt=False,
-            )
-        )
-        # Confirmed partial count before, after signal, after exit + interrupted run evidence verifies.
-        self.assertTrue(
-            rlq.is_mid_transfer_interruption_verified(
-                signal_confirmed=True,
-                count_before_signal=4,
-                count_after_signal=12,
-                count_after_exit=20,
-                batch_count=500,
-                cli_returncode=1,
-                readiness="RecoveryRequired",
-                run_log_or_outcome_shows_interrupt=True,
-            )
-        )
+        evidence = {
+            "signal_confirmed": True,
+            "count_before_signal": 4,
+            "count_after_signal": 12,
+            "count_after_exit": 20,
+            "batch_count": 500,
+            "cli_returncode": 1,
+            "run_log_shows_sigint": True,
+        }
+        self.assertTrue(rlq.is_mid_transfer_interruption_verified(**evidence))
+        for missing in (
+            {"signal_confirmed": False},
+            {"count_before_signal": 0},
+            {"count_after_signal": 500},
+            {"count_after_exit": 500},
+            {"cli_returncode": 0},
+            {"run_log_shows_sigint": False},
+        ):
+            with self.subTest(missing=missing):
+                self.assertFalse(rlq.is_mid_transfer_interruption_verified(**(evidence | missing)))
+
+    def test_stopped_ready_requires_snapshot_run_and_artifact_to_agree(self) -> None:
+        import run_local_qualification as rlq
+
+        mapping = {
+            "last_run_id": "run-stopped",
+            "readiness": "Ready",
+            "execution": "Idle",
+            "intent": "Enabled",
+            "last_run_outcome": "Stopped",
+            "counters": {"open_recovery_cases": 0},
+        }
+        run = {"id": "run-stopped", "mode": "normal", "status": "stopped", "outcome_kind": "stopped"}
+        outcome = {"run_id": "run-stopped", "status": "stopped", "outcome_kind": "stopped"}
+        self.assertTrue(rlq.is_stopped_ready(mapping, run, outcome))
+        self.assertFalse(rlq.is_stopped_ready(mapping | {"readiness": "RecoveryRequired"}, run, outcome))
+        self.assertFalse(rlq.is_stopped_ready(mapping | {"counters": {"open_recovery_cases": 1}}, run, outcome))
+        self.assertFalse(rlq.is_stopped_ready(mapping, run | {"outcome_kind": "interrupted"}, outcome))
+        self.assertFalse(rlq.is_stopped_ready(mapping, run, {}))
+
+    def test_continuation_requires_normal_recover_and_exact_truth_on_both_sides(self) -> None:
+        import run_local_qualification as rlq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = Mock()
+            client.local_dir = root / "local"
+            client.state_dir = root / "state"
+            remote = root / "remote"
+            workdir = client.state_dir / "bisync"
+            truth = common.TruthSet(root / "truth", seed=7)
+            digest = truth.write_into(client.local_dir, "note.txt", "seed")
+            remote.mkdir()
+            (remote / "note.txt").write_bytes((client.local_dir / "note.txt").read_bytes())
+            run_dir = client.state_dir / "runs" / "run-next"
+            run_dir.mkdir(parents=True)
+            client.run_once.return_value = {"returncode": 0}
+            client.status_json.return_value = {
+                "mappings": [{
+                    "last_run_id": "run-next",
+                    "readiness": "Ready",
+                    "counters": {"open_recovery_cases": 0},
+                }],
+            }
+            client.sqlite_runs.return_value = [{
+                "id": "run-next",
+                "mapping_id": "mapping",
+                "mode": "normal",
+                "status": "completed",
+                "outcome_kind": "success",
+                "workdir_path": str(workdir),
+            }]
+            argv = ["bisync", "--resilient", "--recover", "--workdir", str(workdir)]
+            for missing_flag, extra_file in ((False, False), (True, False), (False, True)):
+                with self.subTest(missing_flag=missing_flag, extra_file=extra_file):
+                    (run_dir / "argv.json").write_text(json.dumps({
+                        "run_id": "run-next",
+                        "mode": "normal",
+                        "argv": [arg for arg in argv if not missing_flag or arg != "--recover"],
+                    }))
+                    if extra_file:
+                        (remote / "unexpected.txt").write_bytes(b"extra")
+                    _, evidence = rlq.run_recover_cycle(
+                        client, "mapping", "run-stopped", workdir, remote, truth, {"note.txt": digest},
+                    )
+                    self.assertEqual(evidence["recover_flags"], not missing_flag)
+                    self.assertEqual(evidence["exact_truth_hashes"], not extra_file)
+                    self.assertEqual(evidence["passed"], not missing_flag and not extra_file)
 
 
 if __name__ == "__main__":

@@ -376,7 +376,20 @@ fn new_mapping_applies_only_observed_suggestions_before_review_and_first_sync() 
         [".venv/**", "Pods/**", "build/**"]
     );
     mgr.dispatch(UiCommand::WizardStopFirstSync);
-    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| s.active_run.is_none());
+    let stopped = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.active_run.is_none() && s.mappings[0].last_run.is_some()
+    });
+    let mapping = &stopped.mappings[0];
+    let status = mapping.presented_status(None, stopped.scheduling_paused);
+    assert_eq!(status.pill_label.as_deref(), Some("Stopped"));
+    assert!(
+        status
+            .status_line
+            .starts_with("Stopped — will continue at ")
+    );
+    assert!(!status.sync_now_enabled);
+    assert!(!mapping.needs_attention());
+    assert_eq!(stopped.tray_status_line(), "Scheduling on");
     mgr.shutdown();
 }
 
@@ -1358,6 +1371,29 @@ fn channel_system_actions_live_transfer_progress_and_recovery_identity_checks() 
             code: Some(130),
             signal: None,
         }),
+        on_spawn: Some(Arc::new(|plan| {
+            for side in ["path1", "path2"] {
+                fs::write(
+                    plan.workdir.join(format!("fixture.{side}.lst")),
+                    "# bisync listing v1 from 2026-01-01T00:00:00.000000000+0000\n",
+                )
+                .unwrap();
+            }
+        })),
+        ..Default::default()
+    });
+    // The continuation itself reports damaged sync state and has to be inspected.
+    launcher.push_script(FakeLaunchScript {
+        lines: vec![OutputLine {
+            stream: StreamKind::Stderr,
+            text: r#"{"level":"error","msg":"Bisync aborted. Must run --resync to recover."}"#
+                .to_owned(),
+            truncated: false,
+        }],
+        exit_status: ExitStatusInfo {
+            code: Some(7),
+            signal: None,
+        },
         ..Default::default()
     });
 
@@ -1432,8 +1468,35 @@ fn channel_system_actions_live_transfer_progress_and_recovery_identity_checks() 
     assert_eq!(progress.files_transferred, 1);
     assert!(progress.line().starts_with("512 B · 1 file so far"));
 
-    // Stop Run 2 -> Interrupted -> RecoveryRequired -> InspectRecovery verifies real identities (HIGH #9)!
     mgr.dispatch(UiCommand::StopRun(mid.clone()));
+    let stopped = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.active_run.is_none()
+            && s.mapping(&mid)
+                .is_some_and(|m| m.recent_runs.len() >= 2)
+            && s.recent_events.iter().any(|event| {
+                matches!(
+                    event.link,
+                    Some((_, ScreenRoute::RunInspection { .. }))
+                ) && event.message == "Projects · Stopped. Nothing was lost — the next sync picks up where this one stopped."
+            })
+    });
+    let mapping = stopped.mapping(&mid).unwrap();
+    let status = mapping.presented_status(None, stopped.scheduling_paused);
+    assert_eq!(status.pill_label.as_deref(), Some("Stopped"));
+    assert!(
+        status
+            .status_line
+            .starts_with("Stopped — will continue at ")
+    );
+    assert_eq!(
+        status.why_line.as_deref(),
+        Some("Stopped. Nothing was lost — the next sync picks up where this one stopped.")
+    );
+    assert!(status.sync_now_enabled);
+    assert!(!mapping.needs_attention());
+    assert_eq!(stopped.tray_status_line(), "Scheduling on");
+
+    mgr.dispatch(UiCommand::SyncNow(mid.clone()));
     wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
         s.mapping(&mid)
             .is_some_and(|m| m.state.readiness() == Readiness::RecoveryRequired)

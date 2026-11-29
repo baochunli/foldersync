@@ -99,18 +99,33 @@ and its [OFL-1.1 license](apps/sync-ui/assets/fonts/OFL.txt).
 
 Overview paths use a single line with a middle ellipsis when space is tight.
 The full path remains available in the accessibility label and mapping detail.
-Automatic scheduling starts after FolderSync verifies a mapping’s first sync.
-If it stops partway through, **Resume first sync** checks the files already
-copied and continues with the original folder selection. Keep the destination
-folder unchanged while the first sync is running.
-Choose its polling interval in the mapping’s **Schedule** section. Pause
-scheduling in the sidebar or menu bar. **Sync now** requests an on-demand run
-while scheduling is paused.
-Activity shows the pending run order. Overview and Mapping Detail show the
-estimated next check or retry when one is scheduled. Local changes can prompt
-an earlier check. On a qualified APFS mapping to a shared My Drive folder,
-an automatic check can skip a full scan when neither side reports changes.
-Mapping Detail and Activity show the skipped check and the last full check.
+Regular scheduling starts after FolderSync verifies a mapping’s first sync.
+If you stop the first sync, FolderSync checks the files already copied and
+continues with the original folder selection at the next scheduled time.
+Keep the destination folder unchanged until the first sync finishes.
+
+On a watched APFS mapping to a My Drive folder, local edits usually start a
+sync about 45 seconds after editing stops, with a five-minute cap if edits
+keep coming. FolderSync checks Google Drive about every 90 seconds per account.
+Drive edits normally start syncing in about two minutes once Drive reports
+them. Queued work and transfer size can add time. Watching pauses while your
+Mac sleeps or is offline.
+
+Choose the **Fallback schedule** in Mapping Detail. The default is five minutes.
+Shared drives and network volumes use that schedule. Detail shows change notices
+and recent check times. Overview and Detail show the estimated next check or
+retry. Activity shows the queue and why a change-triggered sync started.
+A fallback check can skip a full scan when both sides are unchanged. Detail
+and Activity show the skipped check and the last full check.
+
+After **Stop**, local and Drive edits wait for the next scheduled continuation,
+which checks both folders. For a stopped regular sync, **Sync now** can start
+it immediately when the mapping is ready. **Resume** or reconnecting the
+expected disk can bring the check forward. Use a mapping’s **Pause** button
+to stop its active run and hold that mapping until you resume it. Use
+**Pause scheduling** in the sidebar or menu bar to hold automatic runs.
+**Sync now** still works for eligible mappings.
+
 FolderSync runs a full check at least every 24 hours while the mapping is
 eligible, including the first automatic check after a restart and any check
 with uncertain evidence. **Sync now** requests a full run.

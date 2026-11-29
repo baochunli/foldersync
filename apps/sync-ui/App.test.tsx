@@ -135,7 +135,7 @@ test("Overview shows every state label, actions, Sync now verb, and Paper Mono p
   expect(joined).toContain("First sync needed");
   expect(joined).toContain("Not run yet");
   expect(joined).toContain("Runs after Research");
-  expect(joined).toContain("pauses after this run");
+  expect(joined).toContain("pause requested");
   expect(joined).toContain("Stopping · 0:24");
   expect(joined).toContain("Couldn't reach Google Drive · retrying at 14:50");
 
@@ -962,6 +962,9 @@ test("Overview and Detail show the next check and distinguish the wrong disk", a
   expect(app.texts()).toContain("A different disk named PhotoSSD is connected");
   await app.press("id:open-detail-documents");
   expect(app.texts()).toContain("In about 7 minutes");
+  expect(app.texts()).toContain("Watching for changes");
+  expect(app.texts()).toContain("Last Google Drive check");
+  expect(app.texts()).toContain("Fallback schedule");
   await app.press("id:nav-overview");
   await app.press("id:open-detail-photos-wrong-disk");
   expect(app.texts()).toContain("A different disk named PhotoSSD is connected");

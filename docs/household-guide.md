@@ -38,10 +38,12 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    transfer when the expected byte total is known. FolderSync can estimate
    time left after two minutes. Keep the destination folder unchanged until
    first sync finishes, and ask others with access to wait before editing it.
-5. If the first sync stops, choose **Resume first sync** on the mapping.
-   FolderSync checks that the files already on the destination still match
-   the source and that the folder selection still matches the original setup.
-   If a check fails, preserve both folders and review the paths shown.
+5. If you stop the first sync, open the mapping to see when it will continue.
+   FolderSync resumes it at the next scheduled time while scheduling is enabled
+   and the required disk is connected. Before it resumes, it checks that files
+   already on the destination still match the source and that the folder
+   selection still matches the original setup. If a check fails, preserve
+   both folders and review the paths shown.
 
 ## File and folder name changes
 
@@ -120,16 +122,28 @@ delete in Finder. Open a ZIP to retrieve an included file.
 
 ## Everyday use
 
-- After a successful first sync, FolderSync checks both folders every five
-  minutes by default while the app is running. Edits and deletions can sync
-  in either direction. A local edit can trigger an earlier check. Choose
-  **Sync now** to request a run, or adjust **Check schedule** in the mapping’s
-  **Schedule** section. Use **Sync all now** in the menu bar or Overview to
+- After first sync, a watched APFS mapping starts syncing about 45 seconds
+  after local editing stops, or after five minutes of continuous edits.
+  FolderSync checks each Google Drive account every 90 seconds. Drive edits
+  normally start syncing in about two minutes once Drive reports them.
+  Edits and deletions can sync in either direction. Watch status and last
+  check times appear in Mapping Detail, and Activity shows what prompted a run.
+  Watching pauses while the Mac sleeps or is offline.
+- Set the **Fallback schedule** in Mapping Detail. Its default is five minutes.
+  Shared drives and network volumes use that schedule. Choose **Sync now**
+  for one ready mapping or **Sync all now** in the menu bar or Overview to
   run every ready mapping.
+- Use **Stop** to end the current run. Choose **Force stop** if you need it
+  to end sooner. Mapping Detail shows **Stopped** and the next scheduled time
+  when one is available. Edits on this Mac or in Drive wait until the mapping
+  continues, when FolderSync checks both folders. For a stopped regular sync,
+  **Resume** or reconnecting the expected disk can bring the check forward.
+  **Sync now** continues an eligible regular sync immediately.
 - **Pause scheduling** holds automatic runs on this Mac. An active run can
-  finish, and **Sync now** still works for eligible mappings. To hold one
-  mapping, use its **Pause** button. Use **Resume scheduling** in the sidebar
-  for the whole Mac, or **Resume** for a paused mapping.
+  finish, and **Sync now** still works for eligible mappings. A mapping's
+  **Pause** button stops its active run gracefully and keeps that mapping on
+  hold until you choose **Resume**. Use **Resume scheduling** in the sidebar
+  to restart automatic runs across this Mac.
 - In **Change subfolders…**, choose **Add suggested exclusions** or add your
   own patterns. Saved exclusions stay in effect until you apply a change.
   Choose **Review changes** to see the matched Drive file counts and sizes.
@@ -141,8 +155,9 @@ delete in Finder. Open a ZIP to retrieve an included file.
 - FolderSync appears in the Dock and app switcher while its window is open.
   Closing the window leaves it running in the menu bar. Use **Show window**
   to reopen it. **Quit FolderSync** stops new runs and exits the app. If a
-  run is active, **Stop and quit** requests a clean stop. When you plan to
-  eject a disk, pause scheduling and wait for the current run to finish first.
+  run is active, **Stop and quit** requests a clean stop. Open FolderSync again
+  to continue on schedule. When you plan to eject a disk, pause scheduling and
+  wait for the current run to finish first.
 
 With **FolderSync Finder** enabled in System Settings, badges appear on the
 mapped folder itself. **Synced** shows the last reported ready status.
@@ -205,7 +220,11 @@ earlier versions, so keep a separate backup of files you can't replace.
    unused filename. Ask the owner to look in the shared Drive `Recovery`
    folder if the version you need is on the cloud side.
 
-## Diagnose a stop before resuming
+## When FolderSync asks for recovery
+
+FolderSync asks for recovery when it can't safely continue, such as when an
+automatic restart fails or an unexpected interruption damages the saved sync
+state. Check **Attention** for the cause and the next action.
 
 The default **Deletion limit** is 10% of tracked files. Even one deletion can
 trip it in a small folder. If a run shows **Stopped by deletion limit**, check

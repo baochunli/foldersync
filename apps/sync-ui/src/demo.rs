@@ -12,8 +12,8 @@ use std::sync::Arc;
 use sync_core::archive::archive_candidate;
 use sync_core::{
     AccountId, Execution, Intent, LastRunSummary, MappingId, MappingState, ObservedEvent,
-    PostRecoveryReadiness, Readiness, RunId, RunOutcome, UserAction, VolumeIdentity, VolumeKind,
-    WallTime, apply_event, apply_user_action, available_actions,
+    PostRecoveryReadiness, Readiness, RunId, RunOutcome, TransitionEffect, UserAction,
+    VolumeIdentity, VolumeKind, WallTime, apply_event, apply_user_action, available_actions,
 };
 use sync_manager::{
     ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase, NameRename,
@@ -26,9 +26,9 @@ use crate::contract::{
     FilterMigrationProgress, FinderExtensionStatus, FolderSize, IconKind, InspectedRunSnapshot,
     LocationCheck, MappingSnapshot, PreferencesSnapshot, RecoveryCauseKind, RecoveryChecklistData,
     RecoveryCopyItem, RecoveryVolume, ReviewScenario, RunPhase, RunRecordSnapshot,
-    SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode, Tone,
-    TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts, VolumeSnapshot, WizardCheck,
-    WizardDraft, WizardStep, is_low_space,
+    STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute, StatusModifier,
+    SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts,
+    VolumeSnapshot, WizardCheck, WizardDraft, WizardStep, is_low_space,
 };
 use crate::system_actions::{RecordingSystemActions, SystemActions};
 
@@ -311,9 +311,11 @@ impl DemoSource {
             UiCommand::PauseMapping(id) => {
                 let mut event_msg = None;
                 let mut remove_from_queue = false;
+                let mut stop_active = false;
                 if let Some(m) = snap.mappings.iter_mut().find(|m| m.id == id) {
                     let res = apply_user_action(m.state, UserAction::Pause);
                     m.state = res.state;
+                    stop_active = res.effect == TransitionEffect::RequestGracefulStop;
                     if m.state.execution != Execution::Queued {
                         remove_from_queue = true;
                     }
@@ -327,6 +329,12 @@ impl DemoSource {
                     // #7: `m.unreviewed_conflicts` is intentionally untouched by Pause.
                     m.available_actions = available_actions(&m.state);
                     event_msg = Some(format!("{}: paused by you", m.display_name));
+                }
+                if stop_active
+                    && let Some(run) = &mut snap.active_run
+                    && run.mapping_id == id
+                {
+                    run.phase = RunPhase::Stopping { elapsed_secs: 1 };
                 }
                 if remove_from_queue {
                     snap.queue_order.retain(|q| q != &id);
@@ -442,33 +450,41 @@ impl DemoSource {
                 }
             }
             UiCommand::ForceStopRun(id) => {
+                if snap.wizard.first_sync_mapping_id.as_ref() == Some(&id)
+                    && snap
+                        .active_run
+                        .as_ref()
+                        .is_some_and(|run| run.mapping_id == id)
+                {
+                    drop(snap);
+                    return self.dispatch(UiCommand::WizardStopFirstSync);
+                }
                 let mut event_msg = None;
-                if let Some(m) = snap.mappings.iter_mut().find(|m| m.id == id) {
-                    let res = apply_user_action(m.state, UserAction::ForceStop);
-                    m.state = res.state;
-                    m.modifier = StatusModifier::RecoveryCause {
-                        kind: RecoveryCauseKind::Interrupted,
-                        detail: "Last run was force stopped at 14:46".to_owned(),
-                        recovery_copies_count: 0,
-                        ambiguous_ownership: false,
-                    };
+                if let Some(m) = snap.mappings.iter_mut().find(|m| m.id == id)
+                    && matches!(m.state.execution, Execution::Running | Execution::Stopping)
+                {
+                    m.state =
+                        apply_event(m.state, ObservedEvent::RunFinished(RunOutcome::Stopped)).state;
+                    m.modifier = StatusModifier::None;
+                    m.last_run = Some(LastRunSummary {
+                        outcome: RunOutcome::Stopped,
+                        completed_at: WallTime::new(14, 46).expect("valid wall time"),
+                    });
+                    m.last_completed_label = "Today 14:46".to_owned();
+                    m.next_check = Some(ScheduledCheck {
+                        at: chrono::Utc::now()
+                            + chrono::Duration::minutes(i64::from(m.schedule_minutes)),
+                        retry: false,
+                    });
                     m.available_actions = available_actions(&m.state);
-                    event_msg = Some(format!(
-                        "{}: force stopped — recovery required before syncing again",
-                        m.display_name
-                    ));
+                    event_msg = Some(format!("{} · {STOPPED_RUN_MESSAGE}", m.display_name));
                 }
                 if snap.active_run.as_ref().is_some_and(|r| r.mapping_id == id) {
                     snap.active_run = None;
                     promote_next_queued(&mut snap);
                 }
                 if let Some(msg) = event_msg {
-                    self.push_event(
-                        &mut snap,
-                        "14:46",
-                        msg,
-                        Some(("Start recovery…".to_owned(), ScreenRoute::Recovery(id))),
-                    );
+                    self.push_event(&mut snap, "14:46", msg, None);
                 }
                 rebuild_attention(&mut snap);
             }
@@ -3900,6 +3916,11 @@ fn make_mapping(
         next_check: (id == "documents").then(|| ScheduledCheck {
             at: chrono::Utc::now() + chrono::TimeDelta::minutes(7),
             retry: false,
+        }),
+        change_watch: (id == "documents").then(|| sync_manager::snapshot::ChangeWatchSnapshot {
+            pending_at: None,
+            local_checked_at: Some(chrono::Utc::now()),
+            drive_checked_at: Some(chrono::Utc::now()),
         }),
         scheduling_enabled: state.readiness() == Readiness::Ready,
         filter_migration_held: false,

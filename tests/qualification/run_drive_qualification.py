@@ -450,7 +450,7 @@ def run_rows(client: Client, query: str, params: tuple = ()) -> list[sqlite3.Row
 def transfer_progress(log_path: Path, expected_batch: set[str]) -> int:
     completed = set()
     if log_path.is_file():
-        for line in log_path.read_text(encoding="utf-8").splitlines():
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 event = json.loads(line)
             except ValueError:
@@ -1279,16 +1279,28 @@ class DriveQualification:
         key = "interrupt"
         a = self.clients[0]
         baseline = self.start(key, [a], [], filler=1)
+        mapping_id = self.mapping_ids[a.name, key]
+        initial_run = self.last_runs[a.name, key]
+        initial_row, = run_rows(a, "SELECT workdir_path FROM runs WHERE id=?", (initial_run,))
+        workdir = Path(initial_row["workdir_path"])
+        if not workdir.resolve().is_relative_to(a.state.resolve()):
+            raise RuntimeError("The baseline workdir is outside qualification state.")
+        listings = [list(workdir.glob(f"*.{side}.lst")) for side in ("path1", "path2")]
+        if any(len(paths) != 1 or not paths[0].is_file() or paths[0].is_symlink() for paths in listings):
+            raise RuntimeError("The baseline did not create both listings in the private workdir.")
+
         batch = {f"batch/part-{i:02d}.bin": f"batch-{i:02d}" for i in range(BATCH_COUNT)}
         for path, label in batch.items():
             self.put(a, key, path, label, 2 * 1024 * 1024)
-        injected = self.runner.interrupt(a, self.mapping_ids[a.name, key], set(batch))
+        injected = self.runner.interrupt(a, mapping_id, set(batch))
         status = self.status(a, key)
+        stopped_run = status["last_run_id"]
         trees = self.snapshot(key, "after-signal", a, False)
         downloaded = set(trees["drive"]) & batch.keys()
         self.evidence.outcomes.update(injected)
         self.evidence.outcomes.update({
             "readiness": status["readiness"],
+            "outcome": status["last_run_outcome"],
             "batch_files": len(batch),
             "downloaded_after_exit": len(downloaded),
         })
@@ -1302,20 +1314,69 @@ class DriveQualification:
             self.evidence.status = "NOT VERIFIED"
             self.evidence.conclusion = "Could not establish a mid-transfer interruption from logged and downloaded progress."
             return
-        rows = run_rows(a, "SELECT workdir_path FROM runs WHERE id=?", (status["last_run_id"],))
+        rows = run_rows(
+            a, "SELECT mode, status, outcome_kind, workdir_path, log_path FROM runs WHERE id=?", (stopped_run,),
+        )
+        workdir_preserved = (
+            len(rows) == 1
+            and Path(rows[0]["workdir_path"]) == workdir
+            and all(paths[0].is_file() and not paths[0].is_symlink() for paths in listings)
+            and not any(workdir.glob("*.lck"))
+        )
+        self.evidence.outcomes["workdir_preserved"] = workdir_preserved
         if (
-            injected["returncode"] == 0 or status["last_run_id"] != injected["signaled_run"]
-            or status["last_run_outcome"] != "Interrupted" or status["readiness"] != "RecoveryRequired"
-            or not rows or not any(Path(rows[0]["workdir_path"]).iterdir())
+            injected["returncode"] == 0 or stopped_run != injected["signaled_run"] or stopped_run == initial_run
+            or status["last_run_outcome"] != "Stopped" or status["readiness"] != "Ready"
+            or status["execution"] != "Idle" or status["intent"] != "Enabled"
+            or status["counters"]["open_recovery_cases"] != 0 or not workdir_preserved
+            or rows[0]["mode"] != "normal" or rows[0]["status"] != "stopped" or rows[0]["outcome_kind"] != "stopped"
         ):
-            raise RuntimeError("The interrupted run did not persist its outcome, workdir, and recovery hold.")
-        for attempt in range(1, 3):
-            rc, _ = self.runner.cli(a, "run-once", self.mapping_ids[a.name, key], check=False)
-            if rc == 0 or self.status(a, key)["last_run_id"] != injected["signaled_run"]:
-                raise RuntimeError("The interrupted client ran again while held for review.")
-            followup = self.snapshot(key, f"hold-{attempt}", a, False)
-            followup[a.name] = self.truth.scan_tree_hashes(a.data(key))
-            self.check(f"hold-{attempt}", followup, expected, set(), {})
+            raise RuntimeError("The interrupted normal run did not persist Stopped and Ready with its unlocked workdir.")
+        log_path = Path(rows[0]["log_path"])
+        if not log_path.is_relative_to(a.state):
+            raise RuntimeError("The interrupted run log is outside qualification state.")
+        with os.fdopen(open_private_file(log_path, os.O_RDONLY), encoding="utf-8", errors="replace") as log:
+            saw_sigint = any("signal received: interrupt" in line.lower() for line in log)
+        self.evidence.outcomes["run_log_shows_sigint"] = saw_sigint
+        if not saw_sigint:
+            self.evidence.status = "NOT VERIFIED"
+            self.evidence.conclusion = "The interrupted run log did not confirm SIGINT."
+            return
+        with os.fdopen(open_private_file(log_path.with_name("outcome.json"), os.O_RDONLY), encoding="utf-8") as outcome:
+            saved = json.load(outcome)
+        if saved.get("run_id") != stopped_run or saved.get("status") != "stopped" or saved.get("outcome_kind") != "stopped":
+            raise RuntimeError("The interrupted run artifact did not record the stopped outcome.")
+
+        self.last_runs[a.name, key] = stopped_run
+        continuations = self.evidence.outcomes["continuations"] = []
+        for cycle in (1, 2):
+            continued = self.sync(a, key)
+            run_id = continued["last_run_id"]
+            row, = run_rows(
+                a, "SELECT mode, status, workdir_path, log_path FROM runs WHERE id=?", (run_id,),
+            )
+            log_path = Path(row["log_path"])
+            if not log_path.is_relative_to(a.state):
+                raise RuntimeError("The continuation run log is outside qualification state.")
+            with os.fdopen(open_private_file(log_path.with_name("argv.json"), os.O_RDONLY), encoding="utf-8") as argv_file:
+                invocation = json.load(argv_file)
+            argv = invocation["argv"]
+            reused_workdir = (
+                Path(row["workdir_path"]) == workdir
+                and ("--workdir", str(workdir)) in zip(argv, argv[1:])
+            )
+            recover = {"--resilient", "--recover"}.issubset(argv) and "--resync" not in argv
+            continuations.append({"run_id": run_id, "workdir_reused": reused_workdir, "recover_flags": recover})
+            if (
+                continued["readiness"] != "Ready" or continued["counters"]["open_recovery_cases"] != 0
+                or row["mode"] != "normal" or row["status"] != "completed"
+                or invocation.get("run_id") != run_id or invocation.get("mode") != "normal"
+                or not reused_workdir or not recover
+            ):
+                raise RuntimeError("The continuation did not complete a normal --resilient --recover run in the preserved workdir.")
+            self.checkpoint(key, f"continuation-{cycle}", [a], baseline | set(batch.values()), {}, set())
+            if cycle == 2 and continued["last_run_outcome"] != "Success":
+                raise RuntimeError("The second continuation cycle did not finish cleanly.")
 
     def two_account(self) -> None:
         key = "two-account"
@@ -1561,7 +1622,7 @@ class DriveQualification:
              "C edits while paused across two cycles", self.offline),
             ("guard", "Verify the deletion guard hold and unchanged Drive inventory.",
              "delete four of ten tracked files", self.guard),
-            ("interrupt", "Verify preserved bytes, the workdir, and the recovery hold after interruption.",
+            ("interrupt", "Verify Stopped and Ready after SIGINT and exact hashes after normal recovery.",
              "SIGINT to the active bisync child during a batch", self.interrupt),
             ("rename-edit", "Preserve the renamed baseline and the new edit.",
              "A renames a file B edits", self.rename_edit),
@@ -1724,6 +1785,16 @@ def show_plan(
             "at the same path, and try a different volume UUID. Verify a full run before skips resume.",
             "Verify manual Run Now, recovery and the 24-hour deadline take the full path. "
             "Record no-change latency, API calls and independently measured full listing time.",
+        ],
+        "owner_live_sync_plan": [
+            "Use the packaged app, an awake and online Mac, an initialized disposable APFS mapping, "
+            "automatic scheduling, and a 15-minute fallback. Record edit, notice, start, and content arrival separately.",
+            "Edit locally and expect a start within about one minute after saving. Edit on the Drive web "
+            "interface and expect notice within one poll after Drive reports it, then a 45-second debounce.",
+            "Rename or move the mapped root or an ancestor while idle. Expect notice and root revalidation "
+            "within one poll. Confirm the stale endpoint is held before transfers and restore it before cleanup.",
+            "Measure the idle request rate on a quiet account with warm evidence. Expect one changes.list "
+            "request per 90-second interval. Count bootstrap, pagination, refresh, and wake separately.",
         ],
         **({"listing_timing": listing_timing_plan()} if "listing-timing" in selected else {}),
         **paths,

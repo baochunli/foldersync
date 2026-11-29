@@ -435,11 +435,22 @@ pub fn App() -> impl IntoElement {
     {
         let c_tick = ctrl.clone();
         let tick_task = set_interval(Duration::from_secs(1), move || {
-            if c_tick
-                .snapshot
-                .with_untracked(|s| s.active_run.is_some() || s.wizard.transition_check.is_some())
-            {
+            let (show_elapsed, show_countdown) = c_tick.snapshot.with_untracked(|s| {
+                (
+                    s.active_run.is_some() || s.wizard.transition_check.is_some(),
+                    s.mappings.iter().any(|mapping| {
+                        mapping
+                            .change_watch
+                            .as_ref()
+                            .is_some_and(|watch| watch.pending_at.is_some())
+                    }),
+                )
+            });
+            if show_elapsed {
                 c_tick.elapsed_offset.update(|v| *v = v.saturating_add(1));
+            }
+            if show_countdown {
+                c_tick.schedule_clock.set(chrono::Utc::now());
             }
         });
         cleanup(move || tick_task.cancel());
@@ -664,7 +675,7 @@ mod tests {
         assert!(has_line("Not run yet"));
         assert!(has_line("Runs after Research"));
         assert!(has_line("Scanning Research · 3m 12s"));
-        assert!(has_line("pauses after this run"));
+        assert!(has_line("pause requested"));
         assert!(has_line("Stopping · 0:24"));
         assert!(has_line("Paused by you on 16 Nov"));
         assert!(has_line("Waiting for PhotoSSD"));
@@ -746,6 +757,55 @@ mod tests {
         let s3 = demo.dispatch(UiCommand::SetSchedulingPaused(true));
         assert!(s3.scheduling_paused);
         assert_eq!(s3.tray_status_line(), "Scheduling paused");
+    }
+
+    #[test]
+    fn demo_force_stop_keeps_the_mapping_enabled_and_out_of_attention() {
+        let demo = DemoSource::new(DemoPreset::HouseholdOnly);
+        let active = demo.snapshot().active_run.unwrap();
+        let id = active.mapping_id;
+        demo.dispatch(UiCommand::StopRun(id.clone()));
+        let stopped = demo.dispatch(UiCommand::ForceStopRun(id.clone()));
+        let mapping = stopped.mapping(&id).unwrap();
+        let status = mapping.presented_status(stopped.active_run.as_ref(), false);
+        assert_eq!(status.pill_label.as_deref(), Some("Stopped"));
+        assert!(
+            status
+                .status_line
+                .starts_with("Stopped — will continue at ")
+        );
+        assert!(status.sync_now_enabled);
+        assert_eq!(mapping.state.intent, Intent::Enabled);
+        assert_eq!(mapping.state.readiness(), Readiness::Ready);
+        assert!(!mapping.needs_attention());
+        assert!(
+            stopped
+                .attention_items
+                .iter()
+                .all(|item| item.mapping_id.as_ref() != Some(&id))
+        );
+
+        let paused = demo.dispatch(UiCommand::PauseMapping(id.clone()));
+        let mapping = paused.mapping(&id).unwrap();
+        let status = mapping.presented_status(paused.active_run.as_ref(), false);
+        assert_eq!(status.status_line, "Stopped · paused by you");
+        assert!(status.show_resume);
+        assert!(!status.sync_now_enabled);
+    }
+
+    #[test]
+    fn demo_pausing_a_running_mapping_also_stops_the_active_run() {
+        use crate::contract::RunPhase;
+
+        let demo = DemoSource::new(DemoPreset::HouseholdOnly);
+        let running = demo.snapshot().active_run.unwrap();
+        let paused = demo.dispatch(UiCommand::PauseMapping(running.mapping_id.clone()));
+        let mapping = paused.mapping(&running.mapping_id).unwrap();
+        assert_eq!(mapping.state.intent, Intent::Paused);
+        assert_eq!(mapping.state.execution, Execution::Stopping);
+        let active = paused.active_run.unwrap();
+        assert_eq!(active.run_id, running.run_id);
+        assert!(matches!(active.phase, RunPhase::Stopping { .. }));
     }
 
     #[test]

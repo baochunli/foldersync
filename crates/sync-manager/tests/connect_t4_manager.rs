@@ -617,35 +617,8 @@ fn finder_action_consumer_validates_dispatches_and_deletes_action_files() {
 }
 
 #[test]
-fn controlled_shutdown_persists_interrupted_outcome_on_timeout() {
+fn controlled_shutdown_stops_the_active_run_and_leaves_it_ready() {
     let fx = Fx::new();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
-
-    let launcher = Arc::new(FakeBisyncLauncher::new());
-    launcher.push_script(FakeLaunchScript::default());
-    // Active run blocks in on_spawn until released (simulating a child that outlives shutdown wait).
-    let rx_clone = Arc::clone(&release_rx);
-    launcher.push_script(FakeLaunchScript {
-        wait_for_stop: true,
-        on_spawn: Some(Arc::new(move |_| {
-            let _ = rx_clone
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5));
-        })),
-        ..Default::default()
-    });
-
-    // Better: use wait_for_stop with a second thread? Note on_spawn holds state mutex!
-    // Instead test timeout with a run that stays active via wait_for_stop=false? Wait:
-    // FakeStopper wakes wait_for_stop immediately on request_stop(). So to simulate a slow child
-    // during controlled_shutdown, use a tiny 1ms timeout on an already-prepared run or a custom
-    // script — wait: let's release on_spawn? No, on_spawn runs inside state lock!
-    drop(release_tx);
-    drop(launcher);
-
-    // Clean controlled_shutdown test: active run stops cleanly within timeout.
     let launcher_clean = Arc::new(FakeBisyncLauncher::new());
     launcher_clean.push_script(FakeLaunchScript::default());
     launcher_clean.push_script(FakeLaunchScript {
@@ -685,14 +658,15 @@ fn controlled_shutdown_persists_interrupted_outcome_on_timeout() {
     assert_eq!(launcher_clean.stop_calls(), 1);
     drop(mgr);
 
-    // Reopen: interrupted run recorded RecoveryRequired and survives restart.
+    // The stopped outcome and ready mapping survive restart.
     let mut cfg2 = ManagerConfig::with_state_dir(&fx.state_dir);
     cfg2.launcher = Arc::new(FakeBisyncLauncher::new());
     cfg2.finder_notifier = Arc::new(RecordingFinderNotifier::new());
     let mgr2 = SyncManager::open(cfg2).unwrap();
+    assert_eq!(mgr2.snapshot().mappings[0].readiness, Readiness::Ready);
     assert_eq!(
-        mgr2.snapshot().mappings[0].readiness,
-        Readiness::RecoveryRequired
+        mgr2.snapshot().mappings[0].last_run_outcome,
+        Some(sync_core::RunOutcome::Stopped)
     );
     mgr2.shutdown().unwrap();
 }
@@ -1114,7 +1088,7 @@ fn controlled_shutdown_timeout_persists_blocks_orphan_and_prevents_overwrite_and
             }
         }
 
-        // Real bounded timeout: child ignores stop -> TimedOutInterrupted persisted (HIGH #6).
+        // A child that outlasts Quit keeps its durable identity for startup.
         let out = mgr.controlled_shutdown(Duration::from_millis(80)).unwrap();
         match out {
             ControlledShutdownOutcome::TimedOutInterrupted { mapping_id, run_id } => {
@@ -1124,12 +1098,13 @@ fn controlled_shutdown_timeout_persists_blocks_orphan_and_prevents_overwrite_and
             other => panic!("expected TimedOutInterrupted, got {other:?}"),
         }
 
-        // Release child so finalize_completed_run executes AFTER timeout: MUST NOT overwrite timeout record!
+        // Release the fake child after timeout and keep the unfinished record for startup.
         let _ = release_tx.send(());
         thread::sleep(Duration::from_millis(80));
         let run_after = mgr.get_run(&timed_out_run_id).unwrap().unwrap();
-        assert_eq!(run_after.status, "interrupted");
-        assert_eq!(run_after.last_verified_phase, "shutdown_timeout");
+        assert_eq!(run_after.status, "running");
+        assert_eq!(run_after.child_pid, Some(child_pid));
+        assert!(run_after.finished_at.is_none());
 
         // Drop MUST NOT hang even after timeout.
         drop(mgr);

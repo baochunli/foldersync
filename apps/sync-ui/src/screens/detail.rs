@@ -80,47 +80,54 @@ fn render_detail(
         }));
     }
 
-    let stopped = matches!(
-        m.modifier,
-        crate::contract::StatusModifier::StoppedFirstSync(_)
-    );
-    if stopped && let Some(cause) = pres.why_line.as_ref() {
+    let manual_first_sync_resume = m.uses_manual_first_sync_resume();
+    if (manual_first_sync_resume || pres.icon == IconKind::Stop)
+        && let Some(cause) = pres.why_line.as_ref()
+    {
         status_row = status_row.child(text(cause.clone()).text_color(p.muted));
     }
     let name_force = m.display_name.clone();
     let primary_action = if pres.show_stop {
-        app_button(
-            "Stop",
-            BtnKind::Default,
-            false,
-            false,
-            Some(IconKind::Stop),
-            None,
-            move || ctrl_sync.send(UiCommand::StopRun(id_sync.clone())),
+        Some(
+            app_button(
+                "Stop",
+                BtnKind::Default,
+                false,
+                false,
+                Some(IconKind::Stop),
+                None,
+                move || ctrl_sync.send(UiCommand::StopRun(id_sync.clone())),
+            )
+            .test_id("detail-stop-btn"),
         )
-        .test_id("detail-stop-btn")
     } else if pres.show_force_stop {
-        app_button(
-            "Force stop…",
-            BtnKind::Default,
-            false,
-            false,
-            Some(IconKind::Stop),
-            None,
-            move || ctrl_sync.confirm_force_stop(id_sync.clone(), name_force.clone()),
+        Some(
+            app_button(
+                "Force stop…",
+                BtnKind::Default,
+                false,
+                false,
+                Some(IconKind::Stop),
+                None,
+                move || ctrl_sync.confirm_force_stop(id_sync.clone(), name_force.clone()),
+            )
+            .test_id("detail-force-stop-btn"),
         )
-        .test_id("detail-force-stop-btn")
+    } else if m.was_stopped() && m.state.readiness() == Readiness::NeedsInitialization {
+        None
     } else {
-        app_button(
-            "Sync now",
-            BtnKind::Default,
-            false,
-            !pres.sync_now_enabled,
-            Some(IconKind::Play),
-            pres.sync_now_tooltip,
-            move || ctrl_sync.send(UiCommand::SyncNow(id_sync.clone())),
+        Some(
+            app_button(
+                "Sync now",
+                BtnKind::Default,
+                false,
+                !pres.sync_now_enabled,
+                Some(IconKind::Play),
+                pres.sync_now_tooltip,
+                move || ctrl_sync.send(UiCommand::SyncNow(id_sync.clone())),
+            )
+            .test_id("detail-sync-now"),
         )
-        .test_id("detail-sync-now")
     };
 
     let pause_resume_action = if pres.show_resume {
@@ -611,12 +618,14 @@ fn render_detail(
             }
         });
 
-    let scheduling = if m.generation == 0 {
-        "Starts after first sync"
-    } else if m.state.intent == sync_core::Intent::Paused {
+    let scheduling = if m.state.intent == sync_core::Intent::Paused {
         "Mapping paused"
     } else if snap.scheduling_paused {
         "Scheduling paused"
+    } else if m.generation == 0 && m.next_check.is_none() {
+        "Starts after first sync"
+    } else if m.next_check.is_some() {
+        "Automatic sync on"
     } else if !m.scheduling_enabled || m.state.readiness() != Readiness::Ready {
         "Automatic sync on hold"
     } else {
@@ -637,11 +646,57 @@ fn render_detail(
             .text_color(p.fg)
             .into_element()
     };
+    let watch_rows = if scheduling == "Automatic sync on" {
+        m.change_watch.as_ref().map(|watch| {
+            let status = if let Some(due) = watch.pending_at {
+                let clock = ctrl.schedule_clock;
+                dynamic(move || {
+                    let remaining = (due - clock.get()).num_seconds().max(0);
+                    let label = if remaining == 0 {
+                        "Change noticed — waiting to sync".to_owned()
+                    } else {
+                        format!("Change noticed — syncing in {remaining} s")
+                    };
+                    text(label).text_color(p.fg).into_element()
+                })
+                .into_element()
+            } else {
+                text("Watching for changes").text_color(p.fg).into_element()
+            };
+            let check_label = |at: Option<chrono::DateTime<chrono::Utc>>| {
+                at.map(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%b %-d, %-I:%M:%S %p")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "Not yet checked".to_owned())
+            };
+            view()
+                .flex_col()
+                .gap(px(KV_ROW_GAP))
+                .child(kv_row("Changes", status))
+                .child(kv_row(
+                    "Last check on this Mac",
+                    text(check_label(watch.local_checked_at))
+                        .text_color(p.fg)
+                        .into_element(),
+                ))
+                .child(kv_row(
+                    "Last Google Drive check",
+                    text(check_label(watch.drive_checked_at))
+                        .text_color(p.fg)
+                        .into_element(),
+                ))
+                .into_element()
+        })
+    } else {
+        None
+    };
     let schedule_card = card()
         .flex_1()
         .child(card_title("Schedule"))
         .child(view().flex_col().gap(px(KV_ROW_GAP))
-        .child(kv_row("Check schedule", sched_select.into_element()))
+        .child(kv_row("Fallback schedule", sched_select.into_element()))
         .child(kv_row(
             "Automatic sync",
             text(scheduling)
@@ -651,11 +706,7 @@ fn render_detail(
         .child(kv_row("Next check", next_check))
         .child(kv_row("Last run", text(m.last_completed_label.clone()).text_color(p.fg).into_element()))
         )
-        .child(
-            text("Local changes can prompt an earlier run. Changes in the cloud are found when a run checks them.")
-                .text_size(px(S_SMALL))
-                .text_color(p.muted),
-        )
+        .children(watch_rows)
         .child(view().pt(px(6.0)).child(section_label("Protection")))
         .child(view().flex_col().gap(px(KV_ROW_GAP))
         .child(kv_row(
@@ -901,7 +952,7 @@ fn render_detail(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(if stopped {
+                                .child(if manual_first_sync_resume {
                                     super::stopped_first_sync_actions(&ctrl, &m.id, &m.display_name)
                                         .into_element()
                                 } else {
@@ -909,7 +960,7 @@ fn render_detail(
                                         .flex_row()
                                         .flex_wrap()
                                         .gap(px(6.0))
-                                        .child(primary_action)
+                                        .when_some(primary_action, |bar, action| bar.child(action))
                                         .child(pause_resume_action)
                                         .into_element()
                                 })

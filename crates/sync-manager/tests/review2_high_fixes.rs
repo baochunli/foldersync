@@ -366,7 +366,7 @@ fn r2_h5_h9_stop_run_and_force_stop_in_claim_to_spawn_gap_prevent_spawn() {
         mgr.shutdown().unwrap();
     }
 
-    // Subtest B: ForceStop in the claim-to-spawn gap aborts without spawning and latches RecoveryRequired!
+    // Subtest B: ForceStop in the claim-to-spawn gap aborts without spawning and leaves the mapping ready!
     {
         let fx = Fx::new();
         let launcher = Arc::new(FakeBisyncLauncher::new());
@@ -407,10 +407,7 @@ fn r2_h5_h9_stop_run_and_force_stop_in_claim_to_spawn_gap_prevent_spawn() {
 
         // Request ForceStop while claimed but NOT yet spawned!
         let ack = mgr.force_stop("research").unwrap();
-        assert_eq!(
-            ack.snapshot.mappings[0].readiness,
-            Readiness::RecoveryRequired
-        );
+        assert_eq!(ack.snapshot.mappings[0].readiness, Readiness::Ready);
         let _ = release_tx.send(());
 
         let snap = mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
@@ -419,8 +416,8 @@ fn r2_h5_h9_stop_run_and_force_stop_in_claim_to_spawn_gap_prevent_spawn() {
             1,
             "ForceStop in claim-to-spawn gap must prevent spawning child"
         );
-        assert_eq!(snap.mappings[0].readiness, Readiness::RecoveryRequired);
-        assert_eq!(snap.mappings[0].execution, Execution::Interrupted);
+        assert_eq!(snap.mappings[0].readiness, Readiness::Ready);
+        assert_eq!(snap.mappings[0].execution, Execution::Idle);
         mgr.shutdown().unwrap();
     }
 }
@@ -614,7 +611,7 @@ fn r2_h7_terminal_db_error_surfaces_to_caller_and_keeps_mapping_blocked() {
         .unwrap();
     mgr.shutdown().unwrap();
 
-    // Subtest B: ForceStop transaction failure does NOT set in-memory force_stopped or signal child!
+    // Subtest B: ForceStop transaction failure does not set cancellation intent or signal the child.
     {
         let fx = Fx::new();
         let launcher = Arc::new(FakeBisyncLauncher::new());
@@ -646,7 +643,7 @@ fn r2_h7_terminal_db_error_surfaces_to_caller_and_keeps_mapping_blocked() {
 
         let conn = Connection::open(fx.state_dir.join("state.sqlite")).unwrap();
         conn.execute_batch(
-            "CREATE TRIGGER fail_force_stop_case BEFORE INSERT ON recovery_cases
+            "CREATE TRIGGER fail_force_stop_case BEFORE UPDATE ON mappings WHEN NEW.execution = 'stopping'
              BEGIN
                  SELECT RAISE(ABORT, 'injected force_stop commit failure');
              END;",
@@ -664,18 +661,21 @@ fn r2_h7_terminal_db_error_surfaces_to_caller_and_keeps_mapping_blocked() {
             "failed ForceStop commit must NOT signal child"
         );
 
-        // Drop the trigger and gracefully stop: if force_stopped had been leaked in memory,
-        // finalization would suppress opening the recovery case; with commit-first it still opens one!
         conn.execute_batch("DROP TRIGGER fail_force_stop_case;")
             .unwrap();
         mgr.stop_run("research").unwrap();
         let snap = mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
-        assert_eq!(snap.mappings[0].readiness, Readiness::RecoveryRequired);
-        let report = mgr.inspect_recovery("research").unwrap();
+        assert_eq!(launcher.stop_calls(), 1);
+        assert_eq!(snap.mappings[0].readiness, Readiness::Ready);
         assert_eq!(
-            report.open_cases.len(),
-            1,
-            "in-memory force_stopped must not have been set on failed ForceStop commit"
+            snap.mappings[0].last_run_outcome,
+            Some(sync_core::RunOutcome::Stopped)
+        );
+        assert!(
+            mgr.inspect_recovery("research")
+                .unwrap()
+                .open_cases
+                .is_empty()
         );
         mgr.shutdown().unwrap();
     }

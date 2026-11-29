@@ -149,6 +149,7 @@ pub(super) fn queue(
     guard.job_queue.push_front(QueuedJob {
         ticket: Uuid::new_v4(),
         automatic: false,
+        change_cause: None,
         mapping_id: mapping.id.clone(),
         kind: QueuedJobKind::FilterChange(job),
     });
@@ -1073,7 +1074,7 @@ impl ProcessRunner for RecordedMoveRunner<'_> {
         let inner = self.migration.inner;
         let mut guard = inner.state.lock().unwrap();
         self.migration.control.check()?;
-        if launch_cancellation(&guard, &self.run.id).is_some() {
+        if launch_cancelled(&guard, &self.run.id) {
             return Err(ProcessError::Canceled);
         }
         if self.first_move {

@@ -215,7 +215,7 @@ impl MappingState {
 pub enum UserAction {
     /// Hide the UI window while keeping the manager running.
     CloseWindow,
-    /// Pause future scheduling without stopping a currently active run.
+    /// Pause future scheduling and request a graceful stop if a run is active.
     Pause,
     /// Clear user pause; starts or queues a run only when [`Readiness::Ready`].
     Resume,
@@ -223,7 +223,7 @@ pub enum UserAction {
     RunNow,
     /// Request graceful cancellation of an active run.
     StopRun,
-    /// Emergency forced termination retaining an interrupted recovery state.
+    /// Request forced termination while keeping the mapping in Stopping until exit.
     ForceStop,
     /// Explicit application quit requesting controlled shutdown.
     QuitRequested,
@@ -252,6 +252,8 @@ pub enum RunOutcome {
     UnknownFailure,
     /// Corrupt baseline or bisync work directory detected.
     CorruptState,
+    /// Run stopped and can continue without a recovery hold.
+    Stopped,
     /// Run was interrupted before completion.
     Interrupted,
 }
@@ -351,10 +353,10 @@ pub fn apply_user_action(state: MappingState, action: UserAction) -> TransitionR
             effect: TransitionEffect::None,
         },
         UserAction::Pause => {
-            let execution = if state.execution == Execution::Queued {
-                Execution::Idle
-            } else {
-                state.execution
+            let (execution, effect) = match state.execution {
+                Execution::Running => (Execution::Stopping, TransitionEffect::RequestGracefulStop),
+                Execution::Queued => (Execution::Idle, TransitionEffect::None),
+                execution => (execution, TransitionEffect::None),
             };
             TransitionResult {
                 state: MappingState {
@@ -362,7 +364,7 @@ pub fn apply_user_action(state: MappingState, action: UserAction) -> TransitionR
                     execution,
                     ..state
                 },
-                effect: TransitionEffect::None,
+                effect,
             }
         }
         UserAction::Resume => {
@@ -422,14 +424,10 @@ pub fn apply_user_action(state: MappingState, action: UserAction) -> TransitionR
             },
         },
         UserAction::ForceStop => match state.execution {
-            Execution::Running | Execution::Stopping => {
-                let mut gates = state.gates;
-                gates.recovery_required = true;
-                TransitionResult {
-                    state: state.with_gates(gates, Execution::Interrupted),
-                    effect: TransitionEffect::ForceTerminateChild,
-                }
-            }
+            Execution::Running | Execution::Stopping => TransitionResult {
+                state: state.with_gates(state.gates, Execution::Stopping),
+                effect: TransitionEffect::ForceTerminateChild,
+            },
             Execution::Queued => TransitionResult {
                 state: MappingState {
                     execution: Execution::Idle,
@@ -656,6 +654,7 @@ pub fn apply_event(state: MappingState, event: ObservedEvent) -> TransitionResul
             let execution = match outcome {
                 RunOutcome::Success
                 | RunOutcome::SuccessWithConflicts
+                | RunOutcome::Stopped
                 | RunOutcome::RetryableFailure => Execution::Idle,
                 RunOutcome::AuthenticationFailure => {
                     gates.auth_required = true;
@@ -859,6 +858,12 @@ pub fn status_text(
         }
         Readiness::NeedsInitialization => {
             return match state.intent {
+                Intent::Enabled
+                    if last_run.is_some_and(|run| run.outcome == RunOutcome::Stopped)
+                        && state.execution == Execution::Idle =>
+                {
+                    "Stopped".to_owned()
+                }
                 Intent::Enabled => "Needs initialization".to_owned(),
                 Intent::Paused => "Needs initialization (paused)".to_owned(),
             };
@@ -884,6 +889,10 @@ pub fn status_text(
                 completed_at,
             }) => format!("Paused — last completed at {completed_at}"),
             Some(LastRunSummary {
+                outcome: RunOutcome::Stopped,
+                ..
+            }) => "Paused — last run stopped".to_owned(),
+            Some(LastRunSummary {
                 outcome: RunOutcome::Interrupted,
                 completed_at,
             }) => format!("Paused — last run interrupted at {completed_at}"),
@@ -895,6 +904,10 @@ pub fn status_text(
     }
 
     match last_run {
+        Some(LastRunSummary {
+            outcome: RunOutcome::Stopped,
+            ..
+        }) => "Stopped".to_owned(),
         Some(LastRunSummary {
             outcome: RunOutcome::SuccessWithConflicts,
             ..

@@ -259,7 +259,7 @@ impl AppController {
         let answer = alert_dialog()
             .title(format!("Force stop the run for “{name}”?"))
             .description(
-                "The run ends at once. Its result will be uncertain, and the mapping will need recovery before it syncs again.",
+                "The run ends at once. FolderSync will check the saved sync state before continuing.",
             )
             .cancel("wait", "Keep waiting")
             .destructive("force", "Force stop")
@@ -312,8 +312,8 @@ impl AppController {
         match &self.source {
             AppDataSource::Manager(mgr) => {
                 // Worker thread stops scheduling, gracefully stops any active run,
-                // waits up to the bounded timeout, persists Interrupted/RecoveryRequired
-                // on timeout, and sends `UiUpdate::QuitReady` to terminate cleanly.
+                // waits for a bounded time, then emits `UiUpdate::QuitReady`.
+                // Startup checks any unfinished run.
                 mgr.request_controlled_shutdown();
             }
             AppDataSource::Demo(_) => {
