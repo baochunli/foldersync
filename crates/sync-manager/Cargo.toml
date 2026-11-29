@@ -33,3 +33,6 @@ sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"
+dispatch2 = "0.3"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFString", "CFUUID"] }
+objc2-core-services = { version = "0.3", default-features = false, features = ["FSEvents", "dispatch2", "libc"] }

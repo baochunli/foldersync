@@ -66,11 +66,12 @@ use crate::{
     },
     launcher::{BisyncLauncher, LaunchPlan, LaunchStopper, RealBisyncLauncher},
     platform::{
-        DiskSpaceInfo, MountedVolume, OsProcessInspector, OsVolumeProbe, ProcessInspector,
-        ProcessProbeResult, StateLock, VolumeProbe, ensure_private_dir_under,
-        open_private_write_file_under, reject_symlinks_under_root, resolve_absolute_path,
-        resolve_state_dir, space_and_writability, validate_safe_path_id,
-        write_private_file_atomic_under, write_private_file_under,
+        DiskSpaceInfo, LocalCheckpoint, LocalJournal, MountedVolume, NativeLocalJournal,
+        OsProcessInspector, OsVolumeProbe, ProcessInspector, ProcessProbeResult, StateLock,
+        VolumeProbe, ensure_private_dir_under, open_private_write_file_under,
+        reject_symlinks_under_root, resolve_absolute_path, resolve_state_dir,
+        space_and_writability, validate_safe_path_id, write_private_file_atomic_under,
+        write_private_file_under,
     },
     scheduler::{
         LocalChangeWatcher, MAX_RETRY_COUNT, NativeWatcher, Schedule, Schedules, backoff,
@@ -1306,6 +1307,7 @@ struct ManagerInner {
     clock: Arc<dyn Clock>,
     process_inspector: Arc<dyn ProcessInspector>,
     volume_probe: Arc<dyn VolumeProbe>,
+    local_journal: Box<dyn LocalJournal>,
     launcher: Arc<dyn BisyncLauncher>,
     event_bus: EventBus,
     state: Mutex<SharedState>,
@@ -1470,6 +1472,7 @@ impl SyncManager {
             clock: config.clock,
             process_inspector: config.process_inspector,
             volume_probe,
+            local_journal: Box::new(NativeLocalJournal::default()),
             launcher: config.launcher,
             event_bus,
             drive_feed: crate::drive_changes::DriveFeed::new(),
@@ -8867,12 +8870,19 @@ fn execute_prepared_job(
         }
         Ok(Some(inventory))
     });
-    if automatic
+    let local_checkpoint = if automatic
         && verification.is_ok()
         && let Some(drive) = drive
     {
         change_detection::observe_remote(inner, drive, &prepared.mapping.id);
-    }
+        volume.mounted().and_then(|mounted| {
+            inner
+                .local_journal
+                .checkpoint(&prepared.generation.config.path1, mounted)
+        })
+    } else {
+        None
+    };
     let mut run = prepared.run;
     let mut expected = prepared.expected;
     let mut bytes_already_present = 0;
@@ -9125,7 +9135,10 @@ fn execute_prepared_job(
                 prepared.is_init,
                 resume,
                 run_out,
-                stopped_inventory,
+                RunCompletionEvidence {
+                    stopped_inventory,
+                    local_checkpoint,
+                },
             );
         }
         Err(err) => {
@@ -9453,6 +9466,11 @@ fn read_interrupted_first_sync_progress(state_dir: &Path, run: &mut RunRecord) {
     run.bytes_transferred = run.bytes_transferred.max(bytes);
 }
 
+struct RunCompletionEvidence {
+    stopped_inventory: Option<ResumeInventory>,
+    local_checkpoint: Option<LocalCheckpoint>,
+}
+
 fn finalize_completed_run(
     inner: &ManagerInner,
     mut run: RunRecord,
@@ -9460,8 +9478,12 @@ fn finalize_completed_run(
     is_init: bool,
     is_resume: bool,
     run_out: rclone_adapter::RunOutput,
-    stopped_inventory: Option<ResumeInventory>,
+    evidence: RunCompletionEvidence,
 ) {
+    let RunCompletionEvidence {
+        stopped_inventory,
+        local_checkpoint,
+    } = evidence;
     let (files_checked, mut files_transferred, bytes_transferred) = first_sync_transfer_counts(
         run_out.output.lines.iter().map(|line| line.text.as_str()),
         is_init,
@@ -9688,11 +9710,14 @@ fn finalize_completed_run(
     // Write outcome.json BEFORE terminal commit (HIGH #8), then commit run +
     // mapping state + recovery case atomically in ONE SQLite transaction (HIGH #7).
     write_run_outcome_json(&inner.state_dir, &run);
-    if let Err(db_err) =
-        guard
-            .store
-            .commit_run_terminal(&run, updated_mapping.as_ref(), case.as_ref())
-    {
+    if let Err(db_err) = guard.store.commit_run_terminal_with_checkpoint(
+        &run,
+        updated_mapping.as_ref(),
+        case.as_ref(),
+        local_checkpoint
+            .as_ref()
+            .filter(|_| !stop_requested && !volume_lost),
+    ) {
         eprintln!("Error committing completed run `{}`: {db_err}", run.id);
         record_terminal_db_error_locked(&mut guard, &run.mapping_id, db_err);
         inner.idle_cv.notify_all();

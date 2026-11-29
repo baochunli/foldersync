@@ -16,11 +16,14 @@ use crate::{
     archive_setup::{ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices},
     drive_changes::DirtyMappings,
     error::ManagerError,
-    platform::{ensure_private_dir, reject_symlinks_under_root, set_private_file_permissions},
+    platform::{
+        LocalCheckpoint, ensure_private_dir, reject_symlinks_under_root,
+        set_private_file_permissions,
+    },
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 struct Migration {
     version: i64,
@@ -198,6 +201,15 @@ ALTER TABLE runs ADD COLUMN files_already_present INTEGER NOT NULL DEFAULT 0;
         sql: r#"
 ALTER TABLE accounts ADD COLUMN drive_change_cursor TEXT;
 ALTER TABLE mappings ADD COLUMN drive_change_version INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+    Migration {
+        version: 7,
+        name: "local_event_checkpoint",
+        sql: r#"
+ALTER TABLE mappings ADD COLUMN local_journal_generation TEXT;
+ALTER TABLE mappings ADD COLUMN local_journal_uuid TEXT;
+ALTER TABLE mappings ADD COLUMN local_event_id TEXT;
 "#,
     },
 ];
@@ -1730,6 +1742,16 @@ impl SqliteStateStore {
         mapping: Option<&MappingRecord>,
         recovery_case: Option<&RecoveryCaseRecord>,
     ) -> Result<(), ManagerError> {
+        self.commit_run_terminal_with_checkpoint(run, mapping, recovery_case, None)
+    }
+
+    pub(crate) fn commit_run_terminal_with_checkpoint(
+        &mut self,
+        run: &RunRecord,
+        mapping: Option<&MappingRecord>,
+        recovery_case: Option<&RecoveryCaseRecord>,
+        local: Option<&LocalCheckpoint>,
+    ) -> Result<(), ManagerError> {
         let conflict_json = serde_json::to_string(&run.conflict_paths)
             .map_err(|e| storage_err("Failed to serialize conflict_paths", e))?;
         let tx = self
@@ -1814,6 +1836,25 @@ impl SqliteStateStore {
                 ],
             )
             .map_err(|e| storage_err("Failed to update mapping state in transaction", e))?;
+        }
+
+        if let Some(local) = local
+            && run.outcome_kind.as_deref() == Some("success")
+            && run.mode == "normal"
+        {
+            tx.execute(
+                "UPDATE mappings SET local_journal_generation = ?2,
+                    local_journal_uuid = ?3, local_event_id = ?4
+                 WHERE id = ?1 AND active_generation_id = ?2 AND last_run_id = ?5",
+                params![
+                    run.mapping_id.as_str(),
+                    run.generation_id.as_str(),
+                    local.journal_id,
+                    local.event_id.map(|id| id.to_string()),
+                    run.id.as_str(),
+                ],
+            )
+            .map_err(|err| storage_err("Failed to save the local event checkpoint", err))?;
         }
 
         if mapping.is_some_and(|m| m.active_generation_id.as_ref() == Some(&run.generation_id))

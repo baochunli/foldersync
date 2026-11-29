@@ -124,6 +124,24 @@ pub(crate) fn space_and_writability(_: &Path) -> io::Result<(DiskSpaceInfo, bool
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn has_nested_mount(root: &Path, projected: &Path) -> bool {
+    os::mount_table().map_or(true, |mounts| {
+        use std::{
+            ffi::{CStr, OsStr},
+            os::unix::ffi::OsStrExt,
+        };
+        mounts.iter().any(|stat| {
+            // SAFETY: getfsstat provides terminated mount paths.
+            let path = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+            let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+            [root, projected]
+                .iter()
+                .any(|root| path != *root && path.starts_with(root))
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
 mod os {
     use super::*;
     use std::{
@@ -271,6 +289,13 @@ mod os {
             return Ok(None);
         }
         let session = session()?;
+        Ok(mount_table()?
+            .iter()
+            .filter_map(|stat| describe(stat, &session).ok())
+            .find(|volume| volume.identity.stable_id == binding.volume.stable_id))
+    }
+
+    pub(super) fn mount_table() -> io::Result<Vec<libc::statfs>> {
         // SAFETY: a null buffer asks for the mount count. The second call gets
         // kernel metadata only (MNT_NOWAIT) and the buffer is sized in bytes.
         let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
@@ -284,10 +309,13 @@ mod os {
         if count < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(mounts[..count as usize]
-            .iter()
-            .filter_map(|stat| describe(stat, &session).ok())
-            .find(|volume| volume.identity.stable_id == binding.volume.stable_id))
+        if count as usize >= mounts.len() {
+            return Err(io::Error::other(
+                "The mount table changed during inspection",
+            ));
+        }
+        mounts.truncate(count as usize);
+        Ok(mounts)
     }
 }
 
