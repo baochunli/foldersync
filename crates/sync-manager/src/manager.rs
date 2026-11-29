@@ -1167,6 +1167,7 @@ enum FirstSyncRequest {
 
 #[derive(Debug, Clone)]
 struct QueuedJob {
+    ticket: Uuid,
     automatic: bool,
     mapping_id: MappingId,
     kind: QueuedJobKind,
@@ -1289,6 +1290,8 @@ struct SharedState {
     schedules: Schedules,
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
     drive_poll_backoff: BTreeMap<AccountId, Instant>,
+    skip_baselines: BTreeMap<MappingId, change_detection::SkipBaseline>,
+    change_environment: u64,
     sizing: Option<ProcessControl>,
     authorization: Option<(AccountId, ProcessControl)>,
     worker_busy: bool,
@@ -1497,6 +1500,8 @@ impl SyncManager {
                 schedules,
                 folder_sizes: BTreeMap::new(),
                 drive_poll_backoff: BTreeMap::new(),
+                skip_baselines: BTreeMap::new(),
+                change_environment: 0,
                 sizing: None,
                 authorization: None,
                 worker_busy: false,
@@ -2170,6 +2175,7 @@ impl SyncManager {
         guard.next_init_attempt_id += 1;
         let attempt_id = guard.next_init_attempt_id;
         guard.job_queue.push_front(QueuedJob {
+            ticket: Uuid::new_v4(),
             automatic: false,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::InitializePreflight {
@@ -2746,6 +2752,19 @@ impl SyncManager {
             .unwrap()
             .store
             .list_recent_runs_for_mapping(mapping_id, limit)
+    }
+
+    pub fn list_recent_run_history(
+        &self,
+        mapping_id: &MappingId,
+        limit: usize,
+    ) -> Result<Vec<crate::store::RunHistoryEntry>, ManagerError> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .list_recent_history(mapping_id, limit)
     }
 
     pub fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, ManagerError> {
@@ -3751,6 +3770,7 @@ impl SyncManager {
         mapping.updated_at = self.inner.clock.now_rfc3339();
         guard.store.update_mapping_runtime(&mapping)?;
         guard.job_queue.push_back(QueuedJob {
+            ticket: Uuid::new_v4(),
             automatic: false,
             mapping_id: mapping.id.clone(),
             kind: match resume_attempt {
@@ -3966,6 +3986,7 @@ impl SyncManager {
         guard.store.update_mapping_runtime(&mapping)?;
 
         guard.job_queue.push_front(QueuedJob {
+            ticket: Uuid::new_v4(),
             automatic: false,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::Prepared {
@@ -4128,6 +4149,7 @@ impl SyncManager {
         guard.store.update_mapping_runtime(&mapping)?;
 
         guard.job_queue.push_front(QueuedJob {
+            ticket: Uuid::new_v4(),
             automatic: false,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::Prepared {
@@ -4210,6 +4232,7 @@ impl SyncManager {
             mapping.updated_at = now.clone();
             guard.store.update_mapping_runtime(&mapping)?;
             guard.job_queue.push_back(QueuedJob {
+                ticket: Uuid::new_v4(),
                 automatic: false,
                 mapping_id: mapping.id.clone(),
                 kind: QueuedJobKind::Prepared {
@@ -4427,6 +4450,7 @@ impl SyncManager {
 
         if let Some(gen_id) = queue_gen_id {
             guard.job_queue.push_back(QueuedJob {
+                ticket: Uuid::new_v4(),
                 automatic: false,
                 mapping_id: mapping.id.clone(),
                 kind: QueuedJobKind::Prepared {
@@ -4542,6 +4566,7 @@ impl SyncManager {
         guard.storage_blocked_mappings.remove(&mapping.id);
         // Deletes only DB records; local folder, cloud folder, and recovery copies stay untouched (§7).
         guard.store.delete_mapping_cascade(&mapping.id)?;
+        guard.skip_baselines.remove(&mapping.id);
         journal.forget_completed()?;
         guard.volumes.remove(&mapping.id);
         guard.schedules.remove(&mapping.id);
@@ -5322,6 +5347,7 @@ fn apply_checked_volume(
     }
 
     if !is_present {
+        guard.skip_baselines.remove(&mapping.id);
         guard.cancel_filter_change(&mapping.id);
     }
     if !is_present
@@ -5387,6 +5413,8 @@ fn restore_schedules(
 }
 
 fn mark_environment_changed(inner: &ManagerInner, guard: &mut SharedState) {
+    guard.skip_baselines.clear();
+    guard.change_environment = guard.change_environment.wrapping_add(1);
     let now = inner.clock.now_utc();
     for schedule in guard.schedules.values_mut() {
         schedule.hint_at = Some(now);
@@ -5430,6 +5458,7 @@ fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher
             // A backward wall-clock adjustment must not delay every deadline indefinitely.
             let shift = now - last_tick;
             let mut guard = inner.state.lock().unwrap();
+            mark_environment_changed(inner, &mut guard);
             for schedule in guard.schedules.values_mut() {
                 schedule.last_finished += shift;
                 schedule.retry_at = schedule.retry_at.map(|at| at + shift);
@@ -5502,9 +5531,13 @@ fn schedule_tick(
         if hint {
             schedule.hint_at = Some(now);
         }
+        let safety_check_due = guard
+            .skip_baselines
+            .get(&mapping.id)
+            .is_some_and(|baseline| baseline.full_due(now));
         if guard.scheduling_paused
             || mapping.state.execution != Execution::Idle
-            || !schedule.due(now, mapping.schedule_interval_secs)
+            || !(safety_check_due || schedule.due(now, mapping.schedule_interval_secs))
         {
             continue;
         }
@@ -5522,6 +5555,7 @@ fn schedule_tick(
         mapping.updated_at = inner.clock.now_rfc3339();
         guard.store.update_mapping_runtime(&mapping)?;
         guard.job_queue.push_back(QueuedJob {
+            ticket: Uuid::new_v4(),
             automatic: true,
             mapping_id: mapping.id,
             kind: QueuedJobKind::Prepared {
@@ -6854,9 +6888,12 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                 && !guard.storage_blocked_mappings.contains(&m.id)
         });
         let retry_at = schedule.and_then(|schedule| schedule.retry_at);
-        let next_poll_at = schedule
-            .filter(|_| retry_at.is_none())
-            .map(|schedule| schedule.next_poll(m.schedule_interval_secs));
+        let next_poll_at = schedule.filter(|_| retry_at.is_none()).map(|schedule| {
+            let next = schedule.next_poll(m.schedule_interval_secs);
+            guard.skip_baselines.get(&m.id).map_or(next, |baseline| {
+                next.min(baseline.finished_at + change_detection::FULL_CHECK_INTERVAL)
+            })
+        });
 
         views.push(MappingStatusSnapshot {
             filter_migration_held: open_cases
@@ -7521,12 +7558,14 @@ enum DequeueOutcome {
     Shutdown,
     Skip,
     Prepared(Box<PreparedRun>, bool),
+    CheckUnchanged(QueuedJob),
     InitPreflight(Box<InitPreflightClaim>),
     FilterChange(MappingId, FilterJob, ProcessControl),
 }
 
 fn worker_loop(inner: Arc<ManagerInner>) {
     let mut last_heartbeat = Instant::now();
+    let mut last_check_ticket = None;
     loop {
         // Atomic dequeue -> eligibility recheck -> pre-spawn DB row -> active_run claim
         // all under ONE mutex acquisition (HIGH #5).
@@ -7559,6 +7598,26 @@ fn worker_loop(inner: Arc<ManagerInner>) {
             }
             if guard.shutdown {
                 DequeueOutcome::Shutdown
+            } else if let Some(job) = guard.job_queue.front()
+                && job.automatic
+                && !guard.scheduling_paused
+                && last_check_ticket != Some(job.ticket)
+                && matches!(
+                    &job.kind,
+                    QueuedJobKind::Prepared {
+                        mode: RunMode::Normal,
+                        first_sync: None,
+                        ..
+                    }
+                )
+                && guard
+                    .skip_baselines
+                    .get(&job.mapping_id)
+                    .is_some_and(|baseline| !baseline.full_due(inner.clock.now_utc()))
+            {
+                let job = job.clone();
+                guard.worker_busy = true;
+                DequeueOutcome::CheckUnchanged(job)
             } else if let Some(job) = guard.job_queue.pop_front() {
                 if job.automatic && guard.scheduling_paused {
                     if let Err(err) = cancel_queued_automatic(&inner, &mut guard, &job.mapping_id) {
@@ -7661,6 +7720,18 @@ fn worker_loop(inner: Arc<ManagerInner>) {
             DequeueOutcome::Skip => continue,
             DequeueOutcome::FilterChange(mapping_id, job, control) => {
                 filter_change::run_job(&inner, mapping_id, job, control);
+            }
+            DequeueOutcome::CheckUnchanged(job) => {
+                last_check_ticket = Some(job.ticket);
+                let result = change_detection::try_skip(&inner, &job);
+                let mut guard = inner.state.lock().unwrap();
+                guard.worker_busy = false;
+                if let Err(err) = result {
+                    guard.job_queue.retain(|queued| queued.ticket != job.ticket);
+                    guard.skip_baselines.remove(&job.mapping_id);
+                    record_prepare_failure_locked(&inner, &mut guard, &job.mapping_id, err);
+                }
+                inner.idle_cv.notify_all();
             }
             DequeueOutcome::Prepared(prepared, automatic) => {
                 execute_prepared_job(&inner, *prepared, None, automatic);
@@ -7949,6 +8020,7 @@ fn prepare_run_locked(
     purpose: RunPurpose,
     first_sync: Option<&FirstSyncRequest>,
 ) -> Result<PreparedRun, ManagerError> {
+    guard.skip_baselines.remove(&mapping.id);
     let mode = match purpose {
         RunPurpose::Bisync(mode) => mode,
         RunPurpose::MoveExcluded => RunMode::Normal,
@@ -8870,18 +8942,20 @@ fn execute_prepared_job(
         }
         Ok(Some(inventory))
     });
-    let local_checkpoint = if automatic
+    let change_environment = inner.state.lock().unwrap().change_environment;
+    let (remote_version, local_checkpoint) = if automatic
         && verification.is_ok()
         && let Some(drive) = drive
     {
-        change_detection::observe_remote(inner, drive, &prepared.mapping.id);
-        volume.mounted().and_then(|mounted| {
+        let remote = change_detection::observe_remote(inner, drive, &prepared.mapping.id);
+        let local = volume.mounted().and_then(|mounted| {
             inner
                 .local_journal
                 .checkpoint(&prepared.generation.config.path1, mounted)
-        })
+        });
+        (remote, local)
     } else {
-        None
+        (None, None)
     };
     let mut run = prepared.run;
     let mut expected = prepared.expected;
@@ -9128,6 +9202,11 @@ fn execute_prepared_job(
             } else {
                 None
             };
+            let workdir = if local_checkpoint.is_some() && remote_version.is_some() {
+                change_detection::workdir_proof(&inner.state_dir, &prepared.generation)
+            } else {
+                None
+            };
             finalize_completed_run(
                 inner,
                 run,
@@ -9138,6 +9217,9 @@ fn execute_prepared_job(
                 RunCompletionEvidence {
                     stopped_inventory,
                     local_checkpoint,
+                    remote_version,
+                    change_environment,
+                    workdir,
                 },
             );
         }
@@ -9469,6 +9551,9 @@ fn read_interrupted_first_sync_progress(state_dir: &Path, run: &mut RunRecord) {
 struct RunCompletionEvidence {
     stopped_inventory: Option<ResumeInventory>,
     local_checkpoint: Option<LocalCheckpoint>,
+    remote_version: Option<i64>,
+    change_environment: u64,
+    workdir: Option<change_detection::WorkdirProof>,
 }
 
 fn finalize_completed_run(
@@ -9483,6 +9568,9 @@ fn finalize_completed_run(
     let RunCompletionEvidence {
         stopped_inventory,
         local_checkpoint,
+        remote_version,
+        change_environment,
+        workdir,
     } = evidence;
     let (files_checked, mut files_transferred, bytes_transferred) = first_sync_transfer_counts(
         run_out.output.lines.iter().map(|line| line.text.as_str()),
@@ -9722,6 +9810,32 @@ fn finalize_completed_run(
         record_terminal_db_error_locked(&mut guard, &run.mapping_id, db_err);
         inner.idle_cv.notify_all();
         return;
+    }
+
+    if outcome_kind == "success"
+        && !is_init
+        && !stop_requested
+        && !volume_lost
+        && change_environment == guard.change_environment
+        && let (Some(local), Some(remote_version), Some(sha256), Some(workdir)) = (
+            local_checkpoint,
+            remote_version,
+            run.engine_sha256.as_ref(),
+            workdir,
+        )
+    {
+        guard.skip_baselines.insert(
+            run.mapping_id.clone(),
+            change_detection::SkipBaseline {
+                generation_id: run.generation_id.clone(),
+                full_run: run.id.clone(),
+                finished_at: inner.clock.now_utc(),
+                engine_sha256: sha256.clone(),
+                remote_version,
+                local,
+                workdir,
+            },
+        );
     }
 
     if let Some(mapping) = &updated_mapping

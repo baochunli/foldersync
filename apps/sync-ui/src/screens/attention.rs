@@ -54,24 +54,23 @@ pub fn attention_view(ctrl: AppController) -> impl IntoElement {
 }
 
 fn latest_run_id_for(snap: &UiSnapshot, mid: &MappingId) -> RunId {
-    if let Some(m) = snap.mapping(mid)
-        && let Some(first) = m.recent_runs.first()
-    {
-        return first.run_id.clone();
-    }
-    RunId::new(format!("run-{mid}-latest"))
+    snap.mapping(mid)
+        .and_then(|mapping| {
+            mapping
+                .recent_runs
+                .iter()
+                .find(|run| run.can_inspect)
+                .map(|run| run.run_id.clone())
+                .or_else(|| mapping.last_engine_run_id.clone())
+        })
+        .unwrap_or_else(|| RunId::new(format!("run-{mid}-latest")))
 }
 
 fn conflict_run_id_for(snap: &UiSnapshot, mid: &MappingId) -> RunId {
-    if let Some(m) = snap.mapping(mid) {
-        if let Some(unrev) = &m.unreviewed_conflicts {
-            return unrev.run_id.clone();
-        }
-        if let Some(first) = m.recent_runs.first() {
-            return first.run_id.clone();
-        }
-    }
-    RunId::new(format!("run-{mid}-latest"))
+    snap.mapping(mid)
+        .and_then(|mapping| mapping.unreviewed_conflicts.as_ref())
+        .map(|unreviewed| unreviewed.run_id.clone())
+        .unwrap_or_else(|| latest_run_id_for(snap, mid))
 }
 
 fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) -> View {

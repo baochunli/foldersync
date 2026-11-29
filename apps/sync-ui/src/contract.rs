@@ -356,6 +356,7 @@ fn low_space_thresholds() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecordSnapshot {
     pub run_id: RunId,
+    pub can_inspect: bool,
     pub started_label: String,
     pub duration_label: String,
     pub result_label: String,
@@ -465,6 +466,7 @@ pub struct MappingSnapshot {
     pub volume_name: String,
     pub state: MappingState,
     pub last_run: Option<LastRunSummary>,
+    pub last_engine_run_id: Option<RunId>,
     pub last_completed_label: String,
     pub modifier: StatusModifier,
     /// Persistent unreviewed conflict notice (independent of Pause/Queued modifiers).

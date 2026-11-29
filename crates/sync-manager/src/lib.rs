@@ -70,6 +70,6 @@ pub use snapshot::{
     MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot, StoppedFirstSync,
 };
 pub use store::{
-    AccountRecord, DeviceRecord, GenerationRecord, MappingRecord, RecoveryCaseRecord, RunRecord,
-    SqliteStateStore,
+    AccountRecord, DeviceRecord, GenerationRecord, MappingRecord, RecoveryCaseRecord,
+    RunHistoryEntry, RunRecord, SkippedCheck, SqliteStateStore,
 };

@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 7;
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 struct Migration {
     version: i64,
@@ -212,6 +212,21 @@ ALTER TABLE mappings ADD COLUMN local_journal_uuid TEXT;
 ALTER TABLE mappings ADD COLUMN local_event_id TEXT;
 "#,
     },
+    Migration {
+        version: 8,
+        name: "skipped_unchanged_history",
+        sql: r#"
+ALTER TABLE runs ADD COLUMN last_full_check_at TEXT CHECK (
+    status <> 'skipped_unchanged' OR (
+        last_full_check_at IS NOT NULL AND workdir_path = '' AND backup_dir1 = ''
+        AND backup_dir2 = '' AND run_dir = '' AND log_path = ''
+        AND child_pid IS NULL AND engine_version IS NULL AND exit_code IS NULL
+    )
+);
+CREATE INDEX idx_engine_runs_mapping_started ON runs(mapping_id, started_at DESC)
+    WHERE status <> 'skipped_unchanged';
+"#,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +290,22 @@ pub struct GenerationRecord {
     pub workdir_path: PathBuf,
     pub filters_file_path: PathBuf,
     pub created_at: String,
+}
+
+/// An automatic check ended without starting a bisync run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCheck {
+    pub id: RunId,
+    pub mapping_id: MappingId,
+    pub checked_at: String,
+    pub last_full_check_at: String,
+}
+
+/// A check has no engine artifacts. Only the engine variant carries paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunHistoryEntry {
+    Engine(Box<RunRecord>),
+    Skipped(SkippedCheck),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1512,7 +1543,7 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE id = ?1",
+                 FROM runs WHERE id = ?1 AND status <> 'skipped_unchanged'",
                 params![run_id.as_str()],
                 Self::map_run_row,
             )
@@ -1552,7 +1583,7 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE status NOT IN ('starting', 'running') ORDER BY started_at DESC",
+                 FROM runs WHERE status NOT IN ('starting', 'running', 'skipped_unchanged') ORDER BY started_at DESC",
             )
             .map_err(|e| storage_err("Failed to query terminal runs", e))?;
         let rows = stmt
@@ -1576,7 +1607,8 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC",
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 ORDER BY started_at DESC, rowid DESC",
             )
             .map_err(|e| storage_err("Failed to query runs for mapping", e))?;
         let rows = stmt
@@ -1602,7 +1634,8 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
             )
             .map_err(|e| storage_err("Failed to query recent runs for mapping", e))?;
         let rows = stmt
@@ -1629,12 +1662,101 @@ impl SqliteStateStore {
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present
-                 FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
                 params![mapping_id.as_str()],
                 Self::map_run_row,
             )
             .optional()
             .map_err(|e| storage_err("Failed to query latest run for mapping", e))
+    }
+
+    pub(crate) fn commit_skipped_check(
+        &mut self,
+        mapping: &MappingRecord,
+        generation: &GenerationId,
+        check: &SkippedCheck,
+    ) -> Result<(), ManagerError> {
+        let mut state = mapping.state;
+        state.execution = Execution::Idle;
+        let state_json = serde_json::to_string(&state)
+            .map_err(|e| storage_err("Failed to serialize skipped mapping state", e))?;
+        let failure = |e| storage_err("Failed to commit unchanged check", e);
+        let tx = self.conn.transaction().map_err(failure)?;
+        let changed = tx
+            .execute(
+                "UPDATE mappings SET state_json = ?3, execution = 'idle', updated_at = ?4
+             WHERE id = ?1 AND active_generation_id = ?2 AND execution = 'queued'
+               AND readiness = 'ready' AND intent = 'enabled'",
+                params![
+                    mapping.id.as_str(),
+                    generation.as_str(),
+                    state_json,
+                    check.checked_at
+                ],
+            )
+            .map_err(failure)?;
+        if changed != 1 {
+            return Err(storage_err(
+                "Failed to commit unchanged check",
+                "mapping no longer eligible",
+            ));
+        }
+        // The existing schema requires text in its path columns. These empty
+        // values encode absence and are never decoded into engine paths.
+        tx.execute(
+            "INSERT INTO runs (
+                id, mapping_id, generation_id, mode, status, started_at, finished_at,
+                workdir_path, backup_dir1, backup_dir2, run_dir, log_path, outcome_kind,
+                conflict_paths_json, last_verified_phase, last_full_check_at
+            ) VALUES (?1, ?2, ?3, 'normal', 'skipped_unchanged', ?4, ?4,
+                '', '', '', '', '', 'skipped_unchanged', '[]', 'unchanged_check', ?5)",
+            params![
+                check.id.as_str(),
+                mapping.id.as_str(),
+                generation.as_str(),
+                check.checked_at,
+                check.last_full_check_at,
+            ],
+        )
+        .map_err(failure)?;
+        tx.commit().map_err(failure)
+    }
+
+    pub fn list_recent_history(
+        &self,
+        mapping_id: &MappingId,
+        limit: usize,
+    ) -> Result<Vec<RunHistoryEntry>, ManagerError> {
+        let failure = |e| storage_err("Failed to read recent sync history", e);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, mapping_id, generation_id, mode, status, started_at, finished_at,
+                workdir_path, backup_dir1, backup_dir2, run_dir, log_path,
+                child_pid, child_start_time_kind, child_start_time_value, child_executable,
+                engine_version, engine_sha256, engine_platform, exit_code, exit_signal,
+                outcome_kind, outcome_detail, conflict_paths_json, last_verified_phase,
+                files_checked, files_transferred, bytes_transferred, conflict_count,
+                first_sync_total_files, files_already_present, last_full_check_at
+             FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
+            )
+            .map_err(failure)?;
+        let rows = stmt
+            .query_map(params![mapping_id.as_str(), limit.max(1) as i64], |row| {
+                if row.get::<_, String>(4)? == "skipped_unchanged" {
+                    Ok(RunHistoryEntry::Skipped(SkippedCheck {
+                        id: RunId::new(row.get::<_, String>(0)?),
+                        mapping_id: MappingId::new(row.get::<_, String>(1)?),
+                        checked_at: row.get(5)?,
+                        last_full_check_at: row.get(31)?,
+                    }))
+                } else {
+                    Ok(RunHistoryEntry::Engine(Box::new(Self::map_run_row(row)?)))
+                }
+            })
+            .map_err(failure)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(failure)
     }
 
     pub fn insert_recovery_case(&self, case: &RecoveryCaseRecord) -> Result<(), ManagerError> {
@@ -2229,9 +2351,11 @@ mod tests {
         assert!(store.drive_change_cursor(&account.id).unwrap().is_none());
     }
 
-    #[test]
-    fn commit_run_terminal_rolls_back_atomically_on_constraint_error() {
-        let (tmp, mut store, mapping) = store_with_mapping();
+    fn insert_test_generation(
+        store: &SqliteStateStore,
+        mapping: &MappingRecord,
+        root: &Path,
+    ) -> GenerationRecord {
         let gen_rec = GenerationRecord {
             id: GenerationId::new("g1"),
             mapping_id: mapping.id.clone(),
@@ -2255,11 +2379,59 @@ mod tests {
                 },
             },
             initial_direction: Some("path1".to_string()),
-            workdir_path: tmp.path().join("wd"),
-            filters_file_path: tmp.path().join("filters.txt"),
+            workdir_path: root.join("wd"),
+            filters_file_path: root.join("filters.txt"),
             created_at: "2026-11-20T00:00:00Z".to_string(),
         };
         store.insert_generation(&gen_rec).unwrap();
+        gen_rec
+    }
+
+    #[test]
+    fn skipped_history_is_durable_and_never_decoded_as_engine_artifacts() {
+        let (tmp, mut store, mut mapping) = store_with_mapping();
+        let generation = insert_test_generation(&store, &mapping, tmp.path());
+        mapping.active_generation_id = Some(generation.id.clone());
+        mapping.state.execution = Execution::Queued;
+        store.update_mapping_runtime(&mapping).unwrap();
+        let check = SkippedCheck {
+            id: RunId::new("skip-1"),
+            mapping_id: mapping.id.clone(),
+            checked_at: "2026-11-20T00:05:00Z".into(),
+            last_full_check_at: "2026-11-20T00:00:00Z".into(),
+        };
+        store
+            .commit_skipped_check(&mapping, &generation.id, &check)
+            .unwrap();
+        drop(store);
+
+        let store = SqliteStateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        assert!(store.get_run(&check.id).unwrap().is_none());
+        assert!(store.list_terminal_runs().unwrap().is_empty());
+        assert!(
+            store
+                .get_latest_run_for_mapping(&mapping.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .list_recent_runs_for_mapping(&mapping.id, 5)
+                .unwrap()
+                .is_empty()
+        );
+        let history = store.list_recent_history(&mapping.id, 5).unwrap();
+        assert!(matches!(history.as_slice(), [RunHistoryEntry::Skipped(saved)] if saved == &check));
+        let saved = store.get_mapping(&mapping.id).unwrap().unwrap();
+        assert_eq!(saved.state.execution, Execution::Idle);
+        assert!(saved.last_run_id.is_none());
+        assert!(!tmp.path().join("runs").exists());
+    }
+
+    #[test]
+    fn commit_run_terminal_rolls_back_atomically_on_constraint_error() {
+        let (tmp, mut store, mapping) = store_with_mapping();
+        let gen_rec = insert_test_generation(&store, &mapping, tmp.path());
         let mut run = RunRecord {
             id: RunId::new("run-1"),
             mapping_id: mapping.id.clone(),

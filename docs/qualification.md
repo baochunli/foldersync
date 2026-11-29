@@ -272,3 +272,15 @@ Perform on a Developer-ID-signed and notarized `FolderSync.app` built via `packa
 
 - **Remaining local end-to-end checks:** disk full and recovery-location full, unreadable directory permissions, corrupt/missing workdir and stale `.lck` recovery, Unicode normalization and case-only rename collisions, and reviewed bulk deletion workflows in small collections. Manager preflight tests cover symlink rejection and explicit exclusion.
 - **Linux (`linux-amd64`):** verify `rclone-adapter` local integration, `/proc/<pid>/stat` process identity, secret-store behavior, and GTK desktop packaging on Ubuntu 24.04+.
+
+
+### Automatic unchanged checks
+
+Add `--dry-run` to the usual owner-run `tests/qualification/run-drive.sh`
+arguments to print the manual skip scenarios for a disposable shared My Drive
+parent and APFS mapping. Use two independently authenticated accounts, check the skip in
+Activity and Mapping Detail, and confirm the history row has no engine
+artifacts. Exercise cross-root moves, revoked access, marker replacement,
+bearer expiry, unmount/remount, and the 24-hour full-check deadline.
+Record paired timing for unchanged checks and full listings, with separate
+evidence for real Drive and the packaged macOS app.

@@ -216,6 +216,9 @@ pub enum ManagerEvent {
         outcome: String,
         timestamp: String,
     },
+    RunSkipped {
+        check: crate::store::SkippedCheck,
+    },
     RecoveryOpened {
         mapping_id: MappingId,
         case_id: String,

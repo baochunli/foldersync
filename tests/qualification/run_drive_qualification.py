@@ -1650,6 +1650,21 @@ def show_plan(
         "skipped_scenarios": skipped or [],
         "collections": collections,
         "scenarios": list(selected.values()),
+        "owner_skip_unchanged_plan": [
+            "Use a disposable shared My Drive parent and two independently authenticated accounts. "
+            "Verify the second account sees the collection outside its own My Drive.",
+            "On a disposable APFS mapping, observe a full automatic run, then an unchanged automatic "
+            "check. Verify a skipped_unchanged history entry and no bisync child or run artifacts.",
+            "From the other account, edit, move across mapping roots, trash and restore files. "
+            "Exercise duplicate names, shortcuts, lost and restored access, and RCLONE_TEST replacement. "
+            "Check full runs or holds and compare truth-set and backup hashes over repeated cycles.",
+            "Exercise bearer expiry and encrypted persistence, revoke and reconnect, and restart "
+            "during a scheduled check and after a completed full run.",
+            "On internal and external APFS, edit during a run, sleep and wake, unmount and remount "
+            "at the same path, and try a different volume UUID. Verify a full run before skips resume.",
+            "Verify manual Run Now, recovery and the 24-hour deadline take the full path. "
+            "Record no-change latency, API calls and independently measured full listing time.",
+        ],
         **paths,
     }, indent=2))
 

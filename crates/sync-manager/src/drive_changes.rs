@@ -59,7 +59,7 @@ impl DriveFeed {
     }
 
     #[cfg(test)]
-    fn for_test(origin: String) -> Self {
+    pub(crate) fn for_test(origin: String) -> Self {
         Self::with_origin(origin, false)
     }
 
@@ -273,12 +273,14 @@ pub(crate) fn affected_mappings(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
-    fn server(responses: &[(u16, &str)]) -> (DriveFeed, std::thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn server(
+        responses: &[(u16, &str)],
+    ) -> (DriveFeed, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let responses: Vec<_> = responses

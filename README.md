@@ -103,7 +103,12 @@ scheduling in the sidebar or menu bar. **Sync now** requests an on-demand run
 while scheduling is paused.
 Activity shows the pending run order. Overview and Mapping Detail show the
 estimated next check or retry when one is scheduled. Local changes can prompt
-an earlier check.
+an earlier check. On a qualified APFS mapping to a shared My Drive folder,
+an automatic check can skip a full scan when neither side reports changes.
+Mapping Detail and Activity show the skipped check and the last full check.
+FolderSync runs a full check at least every 24 hours while the mapping is
+eligible, including the first automatic check after a restart and any check
+with uncertain evidence. **Sync now** requests a full run.
 
 Overview and Mapping Detail show reported disk capacity and filesystem.
 Use **Change subfolders…** to review a replacement selection. On an established
