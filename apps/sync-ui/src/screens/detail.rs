@@ -1023,7 +1023,14 @@ fn render_detail(
                 },
             ));
         }
-        content = content.child(card().child(card_title("Archive needs review")).child(row));
+        content = content.child(
+            card()
+                .child(card_title("Archive needs review"))
+                .when_some(m.archive_move_cause.as_ref(), |card, cause| {
+                    card.child(text(cause.clone()).text_color(p.fg))
+                })
+                .child(row),
+        );
     }
     let originals: Vec<_> = snap
         .archives
@@ -1320,24 +1327,41 @@ fn render_archive_review(
                         .to_string()
                 },
             );
-        let change = ctrl.clone();
-        let mapping_id = view_model.mapping_id.clone();
-        let folder = item.name.clone();
         sheet = sheet
             .child(text(archive_file_summary(item.file_count, item.bytes)))
             .child(kv_row("Newest change", text(last_change).into_element()))
             .child(kv_row("Estimated time saved", text(archive_time_saved(item.estimated_seconds_saved)).into_element()))
             .child(text("Originals move to Archived Originals"))
             .child(mono_text(review.holding_path.to_string_lossy().into_owned(), S_CAPTION, p.fg))
-            .child(view().items_start().child(link_button("Change…", S_SMALL, move || {
-                let mapping_id = mapping_id.clone();
-                let folder = folder.clone();
-                choose_folder(change.clone(), "Choose Archived Originals folder", move |path| UiCommand::ReviewArchive {
-                    mapping_id, folder, originals: Some(path),
-                });
-            }).test_id("archive-review-change-originals")))
+            .when(review.name_repair_count > 0, |sheet| sheet.child(text(format!(
+                "{} {} will be fixed before archiving.",
+                review.name_repair_count, if review.name_repair_count == 1 { "name" } else { "names" }
+            ))))
             .child(text("Google Drive copies move to this folder’s Recovery folder in Google Drive."))
             .child(text("Google Docs, shortcuts, and other files outside the archive stay where they are. If the folder contains any of them on Google Drive, FolderSync stops the archive."));
+    }
+    let change = ctrl.clone();
+    let mapping_id = view_model.mapping_id.clone();
+    let folder = folder.to_owned();
+    if !view_model.checking {
+        sheet = sheet.child(
+            view().items_start().child(
+                link_button("Change…", S_SMALL, move || {
+                    let mapping_id = mapping_id.clone();
+                    let folder = folder.clone();
+                    choose_folder(
+                        change.clone(),
+                        "Choose Archived Originals folder",
+                        move |path| UiCommand::ReviewArchive {
+                            mapping_id,
+                            folder,
+                            originals: Some(path),
+                        },
+                    );
+                })
+                .test_id("archive-review-change-originals"),
+            ),
+        );
     }
     let start = ctrl.clone();
     let cancel = ctrl.clone();
@@ -1616,6 +1640,74 @@ mod tests {
             app.screen()
                 .enabled("id:archive-review-Finished research")
                 .is_err()
+        );
+    }
+
+    #[component]
+    fn InvalidArchiveLocationFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        render_archive_review(
+            &ctrl,
+            &crate::contract::ArchiveSuggestions {
+                mapping_id: MappingId::new("documents"),
+                checking: false,
+                suggestions: Vec::new(),
+                message: Some("The chosen folder must be on the same disk.".into()),
+                eligible: Vec::new(),
+                reviewing: Some("Finished".into()),
+                review: None,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn archive_review_keeps_change_available_after_invalid_location() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<InvalidArchiveLocationFixture>(),
+        ))
+        .unwrap();
+        app.first_render().unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"The chosen folder must be on the same disk.")
+        );
+        assert!(
+            app.screen()
+                .enabled("id:archive-review-change-originals")
+                .unwrap()
+        );
+        assert!(!app.screen().enabled("id:archive-review-confirm").unwrap());
+    }
+
+    #[component]
+    fn ArchiveHoldDetailFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let id = MappingId::new("documents");
+        ctrl.snapshot.update(|snap| {
+            let mapping = snap.mappings.iter_mut().find(|m| m.id == id).unwrap();
+            mapping.archive_move_held = true;
+            mapping.archive_move_cause =
+                Some("Archive copies could not be verified for Finished/changed.txt.".into());
+        });
+        detail_view(ctrl, id)
+    }
+
+    #[test]
+    fn detail_shows_archive_hold_cause_and_path() {
+        let mut config = EngineConfig::new(Root::of::<ArchiveHoldDetailFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let content = app.screen().texts().join("\n");
+        assert!(content.contains("Archive needs review"));
+        assert!(content.contains("Archive copies could not be verified for Finished/changed.txt."));
+        assert!(app.screen().enabled("text:Finish archive").unwrap());
+        assert!(
+            app.screen()
+                .enabled("text:Put the moved files back")
+                .unwrap()
         );
     }
 }

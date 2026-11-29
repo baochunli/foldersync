@@ -45,6 +45,9 @@ pub(crate) fn write_zip(
     let mut completed = 0;
     for file in files {
         on_progress(completed)?;
+        if file.path.contains(['\\', ':']) {
+            return Err(invalid_data(format!("Invalid archive path {}", file.path)));
+        }
         let mut input = open_beneath(&root, &file.path).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -176,9 +179,30 @@ pub(crate) fn verify_source_contents(
     Ok(())
 }
 
+pub(crate) fn source_content_digests(
+    root: &Path,
+    files: &[ArchiveFile],
+    cancelled: impl Fn() -> bool,
+) -> io::Result<BTreeMap<String, String>> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    files
+        .iter()
+        .map(|file| {
+            let mut input = open_beneath(&root, &file.path)?;
+            check_metadata(&input, file)?;
+            let digest = archive_digest(&mut input, &cancelled)?;
+            check_metadata(&input, file)?;
+            Ok((file.path.clone(), digest))
+        })
+        .collect()
+}
+
 fn open_beneath(root: &File, path: &str) -> io::Result<File> {
     let mut names = path.split('/').peekable();
-    if path.contains(['\\', ':']) || !path.contains('/') {
+    if !path.contains('/') {
         return Err(invalid_data(format!("Invalid archive path {path}")));
     }
     let mut directory = None;

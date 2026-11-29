@@ -2330,15 +2330,6 @@ impl SqliteStateStore {
         resolved_at: &str,
         resolution_note: &str,
     ) -> Result<(), ManagerError> {
-        let exclusions_json = serde_json::to_string(&m.exclusions)
-            .map_err(|e| storage_err("Failed to serialize exclusions", e))?;
-        let state_json = serde_json::to_string(&m.state)
-            .map_err(|e| storage_err("Failed to serialize MappingState", e))?;
-        let last_outcome_json = m
-            .last_run_outcome
-            .map(|o| serde_json::to_string(&o))
-            .transpose()
-            .map_err(|e| storage_err("Failed to serialize last_run_outcome", e))?;
         let tx = self
             .conn
             .transaction()
@@ -2352,40 +2343,7 @@ impl SqliteStateStore {
         )
         .map_err(|e| storage_err("Failed to resolve open recovery cases", e))?;
 
-        tx.execute(
-            "UPDATE mappings SET
-                scheduling_enabled = ?2,
-                state_json = ?3,
-                intent = ?4,
-                readiness = ?5,
-                execution = ?6,
-                active_generation_id = ?7,
-                last_run_id = ?8,
-                last_run_outcome = ?9,
-                last_run_completed_at = ?10,
-                last_run_summary_text = ?11,
-                unreviewed_conflict_run_id = ?12,
-                updated_at = ?13,
-                exclusions_json = ?14
-             WHERE id = ?1",
-            params![
-                m.id.as_str(),
-                i64::from(m.scheduling_enabled),
-                state_json,
-                intent_str(m.state.intent),
-                readiness_str(m.state.readiness()),
-                execution_str(m.state.execution),
-                m.active_generation_id.as_ref().map(|g| g.as_str()),
-                m.last_run_id.as_ref().map(|r| r.as_str()),
-                last_outcome_json,
-                m.last_run_completed_at,
-                m.last_run_summary_text,
-                m.unreviewed_conflict_run_id.as_ref().map(|r| r.as_str()),
-                m.updated_at,
-                exclusions_json,
-            ],
-        )
-        .map_err(|e| storage_err("Failed to update mapping state after recovery", e))?;
+        Self::write_mapping_runtime(&tx, m)?;
 
         tx.commit()
             .map_err(|e| storage_err("Failed to commit resolve-recovery transaction", e))?;

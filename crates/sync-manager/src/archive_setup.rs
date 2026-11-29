@@ -22,6 +22,7 @@ use sync_core::{
 use crate::{
     RemoteEndpoint, accounts::LockedDrive, archive_transaction::check_archive_paths,
     error::ManagerError, init::archive_excluded, manager::drive_error,
+    name_transaction::NameRename,
 };
 
 /// The wizard's intent for a top-level folder. A confirmed selection also
@@ -276,11 +277,71 @@ pub(crate) fn archive_inputs(
     exclusions: &BTreeSet<String>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ArchiveInputs, ManagerError> {
+    archive_inputs_with_repairs(
+        root,
+        folder,
+        exclusions,
+        &ArchiveNameRepairs::default(),
+        cancelled,
+    )
+}
+
+/// Projects the exact same-parent repairs without changing the Mac's files.
+#[derive(Default)]
+pub(crate) struct ArchiveNameRepairs<'a>(BTreeMap<&'a str, &'a str>);
+
+impl<'a> ArchiveNameRepairs<'a> {
+    pub(crate) fn for_folder(folder: &str, repairs: &'a [NameRename]) -> Self {
+        let prefix = format!("{folder}/");
+        Self(
+            repairs
+                .iter()
+                .filter(|repair| repair.from.starts_with(&prefix))
+                .map(|repair| {
+                    (
+                        repair.from.as_str(),
+                        repair.to.rsplit('/').next().expect("rename leaf"),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn path(&self, original: String) -> String {
+        if self.is_empty() {
+            return original;
+        }
+        let mut repaired = String::with_capacity(original.len());
+        let mut end = 0;
+        for component in original.split('/') {
+            end += component.len();
+            if !repaired.is_empty() {
+                repaired.push('/');
+            }
+            repaired.push_str(self.0.get(&original[..end]).copied().unwrap_or(component));
+            end += 1;
+        }
+        repaired
+    }
+}
+
+pub(crate) fn archive_inputs_with_repairs(
+    root: &Path,
+    folder: &str,
+    exclusions: &BTreeSet<String>,
+    repairs: &ArchiveNameRepairs<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ArchiveInputs, ManagerError> {
     fn walk(
         root: &Path,
         device: u64,
         relative: &str,
         exclusions: &BTreeSet<String>,
+        repairs: &ArchiveNameRepairs<'_>,
         cancelled: &dyn Fn() -> bool,
         result: &mut ArchiveInputs,
     ) -> io::Result<()> {
@@ -311,14 +372,17 @@ pub(crate) fn archive_inputs(
                 ));
             }
             if metadata.is_dir() {
-                walk(root, device, &relative, exclusions, cancelled, result)?;
+                walk(
+                    root, device, &relative, exclusions, repairs, cancelled, result,
+                )?;
             } else if metadata.is_file() {
                 result.original_files = result.original_files.saturating_add(1);
                 result.original_bytes = result.original_bytes.saturating_add(metadata.len());
-                if !archive_excluded(&relative, exclusions) {
+                let repaired = repairs.path(relative);
+                if !archive_excluded(&repaired, exclusions) {
                     result
                         .files
-                        .push(ArchiveFile::from_metadata(relative, &metadata)?);
+                        .push(ArchiveFile::from_metadata(repaired, &metadata)?);
                 }
             } else if !metadata.file_type().is_symlink() || !archive_excluded(&relative, exclusions)
             {
@@ -338,7 +402,16 @@ pub(crate) fn archive_inputs(
     let device = fs::symlink_metadata(root)
         .map_err(|err| archive_rejected(format!("Could not inspect the mapping root: {err}.")))?
         .dev();
-    walk(root, device, folder, exclusions, cancelled, &mut inputs).map_err(|err| {
+    walk(
+        root,
+        device,
+        folder,
+        exclusions,
+        repairs,
+        cancelled,
+        &mut inputs,
+    )
+    .map_err(|err| {
         archive_rejected(format!(
             "Could not inspect the original folder `{folder}`: {err}."
         ))

@@ -21,6 +21,7 @@ use sync_core::{GenerationId, MappingId, RunId};
 
 use crate::{
     ManagerError,
+    name_transaction::NameRename,
     platform::{
         ensure_private_dir_under, reject_symlinks_under_root, write_private_file_atomic_under,
     },
@@ -140,6 +141,12 @@ pub(crate) struct ArchiveMoveFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArchiveRepairProof {
+    pub renames: Vec<NameRename>,
+    pub hashes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LaterArchive {
     pub generation: GenerationId,
     pub chosen_root: Option<PathBuf>,
@@ -158,6 +165,8 @@ pub(crate) struct LaterArchive {
     pub next_generation: Option<GenerationId>,
     #[serde(default)]
     pub restoring: bool,
+    #[serde(default)]
+    pub repair_proof: Option<ArchiveRepairProof>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +352,7 @@ impl ArchiveJournal {
                     remote_zip_id: None,
                     next_generation: None,
                     restoring: false,
+                    repair_proof: None,
                 })),
             },
         );
@@ -429,6 +439,7 @@ impl ArchiveJournal {
             later.zip = Some(zip);
             later.zip_sha256 = Some(digest);
             later.files = files;
+            later.repair_proof = None;
         })
     }
 
@@ -557,7 +568,9 @@ impl ArchiveJournal {
             self.save(&records)?;
         }
         let root = verified_later_root(&row)?;
-        if !completed && check_source(&root, folder)?.id != row.source {
+        // Before remote verification the source was never moved into holding.
+        // The owned stage can be discarded even when the source has vanished.
+        if !completed && data.remote_verified && check_source(&root, folder)?.id != row.source {
             return Err(reject(
                 "The original folder changed while restoring the archive",
             ));

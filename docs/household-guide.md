@@ -80,8 +80,11 @@ beside any included top-level subfolder with files. FolderSync checks the box
 by default for folders with at least 100 included files and no included file
 modified in the past 12 months. Other folders start unchecked. The count
 applies your exclusions, including suggested Git, build, and cache folders.
-Folders with no included files have a disabled checkbox. Folders that contain
-pending name changes sync as ordinary files in this setup.
+Folders with no included files have a disabled checkbox. If the top-level
+folder name or the ZIP name it would produce is invalid, rename the top-level
+folder and review it again. FolderSync fixes eligible names inside each folder
+before making the ZIP. **Review** lists those fixes, and both the ZIP and the
+retained originals use the repaired names.
 
 **Tick all** checks every available archive. **Tick all suggested** checks
 the suggested archives and keeps your other choices. FolderSync checks those
@@ -131,10 +134,12 @@ small to be suggested. Review the file count, size, newest change, time saved,
 and **Archived Originals** location. **Change…** lets you choose another
 location on the same disk.
 
-When you choose **Archive**, FolderSync verifies the ZIP, keeps the Mac originals
-in **Archived Originals**, and puts the matching Drive copies in the mapping's
-**Recovery** folder. The ZIP will sync in place of the included files. Google
-Docs, shortcuts, and other files outside the archive stay where they are.
+When you choose **Archive**, FolderSync applies eligible name repairs during
+the sync before it creates and verifies the ZIP. It keeps the Mac originals in
+**Archived Originals** with the repaired names and puts the matching Drive
+copies in the mapping's **Recovery** folder. The ZIP syncs in place of the
+included files. Google Docs, shortcuts, and other files outside the archive
+stay where they are.
 FolderSync stops before archiving a folder when it finds any of these items
 inside it on Drive.
 
@@ -148,8 +153,8 @@ review** on the folder's page. **Put the moved files back** returns verified
 copies to their available original names.
 
 Open the mapping’s **Archived originals** section to see their sizes and
-reveal them in Finder. After first sync, the originals are yours to move or
-delete in Finder. Open a ZIP to retrieve an included file.
+reveal them in Finder. After the archive finishes, the originals are yours to
+move or delete in Finder. Open a ZIP to retrieve an included file.
 
 ## Everyday use
 

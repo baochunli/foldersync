@@ -44,8 +44,9 @@ use crate::{
     },
     archive_setup::{
         ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveFolderListing,
-        ArchiveSuggestion, archive_inputs, archive_rejected, check_archive_inputs,
-        check_archive_selection, collection_name, list_archive_suggestions, remote_names,
+        ArchiveNameRepairs, ArchiveSuggestion, archive_inputs, archive_inputs_with_repairs,
+        archive_rejected, check_archive_inputs, check_archive_selection, collection_name,
+        list_archive_suggestions, remote_names,
     },
     archive_transaction::{
         ARCHIVE_PARTIAL_SUFFIX, ArchiveJournal, ArchiveTimestamp, ArchivedOriginal, holding_folder,
@@ -135,6 +136,7 @@ fn plain_recovery_reason_label(reason_kind: &str) -> &'static str {
         "orphan_ambiguous" => "unresolved earlier sync process",
         "deletion_guard_aborted" => "stopped by the deletion limit",
         FILTER_MIGRATION_HOLD => "exclusion change incomplete",
+        filter_change::ARCHIVE_HOLD => "archive needs review",
         "interrupted" | "force_stopped" | "shutdown_timeout" | "volume_disconnected" => {
             "interrupted sync"
         }
@@ -420,10 +422,8 @@ fn validate_archive_preview(preview: PreflightPreview) -> Result<ArchiveChoices,
     Ok(preview.checked_archives)
 }
 
-fn archive_contains_rename(folder: &str, renames: &[NameRename]) -> bool {
-    renames
-        .iter()
-        .any(|rename| rename.from.split('/').next() == Some(folder))
+fn archive_root_will_be_renamed(folder: &str, renames: &[NameRename]) -> bool {
+    renames.iter().any(|rename| rename.from == folder)
 }
 
 fn effective_exclusions(extra: &BTreeSet<String>) -> Result<BTreeSet<String>, ManagerError> {
@@ -2184,7 +2184,7 @@ impl SyncManager {
             .filter(|(folder, choice)| {
                 choice.origin != ArchiveChoiceOrigin::Declined
                     && !local_inventory.as_ref().is_ok_and(|inventory| {
-                        archive_contains_rename(folder, &inventory.name_renames)
+                        archive_root_will_be_renamed(folder, &inventory.name_renames)
                     })
                     && !previous_archives
                         .iter()
@@ -2222,9 +2222,19 @@ impl SyncManager {
                             Some(local_names),
                         )
                         .and_then(|_| {
-                            let inputs = archive_inputs(&root, folder, &exclusions, &|| {
-                                cancellation.check().is_err()
-                            })?;
+                            let repairs = ArchiveNameRepairs::for_folder(
+                                folder,
+                                local_inventory
+                                    .as_ref()
+                                    .map_or(&[], |inv| inv.name_renames.as_slice()),
+                            );
+                            let inputs = archive_inputs_with_repairs(
+                                &root,
+                                folder,
+                                &exclusions,
+                                &repairs,
+                                &|| cancellation.check().is_err(),
+                            )?;
                             check_archive_inputs(
                                 folder,
                                 &inputs,
@@ -8376,10 +8386,12 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             })
             .collect();
 
+        let archive_case = open_cases
+            .iter()
+            .find(|case| case.reason_kind == filter_change::ARCHIVE_HOLD);
         views.push(MappingStatusSnapshot {
-            archive_move_held: open_cases
-                .iter()
-                .any(|case| case.reason_kind == filter_change::ARCHIVE_HOLD),
+            archive_move_held: archive_case.is_some(),
+            archive_move_cause: archive_case.map(|case| case.cause.clone()),
             filter_migration_held: open_cases
                 .iter()
                 .any(|case| case.reason_kind == FILTER_MIGRATION_HOLD),
@@ -8699,7 +8711,7 @@ fn check_name_rename_failures(batch: Option<NameRenameBatch>) -> Result<(), Mana
     Ok(())
 }
 
-fn skip_changed_archive_choices(
+fn skip_renamed_archive_roots(
     inner: &ManagerInner,
     mapping: &mut MappingRecord,
     renames: &[NameRename],
@@ -8707,7 +8719,7 @@ fn skip_changed_archive_choices(
     if !mapping
         .archive_folders
         .keys()
-        .any(|folder| archive_contains_rename(folder, renames))
+        .any(|folder| archive_root_will_be_renamed(folder, renames))
     {
         return Ok(());
     }
@@ -8715,7 +8727,7 @@ fn skip_changed_archive_choices(
     let mut current = lookup_mapping(&guard.store, &mapping.id)?;
     let originals = guard.archive_originals.get(&mapping.id);
     current.archive_folders.retain(|folder, _| {
-        !archive_contains_rename(folder, renames)
+        !archive_root_will_be_renamed(folder, renames)
             || originals
                 .is_some_and(|originals| originals.iter().any(|item| &item.subfolder == folder))
     });
@@ -8888,9 +8900,9 @@ fn run_init_preflight_unlocked(
         if is_cancelled() {
             return Ok(None);
         }
-        // Archive choices were checked against the original names and inputs.
-        // Drop affected choices before the journal changes those paths.
-        skip_changed_archive_choices(inner, &mut mapping, &renames)?;
+        // Nested repairs were projected into the reviewed archive fingerprint.
+        // A renamed top-level source still needs a fresh selection.
+        skip_renamed_archive_roots(inner, &mut mapping, &renames)?;
     }
     check_name_rename_failures(record_local_name_renames(
         inner,

@@ -189,6 +189,7 @@ impl DemoSource {
                     view.reviewing = Some(folder.clone());
                     view.review = Some(ArchiveReviewDetails {
                         candidate,
+                        name_repair_count: 0,
                         holding_path: PathBuf::from(
                             originals
                                 .unwrap_or_else(|| "/Fixture/FolderSync Archived Originals".into()),
@@ -4046,6 +4047,7 @@ fn make_mapping(
         scheduling_enabled: state.readiness() == Readiness::Ready,
         filter_migration_held: false,
         archive_move_held: false,
+        archive_move_cause: None,
         volume_issue: None,
         included_subfolders,
         total_subfolders,

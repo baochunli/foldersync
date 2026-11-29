@@ -5,8 +5,10 @@ use sync_core::archive::{ArchiveCandidate, archive_candidate, archive_input_fing
 use sync_core::validation::canonical_case_fold;
 
 use super::*;
-use crate::archive_transaction::{ArchiveMoveFile, PendingLaterArchive};
-use crate::archive_writer::{archive_digest, verify_source_contents, verify_zip_contents};
+use crate::archive_transaction::{ArchiveMoveFile, ArchiveRepairProof, PendingLaterArchive};
+use crate::archive_writer::{
+    archive_digest, source_content_digests, verify_source_contents, verify_zip_contents,
+};
 use crate::launcher::EngineMetadata;
 
 pub(in crate::manager) const ARCHIVE_HOLD: &str = "archive_later";
@@ -19,6 +21,8 @@ pub struct ArchiveLaterReview {
     chosen_root: Option<PathBuf>,
     generation: GenerationId,
     fingerprint: String,
+    original_bytes: u64,
+    pub name_repairs: Vec<NameRename>,
 }
 
 fn archive_error(cause: impl Into<String>) -> ManagerError {
@@ -36,6 +40,15 @@ fn changed(folder: &str) -> ManagerError {
 
 fn archive_io(error: io::Error) -> ManagerError {
     archive_error(format!("Could not read or write the archive: {error}"))
+}
+
+fn zip_error(folder: &str, error: io::Error) -> ManagerError {
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            changed(folder)
+        }
+        _ => archive_io(error),
+    }
 }
 
 pub(in crate::manager) fn pending_archive(
@@ -140,7 +153,18 @@ fn local_review(
     let filters = &generation.config.effective_filters;
     let output =
         crate::archive_setup::check_archive_selection(root, &holding, folder, filters, &[], None)?;
-    let inputs = archive_inputs(root, folder, filters, &|| control.check().is_err())?;
+    let names = list_local_endpoint(root, &mut |_| check_preview_cancellation(control))?
+        .local_rename_inventory(&mapping.collection, filters, true, None)?;
+    let prefix = format!("{folder}/");
+    let name_repairs: Vec<_> = names
+        .name_renames
+        .into_iter()
+        .filter(|repair| repair.from.starts_with(&prefix))
+        .collect();
+    let repairs = ArchiveNameRepairs::for_folder(folder, &name_repairs);
+    let inputs = archive_inputs_with_repairs(root, folder, filters, &repairs, &|| {
+        control.check().is_err()
+    })?;
     let (candidate, fingerprint) =
         review_inputs(folder, &inputs, inner.clock.now_utc().timestamp())?;
     Ok(ArchiveLaterReview {
@@ -150,6 +174,8 @@ fn local_review(
         chosen_root: chosen.map(Path::to_path_buf),
         generation: generation.id.clone(),
         fingerprint,
+        original_bytes: inputs.original_bytes,
+        name_repairs,
     })
 }
 
@@ -244,7 +270,7 @@ impl SyncManager {
             ArchivedOriginal {
                 subfolder: review.candidate.name,
                 path: review.holding_path,
-                bytes: review.candidate.bytes,
+                bytes: review.original_bytes,
                 present: false,
             },
             review.generation,
@@ -299,14 +325,14 @@ impl SyncManager {
         {
             return Err(archive_error("There is no archive waiting for recovery."));
         }
-        let pending = current_pending(&setup_archive_journal(&self.inner.state_dir, &mapping))?;
+        let journal = setup_archive_journal(&self.inner.state_dir, &mapping);
+        let pending = current_pending(&journal)?;
+        journal.update_later(&pending.original.subfolder, |data| data.restoring = false)?;
         queue(
             &self.inner,
             &mut guard,
             mapping,
-            FilterJob::Archive {
-                restore: pending.data.restoring,
-            },
+            FilterJob::Archive { restore: false },
         )
     }
 }
@@ -412,6 +438,66 @@ impl ArchiveRemote<'_> {
         }
         Ok(files)
     }
+
+    /// Read-only evidence for a catch-up that stopped between repairing local
+    /// names and reconciling the peer. Validate the projected namespace before
+    /// accepting the two inventories as versions of the same reviewed tree.
+    fn repair_hashes(
+        &self,
+        folder: &str,
+        projection: &ArchiveNameRepairs<'_>,
+    ) -> Result<BTreeMap<String, String>, ManagerError> {
+        let subtree = format!("{}/{folder}", self.data);
+        let entries = self
+            .request
+            .list_archive_inventory(&subtree, false, self.runner)
+            .map_err(|error| drive_error(error.into()))?;
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|entry| projection.path(format!("{folder}/{}", entry.path)))
+            .collect();
+        if let Some(finding) = sync_core::validate_names(&paths).into_iter().next() {
+            return Err(archive_error(finding.cause));
+        }
+        let mut hashes = BTreeMap::new();
+        for (entry, path) in entries.iter().zip(paths) {
+            if entry.is_dir {
+                self.object_id(&subtree, entry)?;
+            } else {
+                let file = self.file(&subtree, entry, path)?;
+                hashes.insert(file.path, file.sha256);
+            }
+        }
+        Ok(hashes)
+    }
+}
+
+fn projected_local_hashes(
+    migration: &Migration<'_>,
+    pending: &PendingLaterArchive,
+    generation: &GenerationRecord,
+    repairs: &[NameRename],
+) -> Result<BTreeMap<String, String>, ManagerError> {
+    let folder = &pending.original.subfolder;
+    let projection = ArchiveNameRepairs::for_folder(folder, repairs);
+    let cancelled = || migration.control.check().is_err();
+    let inputs = archive_inputs(
+        &pending.root,
+        folder,
+        &generation.config.effective_filters,
+        &cancelled,
+    )?;
+    let original = source_content_digests(&pending.root, &inputs.files, cancelled)
+        .map_err(|error| zip_error(folder, error))?;
+    let mut hashes = BTreeMap::new();
+    for (path, digest) in original {
+        if hashes.insert(projection.path(path), digest).is_some() {
+            return Err(archive_error(
+                "Name repairs would give two files the same archive path.",
+            ));
+        }
+    }
+    Ok(hashes)
 }
 
 fn require_fresh_drive(
@@ -837,10 +923,20 @@ fn stage_local_zip(
             "{path} is excluded, missing, or unsupported. It will stay in place. Sync and review the folder before archiving."
         )));
     }
-    let hashes = drive_files
+    let hashes: BTreeMap<_, _> = drive_files
         .iter()
         .map(|(path, file)| (path.clone(), file.sha256.clone()))
         .collect();
+    if pending
+        .data
+        .repair_proof
+        .as_ref()
+        .is_some_and(|proof| proof.hashes != hashes)
+    {
+        return Err(archive_error(format!(
+            "{folder} changed during name repair. Review it again before archiving."
+        )));
+    }
     {
         let mut guard = migration.inner.state.lock().unwrap();
         migration.check_cancelled()?;
@@ -869,9 +965,9 @@ fn stage_local_zip(
         &|| migration.control.check().is_err(),
         |out| {
             write_zip(&pending.root, &inputs.files, &mut *out, cancel_io)
-                .map_err(|_| changed(folder))?;
+                .map_err(|error| zip_error(folder, error))?;
             verify_zip_contents(&mut *out, &inputs.files, Some(&hashes), cancel_io)
-                .map_err(|_| changed(folder))?;
+                .map_err(|error| zip_error(folder, error))?;
             let after = archive_inputs(
                 &pending.root,
                 folder,
@@ -1018,7 +1114,13 @@ fn apply_archive(
             folder: folder.clone(),
             timestamp: migration.inner.clock.now_rfc3339(),
         });
-    if !restore && pending.data.next_generation.as_ref() == mapping.active_generation_id.as_ref() {
+    if !restore
+        && pending
+            .data
+            .next_generation
+            .as_ref()
+            .is_some_and(|next| mapping.active_generation_id.as_ref() == Some(next))
+    {
         journal.finish_later(&folder, true)?;
         return Ok(Some((folder, pending.data.original_files)));
     }
@@ -1027,9 +1129,15 @@ fn apply_archive(
             "The mapping changed since this archive started.",
         ));
     }
+    if restore && pending.data.recovery_id.is_none() {
+        // No move can start before the Recovery identity is durable.
+        migration.release(None, "Canceled the archive before moving any files.")?;
+        journal.finish_later(&folder, false)?;
+        return Ok(None);
+    }
     let drive = migration.open_drive(&mapping, &generation)?;
     let local_runner = ControlledProcessRunner {
-        runner: &RealProcessRunner,
+        runner: migration.inner.accounts.process_runner(),
         control: migration.control,
     };
     let local_request;
@@ -1058,7 +1166,11 @@ fn apply_archive(
             data: generation.config.path2.clone(),
         }
     };
-    let remote_version = require_fresh_drive(migration, drive.as_ref(), None)?;
+    let mut remote_version = if !restore && pending.data.move_run.is_none() {
+        require_fresh_drive(migration, drive.as_ref(), None)?
+    } else {
+        None
+    };
     if pending.data.zip_sha256.is_none() {
         let reviewed = local_review(
             migration.inner,
@@ -1075,21 +1187,66 @@ fn apply_archive(
             return Err(changed(&folder));
         }
         let catch_up = migration.prepare(&generation.id, RunPurpose::Bisync(RunMode::Normal))?;
-        let checked = migration.check_trees(
-            catch_up.plan.clone(),
-            &generation.filters_file_path,
-            drive.as_ref(),
-        );
+        let checked = (|| {
+            if let Some(proof) = &pending.data.repair_proof {
+                let projection = ArchiveNameRepairs::for_folder(&folder, &proof.renames);
+                if projected_local_hashes(migration, &pending, &generation, &proof.renames)?
+                    != proof.hashes
+                    || remote.repair_hashes(&folder, &projection)? != proof.hashes
+                {
+                    return Err(archive_error(
+                        "The reviewed files changed during name repair.",
+                    ));
+                }
+                // The durable projected hashes allow the former and repaired
+                // names during replay. The normal catch-up still has its guard.
+                return Ok(());
+            }
+            migration
+                .check_trees(
+                    catch_up.plan.clone(),
+                    &generation.filters_file_path,
+                    drive.as_ref(),
+                )
+                .map_err(|_| archive_error("This folder has changes. Sync it before archiving."))?;
+            if !reviewed.name_repairs.is_empty() {
+                let projection = ArchiveNameRepairs::for_folder(&folder, &reviewed.name_repairs);
+                let hashes = projected_local_hashes(
+                    migration,
+                    &pending,
+                    &generation,
+                    &reviewed.name_repairs,
+                )?;
+                if remote.repair_hashes(&folder, &projection)? != hashes {
+                    return Err(archive_error(
+                        "The reviewed files changed before name repair.",
+                    ));
+                }
+                let proof = ArchiveRepairProof {
+                    renames: reviewed.name_repairs,
+                    hashes,
+                };
+                journal.update_later(&folder, |data| data.repair_proof = Some(proof))?;
+                pending = current_pending(journal)?;
+            }
+            Ok(())
+        })();
         if let Err(error) = checked {
+            let cause = error.cause();
             complete_move_run(migration, catch_up.run, &Err(error))?;
-            return Err(archive_error(
-                "This folder has changes. Sync it before archiving.",
-            ));
+            return Err(archive_error(cause));
         }
         let plan = catch_up.plan.clone();
         migration.bisync(catch_up, "Sync before archiving", drive.as_ref())?;
         migration.check_trees(plan, &generation.filters_file_path, drive.as_ref())?;
-        require_fresh_drive(migration, drive.as_ref(), remote_version)?;
+        // Catch-up publishes the repairs. Verify the expected hashes, then
+        // require a stable Drive checkpoint through staging and the move.
+        let prior = if pending.data.repair_proof.is_some() {
+            None
+        } else {
+            remote_version
+        };
+        remote_version = require_fresh_drive(migration, drive.as_ref(), prior)?;
         stage_local_zip(migration, journal, &pending, &generation, &remote)?;
         require_fresh_drive(migration, drive.as_ref(), remote_version)?;
         pending = current_pending(journal)?;
@@ -1228,6 +1385,13 @@ fn apply_archive(
         let mut mapping = lookup_mapping(&guard.store, migration.mapping_id)?;
         mapping.active_generation_id = Some(next.id.clone());
         mapping.archived_originals_root = pending.data.chosen_root.clone();
+        mapping.state = apply_event(
+            mapping.state,
+            ObservedEvent::RecoveryCompleted {
+                next_readiness: sync_core::PostRecoveryReadiness::Ready,
+            },
+        )
+        .state;
         mapping.updated_at = migration.inner.clock.now_rfc3339();
         guard.store.resolve_recovery_and_update_mapping(
             &mapping,
@@ -1371,6 +1535,19 @@ pub(super) fn run(migration: &Migration<'_>, restore: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_zip_reports_write_errors_as_io_failures() {
+        for errno in [libc::ENOSPC, libc::EACCES] {
+            let io = io::Error::from_raw_os_error(errno);
+            let cause = io.to_string();
+            assert!(zip_error("Finished", io).cause().contains(&cause));
+        }
+        assert_eq!(
+            zip_error("Finished", io::Error::from(io::ErrorKind::InvalidData)).cause(),
+            changed("Finished").cause()
+        );
+    }
 
     #[test]
     fn recovery_replay_rejects_changed_bytes_and_restores_the_observed_revision() {

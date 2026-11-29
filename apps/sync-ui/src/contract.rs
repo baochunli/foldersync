@@ -480,6 +480,7 @@ pub struct MappingSnapshot {
     pub scheduling_enabled: bool,
     pub filter_migration_held: bool,
     pub archive_move_held: bool,
+    pub archive_move_cause: Option<String>,
     pub volume_issue: Option<String>,
     pub schedule_minutes: u32,
     pub next_check_label: String,
@@ -2058,6 +2059,7 @@ pub struct ArchiveSuggestions {
 pub struct ArchiveReviewDetails {
     pub candidate: ArchiveCandidate,
     pub holding_path: PathBuf,
+    pub name_repair_count: usize,
 }
 
 /// Immutable snapshot delivered from the manager (or demo source) to the UI.

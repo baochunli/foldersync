@@ -54,6 +54,8 @@ impl StoppedFirstSync {
 pub struct MappingStatusSnapshot {
     #[serde(default)]
     pub archive_move_held: bool,
+    #[serde(default)]
+    pub archive_move_cause: Option<String>,
     pub id: MappingId,
     pub display_name: String,
     pub account_id: AccountId,

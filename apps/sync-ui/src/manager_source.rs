@@ -929,6 +929,7 @@ fn manager_worker_main(
                                     view.review = Some(ArchiveReviewDetails {
                                         candidate: review.candidate.clone(),
                                         holding_path: review.holding_path.clone(),
+                                        name_repair_count: review.name_repairs.len(),
                                     });
                                     state.archive_review = Some(review);
                                 }
@@ -1723,6 +1724,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             reason_kind,
             ..
         } => {
+            state.recent_runs_dirty = true;
             if reason_kind == "archive_later" {
                 let name = activity_mapping_name(state, &mapping_id);
                 push_ui_event(
@@ -1732,7 +1734,6 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                 );
                 return true;
             }
-            state.recent_runs_dirty = true;
             if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id)
                 && state.wizard.filter_migration_progress.is_none()
                 && !state.wizard.first_sync_stopping
@@ -3743,7 +3744,11 @@ fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
             } else {
                 Some(false)
             };
-            let first_case = report.open_cases.first();
+            let archive_case = report
+                .open_cases
+                .iter()
+                .find(|view| view.case.reason_kind == "archive_later");
+            let first_case = archive_case.or_else(|| report.open_cases.first());
             let cause = first_case
                 .map(|c| c.case.cause.clone())
                 .unwrap_or_else(|| "Recovery review requested.".to_owned());
@@ -3754,7 +3759,7 @@ fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
                 .and_then(|c| c.case.run_id.clone())
                 .or_else(|| report.recent_runs.first().map(|r| r.id.clone()));
 
-            let recovery_copies = match latest_run_id.as_ref() {
+            let recovery_copies = match latest_run_id.as_ref().filter(|_| archive_case.is_none()) {
                 Some(rid) => match mgr.list_recovery_copies(rid) {
                     Ok(list) => list
                         .into_iter()
@@ -5548,6 +5553,7 @@ fn project_ui_snapshot(
             scheduling_enabled: m.scheduling_enabled,
             filter_migration_held: m.filter_migration_held,
             archive_move_held: m.archive_move_held,
+            archive_move_cause: m.archive_move_cause.clone(),
             volume_issue: (m.readiness == Readiness::VolumeUnavailable)
                 .then(|| m.status_text.trim_end_matches(" (paused)").to_owned()),
             schedule_minutes: (m.schedule_interval_secs / 60).max(1) as u32,
@@ -5865,20 +5871,37 @@ fn build_real_attention_items(
                     priority: AttentionPriority::Recovery,
                     mapping_id: Some(m.id.clone()),
                     mapping_name: Some(m.display_name.clone()),
-                    pill_label: "Recovery required".to_owned(),
+                    pill_label: if m.archive_move_held {
+                        "Archive needs review"
+                    } else {
+                        "Recovery required"
+                    }
+                    .to_owned(),
                     pill_tone: Tone::Err,
                     icon: IconKind::Octagon,
                     is_error_accent: true,
-                    title: format!("{} · recovery required", m.display_name),
-                    cause: match &m.modifier {
-                        StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| "The last sync could not safely continue.".to_owned()),
+                    title: if m.archive_move_held {
+                        format!("{} · archive needs review", m.display_name)
+                    } else {
+                        format!("{} · recovery required", m.display_name)
+                    },
+                    cause: m
+                        .archive_move_cause
+                        .clone()
+                        .or_else(|| match &m.modifier {
+                            StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "The last sync could not safely continue.".to_owned()),
                     what_did:
                         "Kept the sync state and recovery copies intact and held this mapping."
                             .to_owned(),
-                    next_step: "Choose Start recovery… to check the saved sync state.".to_owned(),
+                    next_step: if m.archive_move_held {
+                        "Open recovery to finish the archive or put the moved files back."
+                    } else {
+                        "Choose Start recovery… to check the saved sync state."
+                    }
+                    .to_owned(),
                     kind: AttentionKind::RecoveryRequired {
                         cause_kind: RecoveryCauseKind::Interrupted,
                     },

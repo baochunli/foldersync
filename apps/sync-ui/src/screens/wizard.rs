@@ -1996,9 +1996,15 @@ fn archive_choice(
 ) -> View {
     let p = Palette::current();
     let folder = name.to_owned();
-    let disabled_reason = item
-        .is_none()
-        .then_some("This folder has no files to archive after exclusions.");
+    let invalid_name = [name.to_owned(), format!("{name}.zip")]
+        .into_iter()
+        .any(|path| !sync_core::validate_names(&[path]).is_empty());
+    let disabled_reason = if invalid_name {
+        Some("Fix this folder’s name before archiving it.")
+    } else {
+        item.is_none()
+            .then_some("This folder has no files to archive after exclusions.")
+    };
     let mut label = view()
         .flex_1()
         .min_w(px(0.0))
