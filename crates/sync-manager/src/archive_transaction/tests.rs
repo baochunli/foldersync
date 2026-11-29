@@ -206,7 +206,6 @@ fn interrupted(f: &Fixture, moved: bool, published: bool) {
     let names = Names::new("old").unwrap();
     let mut partial = create_partial(&root, &names.partial).unwrap();
     partial.write_all(b"verified archive bytes").unwrap();
-    partial.sync_all().unwrap();
     let source = check_source(&root, "old").unwrap();
     let timestamp = ArchiveTimestamp {
         seconds: 1_600_000_000,
@@ -217,6 +216,7 @@ fn interrupted(f: &Fixture, moved: bool, published: bool) {
     partial
         .set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))
         .unwrap();
+    partial.sync_all().unwrap();
     f.journal
         .save(&Records::from([(
             "old".to_owned(),
@@ -264,6 +264,7 @@ fn restart_resolves_each_rename_boundary_and_keeps_owned_bytes() {
         assert!(!f.root.join("old").exists());
         assert!(!f.root.join("old.zip.foldersync-partial").exists());
         let metadata = fs::metadata(f.root.join("old.zip")).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o644);
         assert_eq!(
             (metadata.mtime(), metadata.mtime_nsec()),
             (1_600_000_000, 123_456_000)
@@ -289,6 +290,25 @@ fn restart_resolves_each_rename_boundary_and_keeps_owned_bytes() {
         assert_eq!(records.len(), 1);
         assert!(!records[0].present);
     }
+}
+
+#[test]
+fn restart_sets_permissions_even_without_a_recorded_date() {
+    let f = Fixture::new();
+    interrupted(&f, true, true);
+    let mut records = f.journal.load().unwrap();
+    records.get_mut("old").unwrap().timestamp = None;
+    f.journal.save(&records).unwrap();
+
+    f.journal.recover(&f.root).unwrap();
+
+    let metadata = fs::metadata(f.root.join("old.zip")).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o644);
+    assert_eq!(
+        (metadata.mtime(), metadata.mtime_nsec()),
+        (1_600_000_000, 123_456_000)
+    );
+    assert!(!f.journal.has_pending().unwrap());
 }
 
 #[test]
@@ -362,11 +382,14 @@ fn archive_date_uses_folder_then_newest_file_when_unreadable() {
     );
     f.journal
         .archive(&f.root, &f.holding, "old", 50, &|| false, |out| {
+            assert_eq!(out.metadata().unwrap().mode() & 0o7777, 0o600);
             out.write_all(b"verified archive bytes").unwrap();
+            assert_eq!(out.metadata().unwrap().mode() & 0o7777, 0o600);
             Ok((8, Some(fallback)))
         })
         .unwrap();
     let zip = fs::metadata(f.root.join("old.zip")).unwrap();
+    assert_eq!(zip.mode() & 0o7777, 0o644);
     assert_eq!(zip.modified().unwrap(), expected);
     assert_eq!(zip.accessed().unwrap(), expected);
     #[cfg(target_os = "macos")]

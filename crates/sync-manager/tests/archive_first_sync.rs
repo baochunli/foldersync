@@ -10,14 +10,14 @@ use std::{
 };
 
 use rclone_adapter::{
-    InitPreference, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, pinned_binary_path,
+    InitPreference, ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
+    RunHandle, SpawnOptions, pinned_binary_path,
 };
 use sync_core::{LocalBinding, MappingId, Readiness};
 use sync_manager::{
     AddMappingCommand, ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveState,
     FakeBisyncLauncher, InitializeCommand, ManagerConfig, ManagerEvent, MountedVolume,
-    OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe,
+    OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe, WizardInventoryCache,
 };
 use tempfile::TempDir;
 
@@ -240,6 +240,32 @@ fn selected() -> ArchiveChoices {
 
 fn archive_choices(folder: &str, origin: ArchiveChoiceOrigin) -> ArchiveChoices {
     ArchiveChoices::from([(folder.to_owned(), ArchiveChoice::new(origin))])
+}
+
+#[test]
+fn declined_archives_allow_download_first_sync_setup() {
+    let fixture = Fixture::new();
+    fs::write(fixture.cloud.join("remote.txt"), b"download me").unwrap();
+    let manager = fixture.manager("state");
+    let command = fixture.command(&fixture.local, "one");
+    let declined = archive_choices("Finished", ArchiveChoiceOrigin::Declined);
+
+    let added = manager
+        .add_mapping_with_archives(command.clone(), declined.clone())
+        .unwrap();
+    assert!(added.snapshot.archives.is_empty());
+
+    let prepared = manager
+        .prepare_first_sync_mapping(
+            command,
+            declined,
+            &ProcessControl::default(),
+            &mut WizardInventoryCache::default(),
+        )
+        .unwrap();
+    let committed = manager.commit_prepared_first_sync(prepared).unwrap();
+    assert!(committed.snapshot.archives.is_empty());
+    manager.shutdown().unwrap();
 }
 
 #[test]
