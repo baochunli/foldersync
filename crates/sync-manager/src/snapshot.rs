@@ -216,6 +216,9 @@ pub enum ManagerEvent {
         outcome: String,
         timestamp: String,
     },
+    NameRenamesRecorded {
+        mapping_id: MappingId,
+    },
     RecoveryOpened {
         mapping_id: MappingId,
         case_id: String,

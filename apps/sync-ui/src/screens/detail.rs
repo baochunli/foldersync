@@ -24,6 +24,7 @@ use crate::theme::{
 
 /// Renders the Mapping detail view for `mapping_id`.
 pub fn detail_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoElement {
+    let expanded_name_changes = signal(None::<String>);
     dynamic(move || {
         let snap = ctrl.snapshot.get();
         let Some(m) = snap.mapping(&mapping_id).cloned() else {
@@ -37,11 +38,16 @@ pub fn detail_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEleme
                 .child(page_title("Mapping not found"))
                 .into_element();
         };
-        render_detail(ctrl.clone(), &snap, &m).into_element()
+        render_detail(ctrl.clone(), &snap, &m, expanded_name_changes).into_element()
     })
 }
 
-fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) -> View {
+fn render_detail(
+    ctrl: AppController,
+    snap: &UiSnapshot,
+    m: &MappingSnapshot,
+    expanded_name_changes: Signal<Option<String>>,
+) -> View {
     let p = Palette::current();
     let pres = m.presented_status(snap.active_run.as_ref(), snap.scheduling_paused);
 
@@ -909,7 +915,11 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
         }
         content = content.child(original_card);
     }
-    content.child(recent_runs_card).child(
+    content = content.child(recent_runs_card);
+    if let Some(changes) = render_name_rename_history(m, expanded_name_changes) {
+        content = content.child(changes);
+    }
+    content.child(
         view()
             .flex_row()
             .gap(px(14.0))
@@ -917,6 +927,65 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
             .child(schedule_card)
             .child(recovery_card),
     )
+}
+
+fn render_name_rename_history(
+    mapping: &MappingSnapshot,
+    expanded_batch: Signal<Option<String>>,
+) -> Option<View> {
+    let p = Palette::current();
+    let mut history = card()
+        .test_id("detail-name-renames")
+        .child(card_title("Name changes on this Mac"));
+    let batches = match &mapping.name_rename_history {
+        Ok(batches) if batches.is_empty() => return None,
+        Ok(batches) => batches,
+        Err(problem) => {
+            return Some(history.child(
+                text(format!("Could not load name changes. {problem}")).text_color(p.attn),
+            ));
+        }
+    };
+    let expanded_id = expanded_batch.get();
+    for batch in batches.iter() {
+        let expanded = expanded_id.as_ref() == Some(&batch.id);
+        let id = batch.id.clone();
+        let test_id = format!("detail-name-renames-toggle-{id}");
+        let mut details = view()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .items_start()
+            .gap(px(5.0))
+            .child(text(batch.summary()).w_full().text_color(p.fg))
+            .child(
+                link_button(
+                    if expanded {
+                        "Hide details"
+                    } else {
+                        "Show details"
+                    },
+                    S_SMALL,
+                    move || {
+                        expanded_batch.set((!expanded).then(|| id.clone()));
+                    },
+                )
+                .role(AccessibilityRole::Button)
+                .test_id(&test_id),
+            );
+        if expanded {
+            let mut changes = view().w_full().min_w(px(0.0)).flex_col().selectable(true);
+            for rename in &batch.renamed {
+                changes = changes.child(mono_text(rename.label(), S_SMALL, p.fg).w_full());
+            }
+            for problem in &batch.failures {
+                changes = changes.child(text(problem.clone()).w_full().text_color(p.attn));
+            }
+            details = details.child(changes);
+        }
+        history = history.child(details);
+    }
+    Some(history)
 }
 
 fn policy_bullet(line: &str) -> View {

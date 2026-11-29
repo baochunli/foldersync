@@ -516,6 +516,77 @@ fn cli_init_failure_exits_nonzero_without_printing_initialized() {
 }
 
 #[test]
+fn cli_init_run_verification_failure_keeps_initialization_prefix() {
+    if pinned_binary_path().is_none() {
+        eprintln!("Skipping: pinned rclone is absent; run scripts/fetch-rclone.sh");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let local = tmp.path().join("local");
+    let remote = tmp.path().join("remote");
+    let recovery = tmp.path().join("recovery");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    fs::write(local.join("Meeting 10:30.txt"), b"fixture").unwrap();
+    let cli = || {
+        let mut command = cli_cmd(tmp.path());
+        command.arg("--state-dir").arg(&state);
+        command
+    };
+    let added = cli()
+        .args(["add-mapping", "--id", "docs", "--local-dir"])
+        .arg(&local)
+        .arg("--remote-dir")
+        .arg(&remote)
+        .arg("--recovery-dir")
+        .arg(&recovery)
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    // Leave the completed run in SQLite with an outcome that fails CLI verification.
+    let trigger = "CREATE TRIGGER fail_init_verification AFTER UPDATE OF status ON runs \
+        WHEN NEW.status = 'completed' BEGIN UPDATE runs SET outcome_kind = 'unknown_failure' \
+        WHERE id = NEW.id; END;";
+    let ready = match Command::new("sqlite3")
+        .arg(state.join("state.sqlite"))
+        .arg(trigger)
+        .output()
+    {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping: sqlite3 is absent");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    assert!(
+        ready.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+
+    let init = cli().args(["init", "docs"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&init.stdout);
+    let stderr = String::from_utf8_lossy(&init.stderr);
+    assert_eq!(init.status.code(), Some(1), "{stderr}");
+    assert!(
+        stdout.contains("Meeting 10:30.txt → Meeting 10-30.txt"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Initialized"), "{stdout}");
+    assert!(
+        stderr.starts_with("Error: Initialization for `docs` failed: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("did not succeed"), "{stderr}");
+}
+
+#[test]
 fn cli_add_mapping_without_remote_recovery_dir_uses_sibling_and_succeeds() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");

@@ -788,30 +788,30 @@ fn h11_retryable_failure_does_not_claim_will_retry_when_scheduling_disabled() {
     mgr.shutdown().unwrap();
 }
 
-// HIGH #12: Onboarding preserves literal backslashes for core name validation,
+// HIGH #12: Onboarding keeps literal backslashes visible to name validation,
 // rejects special files (FIFO), and honors explicit exclusions for symlinks.
 #[test]
-fn h12_onboarding_rejects_backslash_and_fifo_and_honors_symlink_exclusions() {
+fn h12_onboarding_repairs_backslash_rejects_fifo_and_honors_symlink_exclusions() {
     // A: Literal backslash in Unix filename must be caught by sync_core::validate_names.
     {
         let fx = Fx::new();
         fs::write(fx.local_dir.join(r"bad\name.txt"), b"x").unwrap();
+        let launcher = Arc::new(FakeBisyncLauncher::new());
+        launcher.push_script(FakeLaunchScript::default());
         let mut cfg = ManagerConfig::with_state_dir(&fx.state_dir);
-        cfg.launcher = Arc::new(FakeBisyncLauncher::new());
+        cfg.launcher = launcher;
         let mgr = SyncManager::open(cfg).unwrap();
         mgr.register_local_fixture_account("local-1", "Local Fixture")
             .unwrap();
         mgr.add_mapping(fx.cmd()).unwrap();
-        let err = mgr
-            .initialize(InitializeCommand {
-                mapping_id: MappingId::new("research"),
-                expected_direction: None,
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, ManagerError::PreflightRejected { .. }),
-            "backslash filename must be rejected, got {err:?}"
-        );
+        mgr.initialize(InitializeCommand {
+            mapping_id: MappingId::new("research"),
+            expected_direction: None,
+        })
+        .unwrap();
+        mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+        assert!(!fx.local_dir.join(r"bad\name.txt").exists());
+        assert_eq!(fs::read(fx.local_dir.join("bad-name.txt")).unwrap(), b"x");
         mgr.shutdown().unwrap();
     }
 

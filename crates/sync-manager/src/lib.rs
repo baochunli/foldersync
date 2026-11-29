@@ -12,6 +12,7 @@ pub mod finder;
 pub mod init;
 pub mod launcher;
 pub mod manager;
+mod name_transaction;
 pub mod platform;
 mod scheduler;
 pub mod secrets;
@@ -53,6 +54,7 @@ pub use manager::{
     RecoveryCopyEntry, RecoveryCopySide, RecoveryReport, RemoteEndpoint, SyncManager,
     WizardInventoryCache,
 };
+pub use name_transaction::{NameRename, NameRenameBatch};
 pub use platform::{
     FakeProcessInspector, LiveProcessInfo, MountedVolume, OsProcessInspector, OsVolumeProbe,
     ProcessInspector, ProcessProbeResult, StateLock, VolumeProbe, resolve_state_dir,

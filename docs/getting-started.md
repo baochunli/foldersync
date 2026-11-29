@@ -131,6 +131,12 @@ them to Git.
    or Return. While FolderSync checks a step, it shows what it is checking and
    pauses step navigation. **Check again** refreshes both folder listings.
 
+   If an included name on this Mac contains reserved punctuation or a control
+   character, **Choose what to include** and **Review** preview its replacement.
+   Choose **Show all names** to see every change. `Meeting 10:30.docx` becomes
+   `Meeting 10-30.docx`, or `Meeting 10-30 (2).docx` if that name is taken.
+   If a name is flagged on Drive, rename the item in Google Drive and check again.
+
    Before a first upload to an empty Drive folder, you can choose **Upload as
    one archive** beside any included top-level subfolder with files. Suggested
    folders start checked. **Tick all** selects all available archives.
@@ -154,6 +160,11 @@ them to Git.
    mapping automatically after it verifies the first sync. The default
    deletion limit stops a run that would delete more than 10% of tracked
    files. Check both folders and your backup if a run stops.
+
+   FolderSync applies the previewed local name changes when you start first
+   sync. Find the old and new names in Mapping Detail under **Name changes on
+   this Mac**. To undo a change, rename the item by hand. FolderSync can change
+   the name again during the next sync.
 7. In macOS **System Settings → General → Login Items & Extensions**, scroll
    to **Extensions** and turn on FolderSync's Finder extension. Recent macOS
    versions list it under **File Providers** as **FolderSync**, not under

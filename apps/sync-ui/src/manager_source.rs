@@ -38,10 +38,10 @@ use sync_manager::{
     CollectionCandidate, CommandOutcome, ControlledShutdownOutcome, DarwinFinderNotifier,
     DriveAuthorization, FilterChangePreview, FilterMigrationPhase, FinderActionDispatch,
     FinderNotifier, FolderSizeSnapshot, FolderSizeStatus, ImportAccountRequest, InitializeCommand,
-    ManagerConfig, ManagerError, ManagerEvent, MappingStatusSnapshot, NoopFinderNotifier,
-    OperationCanceller, OperationHandle, PreflightPhase, PreparedDraft, PreparedFirstSync,
-    RecoveryCopySide, RunRecord, SecretString, SideClassification, SkippedCollection,
-    StatusSnapshot, SyncManager, ValidatedFinderAction, WizardInventoryCache,
+    ManagerConfig, ManagerError, ManagerEvent, MappingStatusSnapshot, NameRenameBatch,
+    NoopFinderNotifier, OperationCanceller, OperationHandle, PreflightPhase, PreparedDraft,
+    PreparedFirstSync, RecoveryCopySide, RunRecord, SecretString, SideClassification,
+    SkippedCollection, StatusSnapshot, SyncManager, ValidatedFinderAction, WizardInventoryCache,
     detect_volume_identity, inspect_local_endpoint_detailed,
 };
 
@@ -661,6 +661,7 @@ struct WorkerState {
     local_account_parents: BTreeMap<AccountId, PathBuf>,
     recent_runs_cache: BTreeMap<MappingId, Vec<RunRecordSnapshot>>,
     recent_runs_dirty: bool,
+    name_rename_history: BTreeMap<MappingId, Result<Arc<[NameRenameBatch]>, String>>,
     live_progress: Option<LiveRunProgress>,
     first_sync_started_at: Option<Instant>,
     filter_preview: Option<FilterChangePreview>,
@@ -736,6 +737,7 @@ fn manager_worker_main(
         local_account_parents: BTreeMap::new(),
         recent_runs_cache: BTreeMap::new(),
         recent_runs_dirty: true,
+        name_rename_history: BTreeMap::new(),
         live_progress: None,
         first_sync_started_at: None,
         filter_preview: None,
@@ -1392,6 +1394,10 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     ScreenRoute::RunInspection { mapping_id, run_id },
                 )),
             );
+            true
+        }
+        ManagerEvent::NameRenamesRecorded { mapping_id, .. } => {
+            state.name_rename_history.remove(&mapping_id);
             true
         }
         ManagerEvent::RecoveryOpened {
@@ -2665,6 +2671,11 @@ fn project_filter_review(preview: &FilterChangePreview, free_bytes: Option<u64>)
         }
     }
     FilterReview {
+        name_renames: preflight
+            .local_inventory
+            .as_ref()
+            .map(|inventory| inventory.name_renames.clone())
+            .unwrap_or_default(),
         added: preview.added_exclusions().to_vec(),
         removed: preview.removed_exclusions().to_vec(),
         checks,
@@ -2849,7 +2860,7 @@ fn wizard_review_fingerprint(wizard: &WizardDraft) -> String {
         .map(|n| n.name.as_str())
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         wizard.selected_account,
         wizard.selected_folder,
         wizard.remote_folder_path.as_deref().unwrap_or(""),
@@ -2869,6 +2880,7 @@ fn wizard_review_fingerprint(wizard: &WizardDraft) -> String {
             &wizard.checked_archives
         ),
         wizard.archive_holding_folder,
+        wizard.name_renames,
     )
 }
 
@@ -4419,6 +4431,9 @@ fn recompute_inventory_with_archives(
     }
     wizard.found_symlinks = symlinks;
     wizard.found_name_issues = name_issues;
+    wizard.name_renames = local_ok
+        .map(|inventory| inventory.name_renames.clone())
+        .unwrap_or_default();
 
     // Derive ReviewScenario strictly from verified inventories (never from unread sides).
     let local_has = local_ok.is_some_and(|i| i.classification == SideClassification::HasData);
@@ -4579,6 +4594,15 @@ fn project_ui_snapshot(
             .get(&m.id)
             .cloned()
             .unwrap_or_default();
+        let name_rename_history = state
+            .name_rename_history
+            .entry(m.id.clone())
+            .or_insert_with(|| {
+                mgr.name_rename_history(&m.id)
+                    .map(Arc::from)
+                    .map_err(manager_error_text)
+            })
+            .clone();
 
         let (gen_num, engine_opts) = m
             .active_generation_id
@@ -4794,6 +4818,7 @@ fn project_ui_snapshot(
             cloud_recovery_path: m.cloud_recovery_path.clone(),
             found_symlinks: Vec::new(),
             recent_runs,
+            name_rename_history,
             generation: gen_num,
             fingerprint: m
                 .active_generation_fingerprint
@@ -5268,6 +5293,7 @@ fn default_real_wizard() -> WizardDraft {
         marker_reused: false,
         found_symlinks: Vec::new(),
         found_name_issues: Vec::new(),
+        name_renames: Vec::new(),
         blocked_populated_pair: None,
         no_other_sync_confirmed: false,
         reviewed_fingerprint: None,
