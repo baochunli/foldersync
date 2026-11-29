@@ -483,7 +483,12 @@ pub struct MappingSnapshot {
     pub total_size_label: String,
     pub excluded_subfolders: Vec<(String, String)>,
     pub custom_exclusions: Vec<String>,
+    pub archived_originals_root: Option<PathBuf>,
     pub local_recovery_path: String,
+    pub local_recovery_volume: Option<RecoveryVolume>,
+    pub recovery_change_blocker: Option<String>,
+    pub recovery_change_error: Option<String>,
+    pub previous_local_recovery_paths: Vec<String>,
     pub local_recovery_size_label: String,
     pub cloud_recovery_path: String,
     pub found_symlinks: Vec<String>,
@@ -494,6 +499,12 @@ pub struct MappingSnapshot {
     pub engine_options: Vec<String>,
     /// True for extra demo rows in the §6 state showcase section (keeps §2 volume counts intact).
     pub is_variant_showcase: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryVolume {
+    pub identity: VolumeIdentity,
+    pub display_name: String,
 }
 
 /// Presented status triad derived from `MappingSnapshot` per spec §6 precedence.
@@ -536,6 +547,21 @@ impl StatusLink {
 }
 
 impl MappingSnapshot {
+    pub(crate) fn recovery_change_blocker(&self) -> Option<&str> {
+        self.recovery_change_blocker.as_deref().or(
+            match (self.state.execution, self.state.readiness()) {
+                (Execution::Idle, Readiness::RecoveryRequired) => {
+                    Some("Resolve the recovery hold before changing the recovery folder.")
+                }
+                (Execution::Idle, Readiness::Unconfigured | Readiness::NeedsInitialization) => {
+                    Some("Finish first sync before changing the recovery folder.")
+                }
+                (Execution::Idle, _) => None,
+                _ => Some("Wait for the current sync to finish."),
+            },
+        )
+    }
+
     fn volume_hold(&self) -> (String, VolumeHold) {
         match self.volume_issue.as_deref() {
             Some(issue) if issue.starts_with("A different disk named ") => {
@@ -1471,6 +1497,7 @@ pub struct WizardDraft {
     pub location_check_pending: bool,
     pub(crate) transition_check: Option<WizardCheck>,
     pub volume_name: String,
+    pub volume_identity: Option<VolumeIdentity>,
     pub volume_kind: VolumeKind,
     pub volume_fs: String,
     pub volume_free_gb: u64,
@@ -1481,6 +1508,7 @@ pub struct WizardDraft {
     pub archive_choices: ArchiveChoices,
     pub checked_archives: ArchiveChoices,
     pub archive_holding_folder: Option<PathBuf>,
+    pub archived_originals_root: Option<PathBuf>,
     pub archive_errors: Vec<String>,
     pub custom_patterns: Vec<String>,
     pub(crate) suggest_exclusions: bool,
@@ -1488,6 +1516,7 @@ pub struct WizardDraft {
     pub(crate) suggested_folders: BTreeMap<&'static str, SuggestedFolderInventory>,
     pub show_default_exclusions: bool,
     pub local_recovery_path: String,
+    pub local_recovery_volume: Option<RecoveryVolume>,
     pub cloud_recovery_path: String,
     pub recovery_checks: Vec<LocationCheck>,
     pub review_scenario: ReviewScenario,
@@ -1580,6 +1609,11 @@ impl WizardDraft {
             .filter(|item| self.archive_origin(item) != ArchiveChoiceOrigin::Declined)
     }
 
+    pub(crate) fn selected_archived_originals_root(&self) -> Option<PathBuf> {
+        self.selected_archives().next()?;
+        self.archived_originals_root.clone()
+    }
+
     pub(crate) fn selected_archive_choices(&self) -> ArchiveChoices {
         self.selected_archives()
             .map(|item| {
@@ -1648,6 +1682,7 @@ impl WizardDraft {
         self.archive_choices.clear();
         self.checked_archives.clear();
         self.archive_holding_folder = None;
+        self.archived_originals_root = None;
         self.archive_errors.clear();
     }
 
@@ -2102,6 +2137,12 @@ pub enum UiCommand {
     ResumeDraft(MappingId),
     FinishSetup(MappingId),
     ChangeSubfolders(MappingId),
+    ChangeLocalRecoveryFolder {
+        mapping_id: MappingId,
+        path: String,
+    },
+    DismissRecoveryChangeError(MappingId),
+    RefreshArchivedOriginals(MappingId),
     PreviewFilterChange,
     ApplyFilterChange,
     AddSuggestedExclusions,
@@ -2160,6 +2201,7 @@ pub enum UiCommand {
     },
     WizardSetAllSuggestions(bool),
     WizardSetLocalRecoveryPath(String),
+    WizardSetArchivedOriginalsRoot(String),
     WizardSetReviewScenario(ReviewScenario),
     WizardSetNoOtherSyncConfirmed(bool),
     WizardSaveDraft,

@@ -17,9 +17,9 @@ use sync_manager::{
 
 use crate::contract::{
     AccountStatus, ArchiveBulkAction, FilterMigrationProgress, FolderSize, IconKind,
-    ReviewScenario, ScreenRoute, Tone, UiCommand, UiSnapshot, WizardDraft, WizardStep,
-    archive_percent, archive_progress_label, format_bytes, format_count, format_duration,
-    parse_wizard_patterns,
+    RecoveryVolume, ReviewScenario, ScreenRoute, Tone, UiCommand, UiSnapshot, WizardDraft,
+    WizardStep, archive_percent, archive_progress_label, format_bytes, format_count,
+    format_duration, parse_wizard_patterns,
 };
 use crate::screens::AppController;
 use crate::theme::{
@@ -1660,7 +1660,14 @@ fn render_step_subfolders(
                         .text_size(px(S_SMALL))
                         .text_color(p.muted),
                 )
-                .child(controls),
+                .child(controls)
+                .when(count > 0, |summary| {
+                    summary.child(archive_destination_row(
+                        ctrl.clone(),
+                        draft,
+                        "wizard-subfolders-change-archived-originals",
+                    ))
+                }),
         );
     }
 
@@ -2073,14 +2080,15 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
             &chk.message,
         ));
     }
-    rec_checks = rec_checks.child(check_row(
-        IconKind::Alert,
-        p.attn,
-        &format!(
-            "The local recovery folder is on {}. If that drive fails, its recovery copies are lost too. Keep a separate backup of files you can't replace.",
-            draft.volume_name
-        ),
-    ));
+    if let (Some(synced_volume), Some(recovery_volume)) =
+        (&draft.volume_identity, &draft.local_recovery_volume)
+    {
+        rec_checks = rec_checks.child(recovery_drive_row(
+            synced_volume,
+            &draft.volume_name,
+            recovery_volume,
+        ));
+    }
 
     card()
         .child(
@@ -2103,21 +2111,11 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
                     None,
                     None,
                     move || {
-                        let c = c_change.clone();
-                        let answer = pick_paths(
-                            OpenDialog::folders()
-                                .title("Choose local recovery folder")
-                                .button_label("Choose"),
+                        choose_folder(
+                            c_change.clone(),
+                            "Choose local recovery folder",
+                            UiCommand::WizardSetLocalRecoveryPath,
                         );
-                        spawn(async move {
-                            if let Ok(Some(paths)) = answer.await
-                                && let Some(first) = paths.first()
-                            {
-                                c.send(UiCommand::WizardSetLocalRecoveryPath(
-                                    first.to_string_lossy().into_owned(),
-                                ));
-                            }
-                        });
                     },
                 )),
         )
@@ -2135,6 +2133,93 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
                 .child(mono_text(draft.cloud_recovery_path.clone(), S_SMALL, p.fg)),
         )
         .child(rec_checks)
+}
+
+pub(super) fn choose_folder(
+    ctrl: AppController,
+    title: &'static str,
+    command: impl FnOnce(String) -> UiCommand + 'static,
+) {
+    let answer = pick_paths(OpenDialog::folders().title(title).button_label("Choose"));
+    spawn(async move {
+        if let Ok(Some(paths)) = answer.await
+            && let Some(first) = paths.first()
+        {
+            ctrl.send(command(first.to_string_lossy().into_owned()));
+        }
+    });
+}
+
+fn archive_destination_row(ctrl: AppController, draft: &WizardDraft, id: &'static str) -> View {
+    let p = Palette::current();
+    let mut row = view().flex_col().gap(px(4.0));
+    if let Some(path) = &draft.archive_holding_folder {
+        row = row.child(
+            text(format!("Originals move to: {}", path.display()))
+                .text_size(px(S_SMALL))
+                .text_color(p.fg),
+        );
+    }
+    for error in &draft.archive_errors {
+        row = row.child(check_row(IconKind::Octagon, p.err, error));
+    }
+    if draft.archive_holding_folder.is_none()
+        && draft.archive_errors.is_empty()
+        && draft.transition_check.is_none()
+    {
+        row = row.child(check_row(
+            IconKind::Octagon,
+            p.err,
+            "Could not check where the original folders will be kept.",
+        ));
+    }
+    row.child(
+        view().items_start().child(
+            app_button(
+                "Change…",
+                BtnKind::Default,
+                true,
+                draft.transition_check.is_some(),
+                None,
+                None,
+                move || {
+                    choose_folder(
+                        ctrl.clone(),
+                        "Choose archived originals folder",
+                        UiCommand::WizardSetArchivedOriginalsRoot,
+                    )
+                },
+            )
+            .test_id(id)
+            .accessibility_label("Change archived originals folder"),
+        ),
+    )
+}
+
+pub(super) fn recovery_drive_row(
+    synced_volume: &sync_core::VolumeIdentity,
+    synced_name: &str,
+    recovery: &RecoveryVolume,
+) -> View {
+    let p = Palette::current();
+    let recovery_name = &recovery.display_name;
+    if recovery.identity == *synced_volume {
+        check_row(
+            IconKind::Alert,
+            p.attn,
+            &format!(
+                "The local recovery folder is on {recovery_name}. If that drive fails, its recovery copies are lost too. Keep a separate backup of files you can't replace."
+            ),
+        )
+    } else {
+        check_row(
+            IconKind::Check,
+            p.ok,
+            &format!(
+                "The local recovery folder is on {recovery_name}, a different drive from {synced_name}."
+            ),
+        )
+    }
 }
 
 fn format_bytes_short(bytes: u64) -> String {
@@ -2536,22 +2621,10 @@ fn render_step_review(
             archives = archives.child(text(format!("{}.zip{choice}", item.name)).text_color(p.fg));
         }
         archives = archives.child(text(archive_file_summary(files, bytes)).text_color(p.fg));
-        if let Some(holding) = &draft.archive_holding_folder {
-            archives = archives.child(text(format!(
-                "Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip. The original folder is moved to {}; delete it there when you no longer need it.",
-                holding.display()
-            )).text_color(p.muted));
-        }
-        for error in &draft.archive_errors {
-            archives = archives.child(check_row(IconKind::Octagon, p.err, error));
-        }
-        if draft.archive_holding_folder.is_none() && draft.archive_errors.is_empty() {
-            archives = archives.child(check_row(
-                IconKind::Octagon,
-                p.err,
-                "Could not check where the original folders will be kept.",
-            ));
-        }
+        archives = archives.child(text(
+            "Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip. After first sync, you can move or delete the originals in Finder."
+        ).text_color(p.muted))
+            .child(archive_destination_row(ctrl.clone(), draft, "wizard-review-change-archived-originals"));
         root = root.child(archives);
     }
     root = root.child(details);
@@ -3302,6 +3375,64 @@ fn bullet(line: &str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn RecoveryDriveFixture() -> impl IntoElement {
+        let demo = std::rc::Rc::new(crate::demo::DemoSource::default());
+        demo.dispatch(UiCommand::WizardSetLocalPath(
+            "/Volumes/WorkSSD/Projects".to_owned(),
+        ));
+        demo.dispatch(UiCommand::WizardSetStep(WizardStep::Recovery));
+        let ctrl = AppController::new_demo(demo);
+        let change_recovery = |label, path: &str| {
+            let ctrl = ctrl.clone();
+            let path = path.to_owned();
+            button()
+                .on_press(move || {
+                    ctrl.send(UiCommand::WizardSetLocalRecoveryPath(path.clone()));
+                })
+                .child(text(label))
+        };
+        view()
+            .child(change_recovery(
+                "Choose internal test folder",
+                "/Fixture/Recovery",
+            ))
+            .child(change_recovery(
+                "Choose disconnected test folder",
+                "/Volumes/PhotoSSD/Recovery",
+            ))
+            .child(wizard_view(ctrl))
+    }
+
+    #[test]
+    fn wizard_recovery_drive_updates_after_change_and_recheck() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<RecoveryDriveFixture>())).unwrap();
+        app.first_render().unwrap();
+        let warning = "If that drive fails, its recovery copies are lost too.";
+        let success =
+            "The local recovery folder is on Internal SSD, a different drive from WorkSSD.";
+        let content = |app: &Headless| app.screen().texts().join("\n");
+
+        assert!(content(&app).contains(&format!(
+            "The local recovery folder is on WorkSSD. {warning}"
+        )));
+        app.press("text:Choose internal test folder").unwrap();
+        assert!(content(&app).contains(success));
+        app.press("id:wizard-check-again").unwrap();
+        assert!(content(&app).contains(success));
+        assert!(!content(&app).contains(warning));
+
+        app.press("text:Choose disconnected test folder").unwrap();
+        app.press("id:wizard-check-again").unwrap();
+        assert!(content(&app).contains("Local recovery folder must be on a connected volume."));
+        assert!(!content(&app).contains("The local recovery folder is on"));
+    }
 
     #[component]
     fn SubfolderLayoutFixture() -> impl IntoElement {

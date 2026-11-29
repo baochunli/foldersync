@@ -47,7 +47,7 @@ pub struct SubfolderInventory {
 }
 
 pub use crate::platform::{DiskSpaceInfo, disk_space_for_path};
-use crate::platform::{OsVolumeProbe, VolumeProbe};
+use crate::platform::{MountedVolume, OsVolumeProbe, VolumeProbe};
 
 /// Volume information and mount-relative location of an existing mapping folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,8 +96,7 @@ pub(crate) fn detect_volume_with(
             next_step: "Choose a directory without symbolic links.".to_owned(),
         });
     }
-    let canonical = fs::canonicalize(path).map_err(inspect_error)?;
-    let volume = probe.probe(&canonical).map_err(inspect_error)?;
+    let (canonical, volume) = probe_volume_directory(probe, path).map_err(inspect_error)?;
     let mount_path = volume.binding_mount(&canonical).to_path_buf();
     let relative_dir = canonical
         .strip_prefix(&mount_path)
@@ -113,6 +112,72 @@ pub(crate) fn detect_volume_with(
         filesystem: volume.filesystem,
         space: volume.space,
     })
+}
+
+/// Identifies the volume where a recovery directory exists or can be created.
+pub fn detect_recovery_volume_identity(path: &Path) -> Result<MountedVolume, ManagerError> {
+    detect_recovery_volume_with(&OsVolumeProbe, path)
+}
+
+pub(crate) fn detect_recovery_volume_with(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+) -> Result<MountedVolume, ManagerError> {
+    detect_directory_volume_with(probe, path, "local recovery folder")
+}
+
+pub(crate) fn detect_directory_volume_with(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+    description: &str,
+) -> Result<MountedVolume, ManagerError> {
+    let unavailable = |reason: &str| ManagerError::PreflightRejected {
+        cause: format!("Can't check {description} `{}`: {reason}", path.display()),
+        next_step: "Choose a folder on a connected, accessible volume.".to_owned(),
+    };
+    if path.as_os_str().is_empty() {
+        return Err(unavailable("choose a folder."));
+    }
+    let absolute = std::path::absolute(path).map_err(|err| unavailable(&err.to_string()))?;
+    let volumes = Path::new("/Volumes");
+    let expected_mount = absolute
+        .strip_prefix(volumes)
+        .ok()
+        .and_then(|tail| tail.components().next())
+        .map(|name| volumes.join(name));
+
+    for ancestor in absolute
+        .ancestors()
+        .take_while(|ancestor| *ancestor != volumes)
+    {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() => {
+                let (_, volume) = probe_volume_directory(probe, ancestor)
+                    .map_err(|err| unavailable(&err.to_string()))?;
+                if expected_mount.is_some_and(|mount| !volume.mount_path.starts_with(mount)) {
+                    break;
+                }
+                return Ok(volume);
+            }
+            Ok(_) => {
+                return Err(unavailable(
+                    "choose an ordinary directory without symbolic links.",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(unavailable(&err.to_string())),
+        }
+    }
+    Err(unavailable("the volume is not connected."))
+}
+
+fn probe_volume_directory(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+) -> std::io::Result<(PathBuf, MountedVolume)> {
+    let canonical = fs::canonicalize(path)?;
+    let volume = probe.probe(&canonical)?;
+    Ok((canonical, volume))
 }
 
 /// Detailed preflight inventory for UI wizard review and selective sync (§9, §18).

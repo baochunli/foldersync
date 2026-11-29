@@ -105,6 +105,10 @@ Activity shows the pending run order. Overview and Mapping Detail show the
 estimated next check or retry when one is scheduled. Local changes can prompt
 an earlier check.
 
+After first sync, use **Change…** under **Recovery locations** in Mapping Detail
+while the mapping is idle. The next run uses the new local folder. Earlier
+copies stay where they were.
+
 Overview and Mapping Detail show reported disk capacity and filesystem.
 Use **Change subfolders…** to review a replacement selection. On an established
 mapping with files on both sides, you can add exclusions, including suggested
@@ -139,9 +143,12 @@ included top-level subfolder with files. FolderSync preselects folders with
 at least 100 included files and no included file changed in the past 12 months.
 Use **Tick all**, **Tick all suggested**, or **Untick all** to change the selection.
 Leave folders you edit often as ordinary files to keep syncing individual
-changes. Review which originals will move to **FolderSync Archived Originals**
-on the same disk. Other Macs receive the same verified ZIPs through ordinary
-two-way sync. [Using FolderSync](docs/household-guide.md)
+changes. **Originals move to** shows the destination, which defaults to
+**FolderSync Archived Originals** on the same disk. Choose **Change…** to use
+another folder on that disk, outside synced folders and recovery locations.
+After first sync, you can move or delete the originals in Finder. Other Macs
+receive the same verified ZIPs through ordinary two-way sync.
+[Using FolderSync](docs/household-guide.md)
 
 ## Development
 

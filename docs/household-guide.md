@@ -26,7 +26,8 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    custom pattern to include matching files again.
    When a step needs a check, FolderSync shows its progress before you continue.
    Choose a local location for **Recovery copies**. Leave room for both synced
-   files and earlier versions.
+   files and earlier versions. FolderSync warns when a single drive failure
+   could take both folders. A green drive check names the two different drives.
 4. Review the direction of the first sync. Use an empty destination for an
    upload or download. If both folders contain files, ask the owner to compare
    and preserve both sets before proceeding. Choose **Start first sync** once
@@ -81,10 +82,13 @@ changes sync as ordinary files in this setup.
 **Tick all** checks every available archive. **Tick all suggested** checks
 the suggested archives and keeps your other choices. FolderSync checks those
 suggestions against the count and age rule again in **Review**. **Untick all**
-clears the included folders’ archive selections. Saving a draft keeps those
-choices. **Review** lists the selected archives, marks folders outside the
-suggestions as **your choice**, and shows where the originals will go. The ZIP
-keeps the folder’s date and is readable like your other files.
+clears the included folders’ archive selections. With an archive selected,
+choose **Change…** beside **Originals move to** to pick a folder on the same
+drive outside all synced folders and recovery locations. Saving a draft keeps
+the selection and location. **Review** lists the selected archives, marks
+folders outside the suggestions as **your choice**, and shows where the
+originals will go. The ZIP keeps the folder’s date and is readable like your
+other files.
 
 Leave folders you edit often as ordinary files to keep syncing individual
 changes. Once a folder is archived, make future changes in the ZIP for them to
@@ -93,10 +97,11 @@ sync. The original kept on the disk is a separate copy.
 When you start first sync, FolderSync checks that the disk has room to make
 and verify each ZIP while the original is still present. ZIPs contain the
 included files, including Git repository data within included folders. The
-complete original moves to **FolderSync Archived Originals** on the same
-disk, outside the mapping. The ZIP takes its place in the mapping and syncs
-as an ordinary file. First-sync progress shows ZIP creation before upload
-and then counts each ZIP as one file at its on-disk size. Resuming a stopped
+complete original moves to the selected location. The default is
+**FolderSync Archived Originals** on the same disk. The ZIP takes the
+original's place in the mapping and syncs as an ordinary file. First-sync
+progress shows ZIP creation before upload and then counts each ZIP as one file
+at its on-disk size. Resuming a stopped
 transfer reuses the finished ZIPs. Keep the source folders quiet while the
 ZIPs are made.
 
@@ -106,8 +111,8 @@ FolderSync with the same disk connected so it can recover the archive before
 you resume first sync.
 
 Open the mapping’s **Archived originals** section to see their sizes and
-reveal them in Finder. FolderSync keeps the originals until you remove them
-yourself. Open a ZIP to retrieve an included file.
+reveal them in Finder. After first sync, the originals are yours to move or
+delete in Finder. Open a ZIP to retrieve an included file.
 
 ## Everyday use
 
@@ -170,6 +175,18 @@ on the card for your folder.
   separate folder while you compare them. Agree on which content to keep, save
   it under the intended name, then choose **Mark as reviewed**. This clears the
   notice. Ask the owner if you cannot account for both versions.
+
+## Change where recovery copies are kept
+
+After first sync, open the mapping and go to **Recovery locations**. When the
+mapping is idle, choose **Change…** next to **On this Mac** and pick a folder on
+a connected drive, outside all synced folders. If FolderSync reports a problem
+with the new location, it keeps using the existing folder.
+
+The next run uses the new local folder. Earlier copies stay in their original
+folder. Choose **Reveal** beside an earlier location to open it in Finder when
+the folder is available and contains copies. Recovery copies preserve some
+earlier versions, so keep a separate backup of files you can't replace.
 
 ## Restore an earlier version
 

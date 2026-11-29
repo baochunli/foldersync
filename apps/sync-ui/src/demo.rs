@@ -25,10 +25,10 @@ use crate::contract::{
     AttentionPriority, CloudFolderCandidate, DemoActivityPhase, DemoPreset,
     FilterMigrationProgress, FinderExtensionStatus, FolderSize, IconKind, InspectedRunSnapshot,
     LocationCheck, MappingSnapshot, PreferencesSnapshot, RecoveryCauseKind, RecoveryChecklistData,
-    RecoveryCopyItem, ReviewScenario, RunPhase, RunRecordSnapshot, SYNC_ALL_NOW_LABEL,
-    ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand,
-    UiSnapshot, UnreviewedConflicts, VolumeSnapshot, WizardCheck, WizardDraft, WizardStep,
-    is_low_space,
+    RecoveryCopyItem, RecoveryVolume, ReviewScenario, RunPhase, RunRecordSnapshot,
+    SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode, Tone,
+    TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts, VolumeSnapshot, WizardCheck,
+    WizardDraft, WizardStep, is_low_space,
 };
 use crate::system_actions::{RecordingSystemActions, SystemActions};
 
@@ -106,6 +106,63 @@ impl DemoSource {
                 snap.status_notice = None;
             }
             UiCommand::PollFinderActions => {}
+            UiCommand::DismissRecoveryChangeError(id) => {
+                if let Some(mapping) = snap.mappings.iter_mut().find(|mapping| mapping.id == id) {
+                    mapping.recovery_change_error = None;
+                }
+            }
+            UiCommand::RefreshArchivedOriginals(_) => {}
+            UiCommand::ChangeLocalRecoveryFolder { mapping_id, path } => {
+                let path = normalize_path(&path);
+                if let Some(index) = snap.mappings.iter().position(|m| m.id == mapping_id) {
+                    let mapping = &snap.mappings[index];
+                    let error = mapping
+                        .recovery_change_blocker()
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            evaluate_recovery_checks(
+                                &path,
+                                &mapping.local_path,
+                                &snap.mappings,
+                                &snap.volumes,
+                            )
+                            .into_iter()
+                            .find(|check| !check.ok)
+                            .map(|check| check.message)
+                        })
+                        .or_else(|| {
+                            snap.mappings
+                                .iter()
+                                .any(|m| {
+                                    (m.id != mapping_id
+                                        || normalize_path(&m.local_recovery_path) != path)
+                                        && paths_overlap(&path, &m.local_recovery_path)
+                                })
+                                .then(|| {
+                                    "Choose a folder outside other recovery locations.".to_owned()
+                                })
+                        });
+                    let volume = demo_recovery_volume(&path, &snap.volumes);
+                    let mapping = &mut snap.mappings[index];
+                    mapping.recovery_change_error = error;
+                    if mapping.recovery_change_error.is_none()
+                        && normalize_path(&mapping.local_recovery_path) != path
+                    {
+                        mapping
+                            .previous_local_recovery_paths
+                            .retain(|old| normalize_path(old) != path);
+                        if mapping.local_recovery_size_label != "None yet" {
+                            mapping
+                                .previous_local_recovery_paths
+                                .insert(0, mapping.local_recovery_path.clone());
+                        }
+                        mapping.local_recovery_path = path;
+                        mapping.local_recovery_volume = volume;
+                        mapping.local_recovery_size_label = "None yet".to_owned();
+                        rebuild_attention(&mut snap);
+                    }
+                }
+            }
             UiCommand::SyncNow(id) => {
                 let mut event_msg = None;
                 let mut new_active_run = None;
@@ -1186,6 +1243,19 @@ impl DemoSource {
                 snap.wizard.no_other_sync_confirmed = false;
                 recompute_wizard_checks(&mut snap);
             }
+            UiCommand::WizardSetArchivedOriginalsRoot(path) => {
+                if !snap.wizard.changing_subfolders
+                    && matches!(
+                        snap.wizard.step,
+                        WizardStep::Subfolders | WizardStep::Review
+                    )
+                {
+                    snap.wizard.archived_originals_root =
+                        Some(PathBuf::from(normalize_path(&path)));
+                    snap.wizard.no_other_sync_confirmed = false;
+                    recompute_wizard_checks(&mut snap);
+                }
+            }
             UiCommand::WizardSetReviewScenario(scenario) => {
                 snap.wizard.review_scenario = scenario;
                 match scenario {
@@ -1235,9 +1305,9 @@ impl DemoSource {
                 // #3: Persist an Unconfigured draft mapping into the list so it can be resumed later.
                 let id = upsert_wizard_mapping(&mut snap, MappingState::unconfigured());
                 snap.wizard.editing_mapping_id = Some(id.clone());
-                self.saved_wizards
-                    .borrow_mut()
-                    .insert(id, snap.wizard.clone());
+                let mut saved = snap.wizard.clone();
+                saved.archived_originals_root = saved.selected_archived_originals_root();
+                self.saved_wizards.borrow_mut().insert(id, saved);
                 let name = snap.wizard.selected_folder.clone();
                 self.push_event(
                     &mut snap,
@@ -1869,6 +1939,9 @@ fn load_mapping_into_wizard(snap: &mut UiSnapshot, m: &MappingSnapshot, step: Wi
     snap.wizard.selected_folder = folder.clone();
     snap.wizard.local_path = m.local_path.clone();
     snap.wizard.local_recovery_path = m.local_recovery_path.clone();
+    snap.wizard
+        .archived_originals_root
+        .clone_from(&m.archived_originals_root);
     snap.wizard.cloud_recovery_path = m.cloud_recovery_path.clone();
     snap.wizard.subfolders = demo_subfolders_for_folder(
         &folder,
@@ -1990,7 +2063,9 @@ fn upsert_wizard_mapping(snap: &mut UiSnapshot, state: MappingState) -> MappingI
         false,
     );
 
+    new_record.archived_originals_root = draft.selected_archived_originals_root();
     new_record.custom_exclusions = draft.custom_patterns;
+    new_record.local_recovery_volume = draft.local_recovery_volume;
     if let Some(existing) = snap.mappings.iter_mut().find(|m| m.id == id) {
         *existing = new_record;
     } else {
@@ -2141,6 +2216,18 @@ fn resolve_volume_for_path<'a>(
     volumes
         .iter()
         .find(|v| v.identity.kind == VolumeKind::Internal)
+}
+
+fn demo_recovery_volume(path: &str, volumes: &[VolumeSnapshot]) -> Option<RecoveryVolume> {
+    if path.trim().is_empty() || is_volume_root(path) {
+        return None;
+    }
+    resolve_volume_for_path(path, volumes)
+        .filter(|volume| volume.connected)
+        .map(|volume| RecoveryVolume {
+            identity: volume.identity.clone(),
+            display_name: volume.display_name.clone(),
+        })
 }
 
 fn rederive_wizard_scenario(snap: &mut UiSnapshot) {
@@ -2310,8 +2397,12 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
         &snap.volumes,
     );
     let draft = &mut snap.wizard;
+    draft.volume_identity =
+        demo_recovery_volume(&draft.local_path, &snap.volumes).map(|volume| volume.identity);
+    draft.local_recovery_volume = demo_recovery_volume(&draft.local_recovery_path, &snap.volumes);
     draft.archive_candidates.clear();
     draft.archive_holding_folder = None;
+    draft.archive_errors.clear();
     if !draft.changing_subfolders && projects_upload {
         let now = chrono::Utc::now().timestamp();
         if !draft.subfolders.iter().any(|node| node.id == "empty") {
@@ -2361,11 +2452,38 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
         } else {
             PathBuf::from("/Volumes").join(&draft.volume_name)
         };
-        draft.archive_holding_folder = Some(
-            volume_root
-                .join("FolderSync Archived Originals")
-                .join(&draft.selected_folder),
-        );
+        let root = draft
+            .archived_originals_root
+            .clone()
+            .unwrap_or_else(|| volume_root.join("FolderSync Archived Originals"));
+        let root_text = root.to_string_lossy();
+        if draft.archived_originals_root.is_some() {
+            let on_synced_volume = demo_recovery_volume(&root_text, &snap.volumes)
+                .zip(draft.volume_identity.as_ref())
+                .is_some_and(|(volume, synced)| volume.identity == *synced);
+            if !on_synced_volume {
+                draft.archive_errors.push(format!(
+                    "Choose a folder on {} — originals are moved there instantly, without copying.",
+                    draft.volume_name
+                ));
+            } else if paths_overlap(&root_text, &draft.local_path)
+                || paths_overlap(&root_text, &draft.local_recovery_path)
+                || other_mappings
+                    .iter()
+                    .filter(|m| !m.is_variant_showcase)
+                    .any(|m| {
+                        paths_overlap(&root_text, &m.local_path)
+                            || paths_overlap(&root_text, &m.local_recovery_path)
+                    })
+            {
+                draft.archive_errors.push(
+                    "Choose a folder outside synced folders and recovery locations.".to_owned(),
+                );
+            }
+        }
+        if draft.archive_errors.is_empty() {
+            draft.archive_holding_folder = Some(root.join(&draft.selected_folder));
+        }
     }
 }
 
@@ -2630,6 +2748,7 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         location_check_pending: false,
         transition_check: None,
         volume_name: "WorkSSD".to_owned(),
+        volume_identity: None,
         volume_kind: VolumeKind::External,
         volume_fs: "APFS".to_owned(),
         volume_free_gb: 1400,
@@ -2639,6 +2758,7 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         archive_choices: ArchiveChoices::new(),
         checked_archives: ArchiveChoices::new(),
         archive_holding_folder: None,
+        archived_originals_root: None,
         archive_errors: Vec::new(),
         custom_patterns: Vec::new(),
         suggest_exclusions: true,
@@ -2646,6 +2766,7 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         suggested_folders: BTreeMap::new(),
         show_default_exclusions: false,
         local_recovery_path: "/Volumes/WorkSSD/FolderSyncRecovery/Projects".to_owned(),
+        local_recovery_volume: None,
         cloud_recovery_path: "household:Recovery/projects/studio-mac".to_owned(),
         recovery_checks: Vec::new(),
         review_scenario: ReviewScenario::CloudToLocal,
@@ -3684,6 +3805,10 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         action_error: None,
     };
     recompute_wizard_checks(&mut snap);
+    for mapping in &mut snap.mappings {
+        mapping.local_recovery_volume =
+            demo_recovery_volume(&mapping.local_recovery_path, &snap.volumes);
+    }
     rebuild_attention(&mut snap);
     snap
 }
@@ -3751,7 +3876,12 @@ fn make_mapping(
         total_size_label: total_size_label.to_owned(),
         excluded_subfolders,
         custom_exclusions: vec!["*.lrdata/".to_owned()],
+        archived_originals_root: None,
         local_recovery_path: local_recovery_path.to_owned(),
+        local_recovery_volume: None,
+        recovery_change_blocker: None,
+        recovery_change_error: None,
+        previous_local_recovery_paths: Vec::new(),
         local_recovery_size_label: local_recovery_size_label.to_owned(),
         cloud_recovery_path: cloud_recovery_path.to_owned(),
         found_symlinks,
@@ -3959,4 +4089,70 @@ fn low_space_recovery_folder_matches_mapping_volume() {
         &item.kind,
         AttentionKind::LowSpaceAdvisory { recovery_path: Some(path), .. } if path == on_volume
     )));
+}
+
+#[cfg(test)]
+fn demo_with_archive_choices() -> DemoSource {
+    let demo = DemoSource::default();
+    demo.dispatch(UiCommand::WizardSetLocalPath(
+        "/Volumes/WorkSSD/Projects".to_owned(),
+    ));
+    demo.dispatch(UiCommand::WizardSetReviewScenario(
+        ReviewScenario::LocalToCloud,
+    ));
+    let snapshot = demo.dispatch(UiCommand::WizardSetStep(WizardStep::Subfolders));
+    assert!(snapshot.wizard.selected_archives().next().is_some());
+    demo
+}
+
+#[cfg(test)]
+#[test]
+fn archive_destination_resets_after_switching_synced_volumes() {
+    use std::path::Path;
+
+    let demo = demo_with_archive_choices();
+    let original_root = "/Volumes/WorkSSD/Originals";
+    let chosen = demo.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        original_root.to_owned(),
+    ));
+    assert_eq!(
+        chosen.wizard.archived_originals_root.as_deref(),
+        Some(Path::new(original_root))
+    );
+    assert!(chosen.wizard.archive_errors.is_empty());
+
+    demo.dispatch(UiCommand::WizardSetStep(WizardStep::Location));
+    let changed = demo.dispatch(UiCommand::WizardSetLocalPath(
+        "/Fixture/Projects".to_owned(),
+    ));
+    assert_eq!(changed.wizard.volume_name, "Internal SSD");
+    assert!(changed.wizard.archived_originals_root.is_none());
+    assert!(changed.wizard.archive_errors.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn archive_destination_is_omitted_from_unarchived_demo_drafts() {
+    let demo = demo_with_archive_choices();
+    let invalid = demo.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        "/Fixture/Originals".to_owned(),
+    ));
+    assert!(!invalid.wizard.archive_errors.is_empty());
+    demo.dispatch(UiCommand::WizardSetAllArchives(
+        crate::contract::ArchiveBulkAction::UntickAll,
+    ));
+
+    let saved = demo.dispatch(UiCommand::WizardSaveDraft);
+    let id = saved.wizard.editing_mapping_id.clone().unwrap();
+    assert!(
+        saved
+            .mapping(&id)
+            .unwrap()
+            .archived_originals_root
+            .is_none()
+    );
+    demo.dispatch(UiCommand::WizardReset);
+    let resumed = demo.dispatch(UiCommand::ResumeDraft(id));
+    assert!(resumed.wizard.archived_originals_root.is_none());
+    assert!(resumed.wizard.selected_archives().next().is_none());
 }

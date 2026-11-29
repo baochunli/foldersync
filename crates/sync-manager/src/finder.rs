@@ -667,7 +667,10 @@ mod tests {
             available_actions: Vec::new(),
             status_text: String::new(),
             local_recovery_root: PathBuf::from("/tmp/recovery"),
+            previous_local_recovery_roots: Vec::new(),
+            recovery_change_blocker: None,
             cloud_recovery_path: "/tmp/remote_recovery".to_string(),
+            archived_originals_root: None,
         }
     }
 

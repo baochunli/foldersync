@@ -51,10 +51,10 @@ use crate::{
         AttentionKind, AttentionPriority, CloudFolderCandidate, DemoPreset,
         FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize, IconKind,
         InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
-        RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, ReviewScenario, RunPhase,
-        RunRecordSnapshot, ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode, Tone,
-        TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts, VolumeSnapshot, WizardCheck,
-        WizardDraft, WizardStep, format_bytes, is_low_space,
+        RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
+        RunPhase, RunRecordSnapshot, ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode,
+        Tone, TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts, VolumeSnapshot,
+        WizardCheck, WizardDraft, WizardStep, format_bytes, is_low_space,
     },
     system_actions::{
         LaunchAtLoginOutcome, SystemActionOutcome, SystemActionRequest, SystemActions,
@@ -684,6 +684,7 @@ struct WorkerState {
     raw_log: Vec<String>,
     status_notice: Option<String>,
     action_error: Option<String>,
+    recovery_change_error: Option<(MappingId, String)>,
     device_id: String,
 }
 
@@ -760,6 +761,7 @@ fn manager_worker_main(
         raw_log: Vec::new(),
         status_notice: None,
         action_error: None,
+        recovery_change_error: None,
         device_id: "this-mac".to_owned(),
     };
 
@@ -1029,12 +1031,14 @@ fn manager_worker_main(
                                 FinderActionDispatch::Executed { action, .. } => {
                                     let msg = match action {
                                         ValidatedFinderAction::SyncNow { mapping_id, .. } => {
-                                            format!("Finder requested Sync now for {mapping_id}")
+                                            let name = activity_mapping_name(&state, &mapping_id);
+                                            format!("Finder requested Sync now for {name}.")
                                         }
                                         ValidatedFinderAction::Pause { mapping_id, .. } => {
-                                            format!("Finder requested Pause for {mapping_id}")
+                                            let name = activity_mapping_name(&state, &mapping_id);
+                                            format!("Finder requested Pause for {name}.")
                                         }
-                                        _ => "Finder action executed".to_owned(),
+                                        _ => "FolderSync handled a Finder request.".to_owned(),
                                     };
                                     push_ui_event(&mut state, msg, None);
                                 }
@@ -1043,16 +1047,23 @@ fn manager_worker_main(
                                 }
                                 FinderActionDispatch::CommandFailed { action, cause, .. } => {
                                     let label = plain_finder_action_label(&action);
-                                    let msg = format!("{label} from Finder couldn't run: {cause}");
-                                    state.action_error = Some(msg.clone());
-                                    push_ui_event(&mut state, msg, None);
+                                    state.action_error =
+                                        Some(format!("{label} from Finder couldn't run: {cause}"));
+                                    push_ui_event(
+                                        &mut state,
+                                        format!("{label} from Finder couldn't run."),
+                                        None,
+                                    );
                                 }
                                 FinderActionDispatch::Rejected { reason, .. } => {
-                                    let msg = format!(
+                                    state.action_error = Some(format!(
                                         "FolderSync ignored an invalid Finder request: {reason}"
+                                    ));
+                                    push_ui_event(
+                                        &mut state,
+                                        "FolderSync ignored an invalid Finder request.".to_owned(),
+                                        None,
                                     );
-                                    state.action_error = Some(msg.clone());
-                                    push_ui_event(&mut state, msg, None);
                                 }
                             }
                         }
@@ -1254,6 +1265,133 @@ fn plain_finder_action_label(action: &ValidatedFinderAction) -> &'static str {
     }
 }
 
+fn activity_run_start_message(mode: &str, mapping_name: &str) -> String {
+    match mode {
+        "init_path1" => {
+            format!("First sync started for {mapping_name}: copying from this Mac to Google Drive.")
+        }
+        "init_path2" => {
+            format!("First sync started for {mapping_name}: copying from Google Drive to this Mac.")
+        }
+        "filter_move" => {
+            format!("Moving newly excluded items out of Google Drive for {mapping_name}.")
+        }
+        _ => format!("Sync started for {mapping_name}."),
+    }
+}
+
+fn activity_mapping_name(state: &WorkerState, id: &MappingId) -> String {
+    state
+        .mgr
+        .as_ref()
+        .and_then(|mgr| {
+            mgr.snapshot()
+                .mappings
+                .iter()
+                .find(|mapping| &mapping.id == id)
+                .map(|mapping| mapping.display_name.clone())
+        })
+        .unwrap_or_else(|| "this mapping".to_owned())
+}
+
+fn activity_cause(cause: &str, mapping_id: &MappingId, name: &str) -> String {
+    cause
+        .replace(&format!("`{mapping_id}`"), name)
+        .replace('`', "")
+}
+
+fn run_failure_reason(outcome: &str) -> &'static str {
+    match outcome {
+        "auth_failure" | "authentication_failure" => "sign-in is required",
+        "volume_mismatch" => "the local drive is unavailable",
+        "access_check_failed" | "endpoint_mismatch" => "the sync folders could not be verified",
+        "preflight_failed" => "the folders did not pass the checks",
+        "retryable" => "a temporary problem interrupted the sync",
+        "invalid_config" => "the sync settings need review",
+        "corrupt_state" => "the sync history needs review",
+        "launch_error" => "FolderSync could not start the sync",
+        "deletion_guard_aborted" => "the deletion limit was reached",
+        "interrupted" | "force_stopped" => "the sync was interrupted",
+        _ => "see the run details for the cause",
+    }
+}
+
+fn activity_run_finish_message(
+    mapping_name: &str,
+    outcome: &str,
+    files_transferred: Option<u64>,
+) -> String {
+    let result = match outcome {
+        "success" => match files_transferred {
+            Some(0) => "no files transferred".to_owned(),
+            Some(1) => "1 file transferred".to_owned(),
+            Some(count) => format!("{count} files transferred"),
+            None => "completed".to_owned(),
+        },
+        "success_with_conflicts" => "completed with conflicts".to_owned(),
+        "first_sync_stopped" | "interrupted" | "force_stopped" | "canceled_before_spawn" => {
+            "stopped".to_owned()
+        }
+        "deletion_guard_aborted" => "stopped by the deletion limit".to_owned(),
+        _ => format!("failed: {}", run_failure_reason(outcome)),
+    };
+    format!("Sync finished for {mapping_name} · {result}.")
+}
+
+#[cfg(test)]
+#[test]
+fn activity_start_messages_use_plain_run_modes_and_mapping_names() {
+    for (mode, expected) in [
+        ("normal", "Sync started for Chairs."),
+        (
+            "init_path1",
+            "First sync started for Chairs: copying from this Mac to Google Drive.",
+        ),
+        (
+            "init_path2",
+            "First sync started for Chairs: copying from Google Drive to this Mac.",
+        ),
+        (
+            "filter_move",
+            "Moving newly excluded items out of Google Drive for Chairs.",
+        ),
+    ] {
+        assert_eq!(activity_run_start_message(mode, "Chairs"), expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn activity_finish_messages_show_transfer_counts_and_plain_outcomes() {
+    for (outcome, transfers, expected) in [
+        ("success", Some(0), "no files transferred"),
+        ("success", Some(1), "1 file transferred"),
+        ("success", Some(2), "2 files transferred"),
+        (
+            "success_with_conflicts",
+            Some(2),
+            "completed with conflicts",
+        ),
+        ("first_sync_stopped", None, "stopped"),
+        (
+            "deletion_guard_aborted",
+            None,
+            "stopped by the deletion limit",
+        ),
+        ("auth_failure", None, "failed: sign-in is required"),
+        (
+            "unexpected_code",
+            None,
+            "failed: see the run details for the cause",
+        ),
+    ] {
+        assert_eq!(
+            activity_run_finish_message("Chairs", outcome, transfers),
+            format!("Sync finished for Chairs · {expected}.")
+        );
+    }
+}
+
 /// Handles one manager event and returns `true` iff a UI snapshot rebuild is needed.
 /// `RunOutputLine` appends to `raw_log` WITHOUT triggering a full snapshot rebuild (HIGH #14).
 fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
@@ -1261,9 +1399,10 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
         ManagerEvent::SnapshotUpdated { .. } => false,
         ManagerEvent::MappingAdded { mapping_id, .. } => {
             state.recent_runs_dirty = true;
+            let name = activity_mapping_name(state, &mapping_id);
             push_ui_event(
                 state,
-                format!("Added mapping `{mapping_id}`."),
+                format!("Added mapping {name}."),
                 Some(("Open".to_owned(), ScreenRoute::MappingDetail(mapping_id))),
             );
             true
@@ -1294,9 +1433,10 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                 state.wizard.first_sync_preflight_done = true;
                 state.wizard.first_sync_markers_ready = true;
             }
+            let name = activity_mapping_name(state, &mapping_id);
             push_ui_event(
                 state,
-                format!("Started {mode} run for `{mapping_id}`."),
+                activity_run_start_message(&mode, &name),
                 Some((
                     "Show run".to_owned(),
                     ScreenRoute::RunInspection { mapping_id, run_id },
@@ -1381,14 +1521,28 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                 } else if outcome != "preflight_failed" {
                     // Surface terminal engine failures in the wizard (HIGH #4).
                     state.wizard.first_sync_stopping = false;
+                    let reason = run_failure_reason(&outcome);
                     state.wizard.first_sync_error = Some(format!(
-                        "First sync stopped before completing ({outcome}). Review the run log before trying again."
+                        "First sync stopped before completing: {reason}. Review the run log before trying again."
                     ));
                 }
             }
+            let name = activity_mapping_name(state, &mapping_id);
+            let files_transferred = if outcome == "success" {
+                match state.mgr.as_ref().map(|mgr| mgr.get_run(&run_id)) {
+                    Some(Ok(Some(run))) => Some(run.files_transferred),
+                    Some(Err(error)) => {
+                        state.action_error = Some(manager_error_text(error));
+                        None
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             push_ui_event(
                 state,
-                format!("Finished run for `{mapping_id}` ({outcome})."),
+                activity_run_finish_message(&name, &outcome, files_transferred),
                 Some((
                     "Show run".to_owned(),
                     ScreenRoute::RunInspection { mapping_id, run_id },
@@ -1411,9 +1565,11 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             {
                 state.wizard.first_sync_error = Some(cause.clone());
             }
+            let name = activity_mapping_name(state, &mapping_id);
+            let cause = activity_cause(&cause, &mapping_id, &name);
             push_ui_event(
                 state,
-                format!("Recovery needed for `{mapping_id}`: {cause}"),
+                format!("Recovery needed for {name}. {cause}"),
                 Some((
                     "Start recovery…".to_owned(),
                     ScreenRoute::Recovery(mapping_id),
@@ -1433,15 +1589,22 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                 state.wizard.first_sync_stopping = false;
             }
             state.action_error = Some(full);
-            push_ui_event(state, format!("Sync could not continue. {cause}"), None);
+            let name = activity_mapping_name(state, &mapping_id);
+            let cause = activity_cause(&cause, &mapping_id, &name);
+            push_ui_event(
+                state,
+                format!("Sync could not continue for {name}. {cause}"),
+                None,
+            );
             true
         }
         ManagerEvent::ShutdownTimedOut { mapping_id, .. } => {
             state.recent_runs_dirty = true;
+            let name = activity_mapping_name(state, &mapping_id);
             push_ui_event(
                 state,
                 format!(
-                    "Quit timed out while stopping `{mapping_id}`; recovery required on restart."
+                    "FolderSync ran out of time while stopping {name}. Review recovery after reopening."
                 ),
                 None,
             );
@@ -1525,7 +1688,12 @@ fn handle_ui_command(
     state: &mut WorkerState,
     cmd: UiCommand,
 ) -> (Option<ScreenRoute>, Option<(u64, SystemActionRequest)>) {
-    if !matches!(cmd, UiCommand::WizardLeave) {
+    if !matches!(
+        cmd,
+        UiCommand::WizardLeave
+            | UiCommand::DismissRecoveryChangeError(_)
+            | UiCommand::RefreshArchivedOriginals(_)
+    ) {
         state.status_notice = None;
         state.action_error = None;
     }
@@ -1545,6 +1713,28 @@ fn handle_ui_command(
         UiCommand::SyncReadyMappings => {
             if let Some(mgr) = &state.mgr {
                 record_mgr_result(state, mgr.sync_ready_mappings());
+            }
+            (None, None)
+        }
+        UiCommand::ChangeLocalRecoveryFolder { mapping_id, path } => {
+            if let Some(mgr) = &state.mgr {
+                state.recovery_change_error = mgr
+                    .change_local_recovery_root(&mapping_id, Path::new(&path))
+                    .err()
+                    .map(|error| (mapping_id, manager_error_text(error)));
+            }
+            (None, None)
+        }
+        UiCommand::DismissRecoveryChangeError(id) => {
+            state.recovery_change_error = state
+                .recovery_change_error
+                .take()
+                .filter(|(mapping_id, _)| *mapping_id != id);
+            (None, None)
+        }
+        UiCommand::RefreshArchivedOriginals(id) => {
+            if let Some(mgr) = &state.mgr {
+                record_mgr_result(state, mgr.refresh_archived_originals(&id));
             }
             (None, None)
         }
@@ -1657,7 +1847,7 @@ fn handle_ui_command(
                 ) {
                     Ok(copied_path) => {
                         let note = format!(
-                            "Copied `{relative_path}` to `{}` for inspection. Review it there before moving it into a synced folder yourself.",
+                            "Copied {relative_path} to {} for inspection. Review it there before moving it into a synced folder yourself.",
                             copied_path.display()
                         );
                         if let Some(insp) = &mut state.inspected_run
@@ -2332,8 +2522,23 @@ fn handle_ui_command(
         }
         UiCommand::WizardSetLocalRecoveryPath(path) => {
             state.wizard.local_recovery_path = path.trim().to_owned();
+            state.wizard.local_recovery_volume = None;
             invalidate_wizard_confirmation(&mut state.wizard);
             refresh_wizard_inventory(state);
+            (None, None)
+        }
+        UiCommand::WizardSetArchivedOriginalsRoot(path) => {
+            if !state.wizard.changing_subfolders
+                && matches!(
+                    state.wizard.step,
+                    WizardStep::Subfolders | WizardStep::Review
+                )
+            {
+                state.wizard.archived_originals_root = Some(PathBuf::from(path));
+                state.wizard.archive_holding_folder = None;
+                invalidate_wizard_confirmation(&mut state.wizard);
+                refresh_wizard_inventory(state);
+            }
             (None, None)
         }
         UiCommand::WizardSetReviewScenario(_) | UiCommand::DemoFailFolderSize => (None, None),
@@ -2367,6 +2572,7 @@ fn handle_ui_command(
         UiCommand::WizardCheckAgain => {
             if !state.wizard.changing_subfolders && !state.wizard.local_path.is_empty() {
                 reset_wizard_inventory(state);
+                state.wizard.local_recovery_volume = None;
                 invalidate_wizard_confirmation(&mut state.wizard);
                 refresh_wizard_inventory(state);
             }
@@ -2879,7 +3085,10 @@ fn wizard_review_fingerprint(wizard: &WizardDraft) -> String {
             wizard.selected_archives().collect::<Vec<_>>(),
             &wizard.checked_archives
         ),
-        wizard.archive_holding_folder,
+        (
+            &wizard.archived_originals_root,
+            &wizard.archive_holding_folder
+        ),
         wizard.name_renames,
     )
 }
@@ -2896,6 +3105,112 @@ fn wizard_review_fingerprint_changes_with_drive_ancestry() {
     let fingerprint = wizard_review_fingerprint(&wizard);
     wizard.drive_collection.as_mut().unwrap().ancestor_ids[1] = "replacement-data-id".to_owned();
     assert_ne!(wizard_review_fingerprint(&wizard), fingerprint);
+}
+
+#[cfg(test)]
+#[test]
+fn wizard_recovery_drive_requires_a_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let local = root.join("synced");
+    let recovery = root.join("recovery/planned");
+    fs::create_dir(&local).unwrap();
+    let mut wizard = default_real_wizard();
+    wizard.local_path = local.to_string_lossy().into_owned();
+    wizard.local_recovery_path = recovery.to_string_lossy().into_owned();
+    let check = |wizard: &mut WizardDraft| {
+        recompute_wizard_inventory(
+            wizard,
+            None,
+            &MappingId::new("fixture"),
+            &ProcessControl::default(),
+            &mut |_| {},
+            &mut WizardInventoryCache::default(),
+        )
+        .unwrap();
+    };
+    check(&mut wizard);
+    assert!(wizard.recovery_valid());
+    assert!(!recovery.exists());
+
+    fs::write(root.join("recovery"), b"not a directory").unwrap();
+    check(&mut wizard);
+    assert!(!wizard.recovery_valid());
+}
+
+#[cfg(test)]
+#[test]
+fn wizard_recovery_drive_records_identity_and_clears_it_after_probe_failure() {
+    use sync_core::LocalBinding;
+    use sync_manager::{MountedVolume, VolumeProbe};
+
+    struct RecoveryVolumes(MountedVolume);
+
+    impl VolumeProbe for RecoveryVolumes {
+        fn probe(&self, path: &Path) -> std::io::Result<MountedVolume> {
+            let mut volume = self.0.clone();
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some("same") => volume.display_name = "Another name for the same drive".into(),
+                Some("different") => volume.identity.stable_id = "different-volume".into(),
+                _ => return Err(std::io::Error::other("volume unavailable")),
+            }
+            Ok(volume)
+        }
+
+        fn find(&self, _: &LocalBinding) -> std::io::Result<Option<MountedVolume>> {
+            Ok(None)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("synced");
+    fs::create_dir(&local).unwrap();
+    let det = detect_volume_identity(&local).unwrap();
+    let synced_name = det.display_name.clone();
+    let mut config = ManagerConfig::with_state_dir(temp.path().join("state"));
+    config.finder_heartbeat_interval = None;
+    let manager = SyncManager::open_with_volume_probe(
+        config,
+        Arc::new(RecoveryVolumes(MountedVolume {
+            identity: det.identity,
+            mount_path: det.mount_path,
+            display_name: det.display_name,
+            filesystem: det.filesystem,
+            space: det.space,
+        })),
+    )
+    .unwrap();
+    let mut wizard = default_real_wizard();
+    wizard.local_path = local.to_string_lossy().into_owned();
+    let mut check = |folder: &str| {
+        let path = temp.path().join(folder);
+        fs::create_dir(&path).unwrap();
+        wizard.local_recovery_path = path.to_string_lossy().into_owned();
+        recompute_wizard_inventory(
+            &mut wizard,
+            Some(&manager),
+            &MappingId::new("fixture"),
+            &ProcessControl::default(),
+            &mut |_| {},
+            &mut WizardInventoryCache::default(),
+        )
+        .unwrap();
+        wizard.clone()
+    };
+    let same = check("same");
+    let recovery = same.local_recovery_volume.unwrap();
+    assert_eq!(Some(recovery.identity), same.volume_identity);
+    assert_ne!(recovery.display_name, synced_name);
+
+    let different = check("different");
+    let recovery = different.local_recovery_volume.unwrap();
+    assert_ne!(Some(recovery.identity), different.volume_identity);
+    assert_eq!(recovery.display_name, synced_name);
+
+    let unavailable = check("unavailable");
+    assert!(unavailable.local_recovery_volume.is_none());
+    assert!(!unavailable.recovery_valid());
+    manager.shutdown().unwrap();
 }
 
 #[cfg(test)]
@@ -3002,22 +3317,24 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
     let Some(mgr) = &state.mgr else {
         return;
     };
-    let snap = mgr.snapshot();
-    let mapping_name = snap
-        .mappings
-        .iter()
-        .find(|m| &m.id == mapping_id)
-        .map(|m| m.display_name.clone())
-        .unwrap_or_else(|| mapping_id.as_str().to_owned());
+    let mapping_name = activity_mapping_name(state, mapping_id);
+    let inspected_error = |cause: &str| {
+        let cause = cause.replace(&format!("`{run_id}`"), "this run");
+        activity_cause(&cause, mapping_id, &mapping_name)
+    };
 
     let run = match mgr.get_run(run_id) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            state.action_error = Some(format!("Run `{run_id}` could not be found."));
+            state.action_error = Some("This run could not be found.".to_owned());
             return;
         }
         Err(err) => {
-            state.action_error = Some(format!("{} {}", err.cause(), err.next_step()));
+            state.action_error = Some(format!(
+                "{} {}",
+                inspected_error(&err.cause()),
+                err.next_step()
+            ));
             return;
         }
     };
@@ -3027,7 +3344,10 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
     let log_lines = match mgr.read_run_log(run_id, DEFAULT_RUN_LOG_MAX_LINES) {
         Ok(lines) => lines,
         Err(err) => {
-            read_errors.push(format!("Could not read run log: {}", err.cause()));
+            read_errors.push(format!(
+                "Could not read run log: {}",
+                inspected_error(&err.cause())
+            ));
             Vec::new()
         }
     };
@@ -3045,7 +3365,10 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
             })
             .collect(),
         Err(err) => {
-            read_errors.push(format!("Could not read recovery copies: {}", err.cause()));
+            read_errors.push(format!(
+                "Could not read recovery copies: {}",
+                inspected_error(&err.cause())
+            ));
             Vec::new()
         }
     };
@@ -3059,10 +3382,9 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
         mapping_id: mapping_id.clone(),
         mapping_name,
         started_label: format_short_timestamp(&run.started_at),
-        result_label: run
-            .outcome_kind
-            .clone()
-            .unwrap_or_else(|| run.status.clone()),
+        result_label: run_result_display(run.outcome_kind.as_deref(), &run.status)
+            .0
+            .to_owned(),
         log_lines,
         log_path: Some(run.log_path.to_string_lossy().into_owned()),
         log_exists,
@@ -3194,6 +3516,7 @@ fn load_mapping_into_wizard(
     };
     wizard.local_recovery_path = rec.local_recovery_root.to_string_lossy().into_owned();
     wizard.cloud_recovery_path = rec.cloud_recovery_path.clone();
+    wizard.archived_originals_root = rec.archived_originals_root;
     wizard.archive_choices = rec
         .archive_folders
         .into_iter()
@@ -3710,6 +4033,7 @@ fn build_mapping_command(
         )
         .map_err(|err| format!("{} {}", err.cause(), err.next_step()))?;
         cmd.extra_exclusions = wizard.extra_exclusions();
+        cmd.archived_originals_root = wizard.selected_archived_originals_root();
         return Ok(cmd);
     }
     let remote_rec = if wizard.cloud_recovery_path.trim().is_empty() {
@@ -3733,6 +4057,7 @@ fn build_mapping_command(
     .map_err(|err| format!("{} {}", err.cause(), err.next_step()))?;
 
     cmd.extra_exclusions = wizard.extra_exclusions();
+    cmd.archived_originals_root = wizard.selected_archived_originals_root();
     Ok(cmd)
 }
 
@@ -4177,6 +4502,8 @@ fn recompute_inventory_with_archives(
     wizard.archive_errors.clear();
     wizard.checked_archives.clear();
     wizard.archive_holding_folder = None;
+    wizard.volume_identity = None;
+    wizard.local_recovery_volume = None;
 
     let volume_space = if trimmed_local.is_empty() {
         None
@@ -4185,6 +4512,7 @@ fn recompute_inventory_with_archives(
             Ok(det) => {
                 wizard.volume_name = det.display_name;
                 wizard.volume_kind = det.identity.kind;
+                wizard.volume_identity = Some(det.identity);
                 wizard.volume_fs = det.filesystem;
                 Some(det.space)
             }
@@ -4236,6 +4564,7 @@ fn recompute_inventory_with_archives(
                 if let Ok(det) = preview.detected_volume {
                     wizard.volume_name = det.display_name;
                     wizard.volume_kind = det.identity.kind;
+                    wizard.volume_identity = Some(det.identity);
                     wizard.volume_fs = det.filesystem;
                 }
                 layout_err = preview.layout_error;
@@ -4517,9 +4846,35 @@ fn recompute_inventory_with_archives(
         }
     }
 
+    if !rec_local.is_empty() {
+        match checked_recovery_volume(mgr, Path::new(&rec_local)) {
+            Ok(volume) => wizard.local_recovery_volume = Some(volume),
+            Err(error) if rec_checks.iter().all(|check| check.ok) => {
+                rec_checks.push(LocationCheck {
+                    ok: false,
+                    message: error.cause(),
+                });
+            }
+            Err(_) => {}
+        }
+    }
     wizard.location_checks = loc_checks;
     wizard.recovery_checks = rec_checks;
     Ok(())
+}
+
+fn checked_recovery_volume(
+    mgr: Option<&SyncManager>,
+    path: &Path,
+) -> Result<RecoveryVolume, ManagerError> {
+    let volume = match mgr {
+        Some(mgr) => mgr.detect_recovery_volume(path),
+        None => sync_manager::init::detect_recovery_volume_identity(path),
+    }?;
+    Ok(RecoveryVolume {
+        identity: volume.identity,
+        display_name: volume.display_name,
+    })
 }
 
 fn emit_snapshot(
@@ -4813,7 +5168,20 @@ fn project_ui_snapshot(
             total_size_label: "local".to_owned(),
             excluded_subfolders,
             custom_exclusions,
+            archived_originals_root: m.archived_originals_root.clone(),
             local_recovery_path: m.local_recovery_root.to_string_lossy().into_owned(),
+            local_recovery_volume: checked_recovery_volume(Some(mgr), &m.local_recovery_root).ok(),
+            recovery_change_blocker: m.recovery_change_blocker.clone(),
+            recovery_change_error: state
+                .recovery_change_error
+                .as_ref()
+                .filter(|(id, _)| id == &m.id)
+                .map(|(_, message)| message.clone()),
+            previous_local_recovery_paths: m
+                .previous_local_recovery_roots
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
             local_recovery_size_label: "Kept per run".to_owned(),
             cloud_recovery_path: m.cloud_recovery_path.clone(),
             found_symlinks: Vec::new(),
@@ -4971,32 +5339,25 @@ fn build_volume_snapshot(
     }
 }
 
-fn project_run_record(r: RunRecord) -> RunRecordSnapshot {
-    let (result_label, result_tone, result_icon) = match r.outcome_kind.as_deref() {
-        Some("success") => ("Completed".to_owned(), Tone::Ok, IconKind::Check),
-        Some("success_with_conflicts") => (
-            "Completed with conflicts".to_owned(),
-            Tone::Attn,
-            IconKind::Bang,
-        ),
-        Some("first_sync_stopped") => (
-            "First sync stopped".to_owned(),
-            Tone::Neutral,
-            IconKind::Stop,
-        ),
+fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Tone, IconKind) {
+    match outcome {
+        Some("success") => ("Completed", Tone::Ok, IconKind::Check),
+        Some("success_with_conflicts") => ("Completed with conflicts", Tone::Attn, IconKind::Bang),
+        Some("first_sync_stopped") => ("First sync stopped", Tone::Neutral, IconKind::Stop),
         Some("interrupted" | "force_stopped" | "canceled_before_spawn") => {
-            ("Interrupted".to_owned(), Tone::Err, IconKind::Octagon)
+            ("Interrupted", Tone::Err, IconKind::Octagon)
         }
-        Some("deletion_guard_aborted") => (
-            "Stopped by deletion limit".to_owned(),
-            Tone::Err,
-            IconKind::Octagon,
-        ),
-        _ if r.status == "running" || r.status == "starting" => {
-            ("Running".to_owned(), Tone::Run, IconKind::Sync)
+        Some("deletion_guard_aborted") => {
+            ("Stopped by deletion limit", Tone::Err, IconKind::Octagon)
         }
-        _ => ("Needs review".to_owned(), Tone::Err, IconKind::Alert),
-    };
+        _ if status == "running" || status == "starting" => ("Running", Tone::Run, IconKind::Sync),
+        _ => ("Needs review", Tone::Err, IconKind::Alert),
+    }
+}
+
+fn project_run_record(r: RunRecord) -> RunRecordSnapshot {
+    let (result_label, result_tone, result_icon) =
+        run_result_display(r.outcome_kind.as_deref(), &r.status);
     let changes_label = if r.conflict_count > 0 {
         format!(
             "{} conflicts · {} checked · {} transferred",
@@ -5015,7 +5376,7 @@ fn project_run_record(r: RunRecord) -> RunRecordSnapshot {
             Some(fin) => format_duration_between(&r.started_at, fin),
             None => "in progress".to_owned(),
         },
-        result_label,
+        result_label: result_label.to_owned(),
         result_tone,
         result_icon,
         changes_label,
@@ -5263,6 +5624,7 @@ fn default_real_wizard() -> WizardDraft {
         location_check_pending: false,
         transition_check: None,
         volume_name: "unknown".to_owned(),
+        volume_identity: None,
         volume_kind: VolumeKind::Internal,
         volume_fs: "unknown".to_owned(),
         volume_free_gb: 0,
@@ -5273,6 +5635,7 @@ fn default_real_wizard() -> WizardDraft {
         archive_choices: ArchiveChoices::new(),
         checked_archives: ArchiveChoices::new(),
         archive_holding_folder: None,
+        archived_originals_root: None,
         archive_errors: Vec::new(),
         custom_patterns: Vec::new(),
         suggest_exclusions: true,
@@ -5280,6 +5643,7 @@ fn default_real_wizard() -> WizardDraft {
         suggested_folders: BTreeMap::new(),
         show_default_exclusions: false,
         local_recovery_path: String::new(),
+        local_recovery_volume: None,
         cloud_recovery_path: String::new(),
         recovery_checks: vec![LocationCheck {
             ok: false,
