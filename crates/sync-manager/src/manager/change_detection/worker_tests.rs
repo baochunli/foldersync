@@ -621,6 +621,66 @@ fn in_flight_checks_yield_to_run_now_pause_volume_loss_and_restart() {
 }
 
 #[test]
+fn removing_mapping_cancels_in_flight_unchanged_check_without_errors() {
+    // Isolate stderr so errors logged by the worker are visible to the test.
+    const CHILD: &str = "FOLDERSYNC_TEST_REMOVE_CHECK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "manager::change_detection::worker_tests::removing_mapping_cancels_in_flight_unchanged_check_without_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        assert!(stderr.is_empty(), "{stderr}");
+        return;
+    }
+
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    let (feed, requests) = server(&[(200, ROOT), (200, START)]);
+    fx.open(feed);
+    fx.automatic();
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(requests.join().unwrap().len(), 2);
+    let artifacts = fx.artifacts();
+
+    let (started, release) = fx.journal.hold_next();
+    fx.advance(TimeDelta::seconds(61));
+    fx.tick();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let control = {
+        let guard = fx.manager().inner.state.lock().unwrap();
+        let (mapping_id, control) = guard.active_unchanged_check.as_ref().unwrap();
+        assert_eq!(mapping_id, &fx.mapping);
+        control.clone()
+    };
+    let removed = fx.manager().remove_mapping(fx.mapping.clone());
+    let check = control.check();
+    release.send(()).unwrap();
+    fx.idle();
+
+    assert_eq!(
+        removed.unwrap().outcome,
+        CommandOutcome::MappingRemoved {
+            mapping_id: fx.mapping.clone(),
+        }
+    );
+    assert!(matches!(check, Err(ProcessError::Canceled)), "{check:?}");
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(fx.artifacts(), artifacts);
+}
+
+#[test]
 fn observes_only_fresh_bearers_and_backs_off_once_per_account() {
     let Some(mut fx) = Fixture::new() else {
         return;

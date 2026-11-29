@@ -4970,6 +4970,7 @@ impl SyncManager {
                 next_step: "Finish a sync with this mapping before removing it.".to_owned(),
             });
         }
+        cancel_unchanged_check(&guard, &mapping.id);
         guard.job_queue.retain(|j| j.mapping_id != mapping.id);
         guard.storage_blocked_mappings.remove(&mapping.id);
         // Deletes only DB records; local folder, cloud folder, and recovery copies stay untouched (§7).
