@@ -1,6 +1,7 @@
 //! Read-only archive planning for Review and the worker.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::fs::MetadataExt,
@@ -10,13 +11,18 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sync_core::{
     CloudCollection,
-    archive::{ArchiveFile, archive_input_fingerprint, archive_suggestion},
+    archive::{
+        ArchiveCandidate, ArchiveFile, archive_candidate, archive_input_fingerprint,
+        archive_suggestion,
+    },
     validate_names,
+    validation::canonical_case_fold,
 };
 
 use crate::{
     RemoteEndpoint, accounts::LockedDrive, archive_transaction::check_archive_paths,
     error::ManagerError, init::archive_excluded, manager::drive_error,
+    name_transaction::NameRename,
 };
 
 /// The wizard's intent for a top-level folder. A confirmed selection also
@@ -46,6 +52,114 @@ impl ArchiveChoice {
 }
 
 pub type ArchiveChoices = BTreeMap<String, ArchiveChoice>;
+
+/// One suggested folder and the exact inventory fingerprint its dismissal refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSuggestion {
+    pub candidate: ArchiveCandidate,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveFolderListing {
+    pub eligible: Vec<ArchiveCandidate>,
+    pub suggestions: Vec<ArchiveSuggestion>,
+}
+
+pub(crate) fn list_archive_suggestions(
+    root: &Path,
+    exclusions: &BTreeSet<String>,
+    archived: &BTreeSet<String>,
+    now: i64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<ArchiveSuggestion>, ManagerError> {
+    use std::time::{Duration, Instant};
+
+    // Count traversal work, including excluded entries and directories.
+    const MAX_VISITS: usize = 250_000;
+    const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+    let start = Instant::now();
+    let visits = Cell::new(0);
+    let stop = || cancelled() || visits.get() >= MAX_VISITS || start.elapsed() >= SCAN_TIMEOUT;
+    let visit = || {
+        visits.set(visits.get() + 1);
+        stop()
+    };
+    let interrupted = || {
+        let message = if cancelled() {
+            "The archive suggestion check was canceled."
+        } else {
+            "There were too many items to check for archive suggestions."
+        };
+        archive_rejected(message)
+    };
+    if exclusions
+        .iter()
+        .any(|pattern| pattern.contains(['[', ']', '{', '}', '\\']) || pattern.contains("***"))
+    {
+        return Err(archive_rejected(
+            "FolderSync couldn’t check archive suggestions with these exclusion patterns.",
+        ));
+    }
+    let inspect_error = |err| archive_rejected(format!("Could not check this folder: {err}."));
+    let mut names = BTreeSet::new();
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(root).map_err(inspect_error)? {
+        if visit() {
+            return Err(interrupted());
+        }
+        let entry = entry.map_err(inspect_error)?;
+        if let Ok(name) = entry.file_name().into_string() {
+            if entry.file_type().map_err(inspect_error)?.is_dir()
+                && !archived.contains(&name)
+                && !archive_excluded(&format!("{name}/"), exclusions)
+                && !name.ends_with(crate::archive_transaction::ARCHIVE_PARTIAL_SUFFIX)
+            {
+                folders.push(name.clone());
+            }
+            names.insert(canonical_case_fold(&name));
+        }
+    }
+
+    folders.sort_unstable();
+    let mut result = Vec::new();
+    for folder in folders {
+        if visit() {
+            return Err(interrupted());
+        }
+        let zip = format!("{folder}.zip");
+        if archive_excluded(&zip, exclusions)
+            || !validate_names(&[&zip]).is_empty()
+            || names.contains(&canonical_case_fold(&zip))
+        {
+            continue;
+        }
+        let inputs = match archive_inputs(root, &folder, exclusions, &visit) {
+            Ok(inputs) => inputs,
+            Err(_) if stop() => return Err(interrupted()),
+            // A folder with unsupported entries or unreadable contents is ineligible.
+            Err(_) => continue,
+        };
+        let bytes = inputs
+            .files
+            .iter()
+            .map(|file| file.size)
+            .fold(0, u64::saturating_add);
+        let latest = inputs.files.iter().map(|file| file.modified_secs).max();
+        if let Some(candidate) = latest
+            .map(|latest| archive_candidate(folder, inputs.files.len() as u64, bytes, latest, now))
+        {
+            result.push(ArchiveSuggestion {
+                candidate,
+                fingerprint: archive_input_fingerprint(&inputs.files, bytes),
+            });
+        }
+    }
+    if stop() {
+        return Err(interrupted());
+    }
+    Ok(result)
+}
 
 pub(crate) fn collection_name(collection: &CloudCollection) -> &str {
     collection
@@ -154,6 +268,7 @@ pub(crate) fn check_archive_selection(
 pub(crate) struct ArchiveInputs {
     pub(crate) files: Vec<ArchiveFile>,
     pub(crate) original_bytes: u64,
+    pub(crate) original_files: u64,
 }
 
 pub(crate) fn archive_inputs(
@@ -162,11 +277,71 @@ pub(crate) fn archive_inputs(
     exclusions: &BTreeSet<String>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ArchiveInputs, ManagerError> {
+    archive_inputs_with_repairs(
+        root,
+        folder,
+        exclusions,
+        &ArchiveNameRepairs::default(),
+        cancelled,
+    )
+}
+
+/// Projects the exact same-parent repairs without changing the Mac's files.
+#[derive(Default)]
+pub(crate) struct ArchiveNameRepairs<'a>(BTreeMap<&'a str, &'a str>);
+
+impl<'a> ArchiveNameRepairs<'a> {
+    pub(crate) fn for_folder(folder: &str, repairs: &'a [NameRename]) -> Self {
+        let prefix = format!("{folder}/");
+        Self(
+            repairs
+                .iter()
+                .filter(|repair| repair.from.starts_with(&prefix))
+                .map(|repair| {
+                    (
+                        repair.from.as_str(),
+                        repair.to.rsplit('/').next().expect("rename leaf"),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn path(&self, original: String) -> String {
+        if self.is_empty() {
+            return original;
+        }
+        let mut repaired = String::with_capacity(original.len());
+        let mut end = 0;
+        for component in original.split('/') {
+            end += component.len();
+            if !repaired.is_empty() {
+                repaired.push('/');
+            }
+            repaired.push_str(self.0.get(&original[..end]).copied().unwrap_or(component));
+            end += 1;
+        }
+        repaired
+    }
+}
+
+pub(crate) fn archive_inputs_with_repairs(
+    root: &Path,
+    folder: &str,
+    exclusions: &BTreeSet<String>,
+    repairs: &ArchiveNameRepairs<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ArchiveInputs, ManagerError> {
     fn walk(
         root: &Path,
         device: u64,
         relative: &str,
         exclusions: &BTreeSet<String>,
+        repairs: &ArchiveNameRepairs<'_>,
         cancelled: &dyn Fn() -> bool,
         result: &mut ArchiveInputs,
     ) -> io::Result<()> {
@@ -197,13 +372,17 @@ pub(crate) fn archive_inputs(
                 ));
             }
             if metadata.is_dir() {
-                walk(root, device, &relative, exclusions, cancelled, result)?;
+                walk(
+                    root, device, &relative, exclusions, repairs, cancelled, result,
+                )?;
             } else if metadata.is_file() {
+                result.original_files = result.original_files.saturating_add(1);
                 result.original_bytes = result.original_bytes.saturating_add(metadata.len());
-                if !archive_excluded(&relative, exclusions) {
+                let repaired = repairs.path(relative);
+                if !archive_excluded(&repaired, exclusions) {
                     result
                         .files
-                        .push(ArchiveFile::from_metadata(relative, &metadata)?);
+                        .push(ArchiveFile::from_metadata(repaired, &metadata)?);
                 }
             } else if !metadata.file_type().is_symlink() || !archive_excluded(&relative, exclusions)
             {
@@ -218,11 +397,21 @@ pub(crate) fn archive_inputs(
     let mut inputs = ArchiveInputs {
         files: Vec::new(),
         original_bytes: 0,
+        original_files: 0,
     };
     let device = fs::symlink_metadata(root)
         .map_err(|err| archive_rejected(format!("Could not inspect the mapping root: {err}.")))?
         .dev();
-    walk(root, device, folder, exclusions, cancelled, &mut inputs).map_err(|err| {
+    walk(
+        root,
+        device,
+        folder,
+        exclusions,
+        repairs,
+        cancelled,
+        &mut inputs,
+    )
+    .map_err(|err| {
         archive_rejected(format!(
             "Could not inspect the original folder `{folder}`: {err}."
         ))

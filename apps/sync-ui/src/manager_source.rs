@@ -34,24 +34,24 @@ use sync_core::{
 };
 use sync_manager::{
     AccountError, AccountRecord, AccountService, AccountServiceConfig, AddDriveAccountRequest,
-    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveState, BisyncLauncher,
-    CollectionCandidate, CommandOutcome, ControlledShutdownOutcome, DarwinFinderNotifier,
-    DriveAuthorization, FilterChangePreview, FilterMigrationPhase, FinderActionDispatch,
-    FinderNotifier, FolderSizeSnapshot, FolderSizeStatus, ImportAccountRequest, InitializeCommand,
-    ManagerConfig, ManagerError, ManagerEvent, MappingStatusSnapshot, NameRenameBatch,
-    NoopFinderNotifier, OperationCanceller, OperationHandle, PreflightPhase, PreparedDraft,
-    PreparedFirstSync, RecoveryCopySide, RunRecord, SecretString, SideClassification,
-    SkippedCollection, StatusSnapshot, SyncManager, ValidatedFinderAction, WizardInventoryCache,
-    detect_volume_identity, init::inspect_local_endpoint_with_progress,
-    inspect_local_endpoint_detailed,
+    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveFolderListing, ArchiveLaterReview,
+    ArchiveState, BisyncLauncher, CollectionCandidate, CommandOutcome, ControlledShutdownOutcome,
+    DarwinFinderNotifier, DriveAuthorization, FilterChangePreview, FilterMigrationPhase,
+    FinderActionDispatch, FinderNotifier, FolderSizeSnapshot, FolderSizeStatus,
+    ImportAccountRequest, InitializeCommand, ManagerConfig, ManagerError, ManagerEvent,
+    MappingStatusSnapshot, NameRenameBatch, NoopFinderNotifier, OperationCanceller,
+    OperationHandle, PreflightPhase, PreparedDraft, PreparedFirstSync, RecoveryCopySide, RunRecord,
+    SecretString, SideClassification, SkippedCollection, StatusSnapshot, SyncManager,
+    ValidatedFinderAction, WizardInventoryCache, detect_volume_identity,
+    init::inspect_local_endpoint_with_progress, inspect_local_endpoint_detailed,
 };
 
 use crate::{
     contract::{
-        AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, AttentionItem,
-        AttentionKind, AttentionPriority, CloudFolderCandidate, DemoPreset,
-        FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize, IconKind,
-        InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
+        AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveReviewDetails,
+        ArchiveSuggestions, AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate,
+        DemoPreset, FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize,
+        IconKind, InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
         RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
         RunPhase, RunRecordSnapshot, STOPPED_RUN_MESSAGE, ScheduledCheck, ScreenRoute,
         StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
@@ -212,6 +212,7 @@ enum WorkerCmd {
     WizardProgress(u64, String, usize),
     WizardWaiting(u64, String, Option<MappingId>),
     WizardChecked(u64, Option<Box<WizardCheckResult>>),
+    ArchiveDetailChecked(Result<ArchiveDetailResult, String>),
     AuthorizationReady(SecretString),
     AccountOperationFinished(Result<AccountRecord, String>),
     SystemActionCompleted {
@@ -223,6 +224,23 @@ enum WorkerCmd {
         timeout: Duration,
     },
     ShutdownNow,
+}
+
+enum ArchiveDetailResult {
+    List(ArchiveFolderListing),
+    Review(ArchiveLaterReview),
+}
+
+enum ArchiveDetailRequest {
+    List {
+        mapping_id: MappingId,
+        refresh: bool,
+    },
+    Review {
+        mapping_id: MappingId,
+        folder: String,
+        originals: Option<PathBuf>,
+    },
 }
 
 struct WorkerWakeState {
@@ -679,6 +697,10 @@ struct WorkerState {
     requested_wizard_check: Option<RequestedWizardCheck>,
     wizard_inventory: Arc<Mutex<WizardInventoryCache>>,
     running_wizard_check: Option<RunningWizardCheck>,
+    archive_suggestions: Option<ArchiveSuggestions>,
+    archive_suggestion_request: Option<ArchiveDetailRequest>,
+    archive_suggestion_worker: Option<(ProcessControl, JoinHandle<()>)>,
+    archive_review: Option<ArchiveLaterReview>,
     requested_folder_size: Option<String>,
     inspected_run: Option<InspectedRunSnapshot>,
     recovery_checklist: Option<RecoveryChecklistData>,
@@ -756,6 +778,10 @@ fn manager_worker_main(
         requested_wizard_check: None,
         wizard_inventory: Arc::default(),
         running_wizard_check: None,
+        archive_suggestions: None,
+        archive_suggestion_request: None,
+        archive_suggestion_worker: None,
+        archive_review: None,
         requested_folder_size: None,
         inspected_run: None,
         recovery_checklist: None,
@@ -888,6 +914,32 @@ fn manager_worker_main(
                         check.waiting = false;
                         check.holder = None;
                         need_emit = true;
+                    }
+                }
+                WorkerCmd::ArchiveDetailChecked(result) => {
+                    if let Some((control, worker)) = state.archive_suggestion_worker.take() {
+                        let _ = worker.join();
+                        if control.check().is_ok()
+                            && let Some(view) = &mut state.archive_suggestions
+                        {
+                            view.checking = false;
+                            match result {
+                                Ok(ArchiveDetailResult::List(listing)) => {
+                                    view.suggestions = listing.suggestions;
+                                    view.eligible = listing.eligible;
+                                }
+                                Ok(ArchiveDetailResult::Review(review)) => {
+                                    view.review = Some(ArchiveReviewDetails {
+                                        candidate: review.candidate.clone(),
+                                        holding_path: review.holding_path.clone(),
+                                        name_repair_count: review.name_repairs.len(),
+                                    });
+                                    state.archive_review = Some(review);
+                                }
+                                Err(message) => view.message = Some(message),
+                            }
+                            need_emit = true;
+                        }
                     }
                 }
                 WorkerCmd::WizardWaiting(generation, label, holder) => {
@@ -1117,6 +1169,7 @@ fn manager_worker_main(
                         continue;
                     }
                     finish_wizard_worker(&mut state);
+                    finish_archive_suggestions(&mut state);
                     if let Some(mgr) = state.mgr.take() {
                         match mgr.controlled_shutdown(timeout) {
                             Ok(outcome) => {
@@ -1163,6 +1216,7 @@ fn manager_worker_main(
                 }
                 WorkerCmd::ShutdownNow => {
                     finish_wizard_worker(&mut state);
+                    finish_archive_suggestions(&mut state);
                     stop_flag.store(true, Ordering::Relaxed);
                     if state.reconnecting_account.is_some()
                         && let Some(mgr) = &state.mgr
@@ -1241,9 +1295,11 @@ fn manager_worker_main(
             );
         }
         start_wizard_check(&mut state);
+        start_archive_suggestions(&mut state);
     }
 
     finish_wizard_worker(&mut state);
+    finish_archive_suggestions(&mut state);
     stop_flag.store(true, Ordering::Relaxed);
     inbox.close();
     ui_slot.close();
@@ -1293,6 +1349,7 @@ fn activity_run_start_message(mode: &str, mapping_name: &str) -> String {
         "filter_move" => {
             format!("Moving newly excluded items out of Google Drive for {mapping_name}.")
         }
+        "archive_rebaseline" => format!("Checking the synced archive for {mapping_name}."),
         _ => format!("Sync started for {mapping_name}."),
     }
 }
@@ -1607,10 +1664,68 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             state.name_rename_history.remove(&mapping_id);
             true
         }
-        ManagerEvent::RecoveryOpened {
-            mapping_id, cause, ..
+        ManagerEvent::ArchiveStarted {
+            mapping_id, folder, ..
+        } => {
+            let name = activity_mapping_name(state, &mapping_id);
+            push_ui_event(
+                state,
+                format!("Preparing to archive {folder} in {name}."),
+                Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+            );
+            true
+        }
+        ManagerEvent::ArchiveStopped { mapping_id, .. } => {
+            state.recent_runs_dirty = true;
+            let name = activity_mapping_name(state, &mapping_id);
+            push_ui_event(
+                state,
+                format!("Archive stopped for {name}. FolderSync will continue at the next sync."),
+                Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+            );
+            true
+        }
+        ManagerEvent::ArchiveCompleted {
+            mapping_id,
+            folder,
+            files,
+            ..
         } => {
             state.recent_runs_dirty = true;
+            if let Some(view) = &mut state.archive_suggestions
+                && view.mapping_id == mapping_id
+            {
+                view.eligible.retain(|item| item.name != folder);
+                view.suggestions
+                    .retain(|item| item.candidate.name != folder);
+            }
+            let count = crate::contract::format_count(files);
+            let unit = if files == 1 { "file" } else { "files" };
+            push_ui_event(
+                state,
+                format!(
+                    "Archived {folder} as {folder}.zip — {count} {unit} moved to Archived Originals"
+                ),
+                Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+            );
+            true
+        }
+        ManagerEvent::RecoveryOpened {
+            mapping_id,
+            cause,
+            reason_kind,
+            ..
+        } => {
+            state.recent_runs_dirty = true;
+            if reason_kind == "archive_later" {
+                let name = activity_mapping_name(state, &mapping_id);
+                push_ui_event(
+                    state,
+                    format!("Archive needs review for {name}. {cause}"),
+                    Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+                );
+                return true;
+            }
             if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id)
                 && state.wizard.filter_migration_progress.is_none()
                 && !state.wizard.first_sync_stopping
@@ -1753,6 +1868,11 @@ fn handle_ui_command(
         UiCommand::WizardLeave
             | UiCommand::DismissRecoveryChangeError(_)
             | UiCommand::RefreshArchivedOriginals(_)
+            | UiCommand::CheckArchiveSuggestions { .. }
+            | UiCommand::CancelArchiveSuggestionCheck(_)
+            | UiCommand::DismissArchiveSuggestion { .. }
+            | UiCommand::ReviewArchive { .. }
+            | UiCommand::CancelArchiveReview(_)
     ) {
         state.status_notice = None;
         state.action_error = None;
@@ -1795,6 +1915,139 @@ fn handle_ui_command(
         UiCommand::RefreshArchivedOriginals(id) => {
             if let Some(mgr) = &state.mgr {
                 record_mgr_result(state, mgr.refresh_archived_originals(&id));
+            }
+            (None, None)
+        }
+        UiCommand::CheckArchiveSuggestions {
+            mapping_id,
+            refresh,
+        } => {
+            if let Some((control, _)) = &state.archive_suggestion_worker {
+                control.cancel();
+            }
+            state.archive_suggestion_request = Some(ArchiveDetailRequest::List {
+                mapping_id: mapping_id.clone(),
+                refresh,
+            });
+            state.archive_review = None;
+            state.archive_suggestions = Some(ArchiveSuggestions {
+                mapping_id,
+                checking: true,
+                suggestions: Vec::new(),
+                message: None,
+                eligible: Vec::new(),
+                reviewing: None,
+                review: None,
+            });
+            (None, None)
+        }
+        UiCommand::CancelArchiveSuggestionCheck(id) => {
+            if state
+                .archive_suggestions
+                .as_ref()
+                .is_some_and(|view| view.mapping_id == id)
+            {
+                if let Some((control, _)) = &state.archive_suggestion_worker {
+                    control.cancel();
+                }
+                state.archive_suggestion_request = None;
+                state.archive_suggestions = None;
+                state.archive_review = None;
+            }
+            (None, None)
+        }
+        UiCommand::DismissArchiveSuggestion {
+            mapping_id,
+            folder,
+            fingerprint,
+        } => {
+            if let (Some(mgr), Some(view)) = (&state.mgr, &mut state.archive_suggestions)
+                && view.mapping_id == mapping_id
+                && !view.checking
+            {
+                view.message = mgr
+                    .dismiss_archive_suggestion(&mapping_id, &folder, &fingerprint)
+                    .err()
+                    .map(|error| error.cause());
+                if view.message.is_none() {
+                    view.suggestions
+                        .retain(|item| item.candidate.name != folder);
+                }
+            }
+            (None, None)
+        }
+        UiCommand::ReviewArchive {
+            mapping_id,
+            folder,
+            originals,
+        } => {
+            if let Some(view) = state
+                .archive_suggestions
+                .as_mut()
+                .filter(|view| view.mapping_id == mapping_id)
+            {
+                if let Some((control, _)) = &state.archive_suggestion_worker {
+                    control.cancel();
+                }
+                view.checking = true;
+                view.message = None;
+                view.review = None;
+                state.archive_review = None;
+                view.reviewing = Some(folder.clone());
+                state.archive_suggestion_request = Some(ArchiveDetailRequest::Review {
+                    mapping_id,
+                    folder,
+                    originals: originals.map(PathBuf::from),
+                });
+            }
+            (None, None)
+        }
+        UiCommand::CancelArchiveReview(id) => {
+            if let Some(view) = state
+                .archive_suggestions
+                .as_mut()
+                .filter(|view| view.mapping_id == id)
+                && view.reviewing.is_some()
+            {
+                if let Some((control, _)) = &state.archive_suggestion_worker {
+                    control.cancel();
+                }
+                state.archive_suggestion_request = None;
+                view.checking = false;
+                view.reviewing = None;
+                view.review = None;
+                state.archive_review = None;
+                view.message = None;
+            }
+            (None, None)
+        }
+        UiCommand::StartArchive(id) => {
+            if let (Some(mgr), Some(view)) = (&state.mgr, &mut state.archive_suggestions)
+                && view.mapping_id == id
+                && !view.checking
+                && let Some(review) = state.archive_review.take()
+            {
+                if let Err(error) = mgr.archive_later(review.clone()) {
+                    view.message = Some(error.cause());
+                    state.archive_review = Some(review);
+                } else {
+                    view.reviewing = None;
+                    view.review = None;
+                }
+            }
+            (None, None)
+        }
+        UiCommand::ResolveArchive {
+            mapping_id,
+            restore,
+        } => {
+            if let Some(mgr) = &state.mgr {
+                let result = if restore {
+                    mgr.restore_archive_later(&mapping_id)
+                } else {
+                    mgr.finish_archive_later(&mapping_id)
+                };
+                record_mgr_result(state, result);
             }
             (None, None)
         }
@@ -3484,7 +3737,11 @@ fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
             } else {
                 Some(false)
             };
-            let first_case = report.open_cases.first();
+            let archive_case = report
+                .open_cases
+                .iter()
+                .find(|view| view.case.reason_kind == "archive_later");
+            let first_case = archive_case.or_else(|| report.open_cases.first());
             let cause = first_case
                 .map(|c| c.case.cause.clone())
                 .unwrap_or_else(|| "Recovery review requested.".to_owned());
@@ -3495,7 +3752,7 @@ fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
                 .and_then(|c| c.case.run_id.clone())
                 .or_else(|| report.recent_runs.first().map(|r| r.id.clone()));
 
-            let recovery_copies = match latest_run_id.as_ref() {
+            let recovery_copies = match latest_run_id.as_ref().filter(|_| archive_case.is_none()) {
                 Some(rid) => match mgr.list_recovery_copies(rid) {
                     Ok(list) => list
                         .into_iter()
@@ -3985,6 +4242,55 @@ fn start_wizard_check(state: &mut WorkerState) {
         control,
         worker,
     });
+}
+
+fn start_archive_suggestions(state: &mut WorkerState) {
+    if state.archive_suggestion_worker.is_some() {
+        return;
+    }
+    let (Some(mgr), Some(request)) = (state.mgr.clone(), state.archive_suggestion_request.take())
+    else {
+        return;
+    };
+    let control = ProcessControl::default();
+    let scan_control = control.clone();
+    let inbox = state.inbox.clone();
+    let worker = thread::spawn(move || {
+        let result = match request {
+            ArchiveDetailRequest::List {
+                mapping_id,
+                refresh,
+            } => mgr
+                .archive_folder_listing(&mapping_id, refresh, &scan_control)
+                .map(ArchiveDetailResult::List),
+            ArchiveDetailRequest::Review {
+                mapping_id,
+                folder,
+                originals,
+            } => mgr
+                .preview_archive_later_controlled(
+                    &mapping_id,
+                    &folder,
+                    originals.as_deref(),
+                    &scan_control,
+                )
+                .map(ArchiveDetailResult::Review),
+        };
+        inbox.push_cmd(WorkerCmd::ArchiveDetailChecked(
+            result.map_err(|error| error.cause()),
+        ));
+    });
+    state.archive_suggestion_worker = Some((control, worker));
+}
+
+fn finish_archive_suggestions(state: &mut WorkerState) {
+    state.archive_suggestion_request = None;
+    state.archive_suggestions = None;
+    state.archive_review = None;
+    if let Some((control, worker)) = state.archive_suggestion_worker.take() {
+        control.cancel();
+        let _ = worker.join();
+    }
 }
 
 fn wizard_check_result<T>(
@@ -5255,6 +5561,8 @@ fn project_ui_snapshot(
             available_actions: available_actions(&mapping_state),
             scheduling_enabled: m.scheduling_enabled,
             filter_migration_held: m.filter_migration_held,
+            archive_move_held: m.archive_move_held,
+            archive_move_cause: m.archive_move_cause.clone(),
             volume_issue: (m.readiness == Readiness::VolumeUnavailable)
                 .then(|| m.status_text.trim_end_matches(" (paused)").to_owned()),
             schedule_minutes: (m.schedule_interval_secs / 60).max(1) as u32,
@@ -5319,6 +5627,7 @@ fn project_ui_snapshot(
         active_run,
         active_bandwidth_limit_mib_s: mgr_snap.active_bandwidth_limit_mib_s,
         archives: mgr_snap.archives,
+        archive_suggestions: state.archive_suggestions.clone(),
         queue_order: mgr_snap.queue_order,
         active_job_mapping_id: mgr_snap.active_job_mapping_id,
         attention_items,
@@ -5536,20 +5845,37 @@ fn build_real_attention_items(
                     priority: AttentionPriority::Recovery,
                     mapping_id: Some(m.id.clone()),
                     mapping_name: Some(m.display_name.clone()),
-                    pill_label: "Recovery required".to_owned(),
+                    pill_label: if m.archive_move_held {
+                        "Archive needs review"
+                    } else {
+                        "Recovery required"
+                    }
+                    .to_owned(),
                     pill_tone: Tone::Err,
                     icon: IconKind::Octagon,
                     is_error_accent: true,
-                    title: format!("{} · recovery required", m.display_name),
-                    cause: match &m.modifier {
-                        StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| "The last sync could not safely continue.".to_owned()),
+                    title: if m.archive_move_held {
+                        format!("{} · archive needs review", m.display_name)
+                    } else {
+                        format!("{} · recovery required", m.display_name)
+                    },
+                    cause: m
+                        .archive_move_cause
+                        .clone()
+                        .or_else(|| match &m.modifier {
+                            StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "The last sync could not safely continue.".to_owned()),
                     what_did:
                         "Kept the sync state and recovery copies intact and held this mapping."
                             .to_owned(),
-                    next_step: "Choose Start recovery… to check the saved sync state.".to_owned(),
+                    next_step: if m.archive_move_held {
+                        "Open recovery to finish the archive or put the moved files back."
+                    } else {
+                        "Choose Start recovery… to check the saved sync state."
+                    }
+                    .to_owned(),
                     kind: AttentionKind::RecoveryRequired {
                         cause_kind: RecoveryCauseKind::Interrupted,
                     },
@@ -5834,6 +6160,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
         active_run: None,
         active_bandwidth_limit_mib_s: None,
         archives: Vec::new(),
+        archive_suggestions: None,
         queue_order: Vec::new(),
         active_job_mapping_id: None,
         attention_items: Vec::new(),

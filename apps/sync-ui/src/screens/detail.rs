@@ -16,7 +16,9 @@ use crate::contract::{
     UiCommand, UiSnapshot, format_bytes,
 };
 use crate::screens::AppController;
-use crate::screens::wizard::{choose_folder, recovery_drive_row};
+use crate::screens::wizard::{
+    archive_file_summary, archive_time_saved, choose_folder, recovery_drive_row,
+};
 use crate::theme::{
     BtnKind, CARD_ACTION_MARGIN, HEADER_BOTTOM_MARGIN, HEADER_GAP, KV_ROW_GAP, Palette, S_CAPTION,
     S_COMPACT, S_SMALL, S_TINY, app_button, card, card_title, focus_ring, icon, kv_row,
@@ -1018,6 +1020,41 @@ fn render_detail(
                 .child(locations_card)
                 .child(subfolders_card),
         );
+    if m.state.readiness() == Readiness::Ready {
+        content = content.child(render_archive_suggestions(&ctrl, snap, m));
+    }
+    if m.archive_move_held {
+        let mut row = view().flex_row().gap(px(8.0)).flex_wrap();
+        for (label, restore) in [
+            ("Finish archive", false),
+            ("Put the moved files back", true),
+        ] {
+            let sender = ctrl.clone();
+            let mapping_id = m.id.clone();
+            row = row.child(app_button(
+                label,
+                BtnKind::Default,
+                false,
+                m.state.execution != sync_core::Execution::Idle,
+                None,
+                None,
+                move || {
+                    sender.send(UiCommand::ResolveArchive {
+                        mapping_id: mapping_id.clone(),
+                        restore,
+                    })
+                },
+            ));
+        }
+        content = content.child(
+            card()
+                .child(card_title("Archive needs review"))
+                .when_some(m.archive_move_cause.as_ref(), |card, cause| {
+                    card.child(text(cause.clone()).text_color(p.fg))
+                })
+                .child(row),
+        );
+    }
     let originals: Vec<_> = snap
         .archives
         .iter()
@@ -1027,7 +1064,7 @@ fn render_detail(
         .collect();
     if !originals.is_empty() {
         let mut original_card = card().child(card_title("Archived originals")).child(
-            text("After first sync finishes, these folders are yours to move or delete in Finder.")
+            text("These folders are yours to move or delete in Finder.")
                 .text_size(px(S_SMALL))
                 .text_color(p.muted),
         );
@@ -1078,6 +1115,312 @@ fn render_detail(
             .w_full()
             .child(schedule_card)
             .child(recovery_card),
+    )
+}
+
+fn render_archive_suggestions(
+    ctrl: &AppController,
+    snap: &UiSnapshot,
+    mapping: &MappingSnapshot,
+) -> View {
+    let id = &mapping.id;
+    let p = Palette::current();
+    let latest = snap
+        .archive_suggestions
+        .as_ref()
+        .filter(|view| &view.mapping_id == id);
+    let checking = latest.is_some_and(|view| view.checking);
+    let can_archive = mapping.state.execution == sync_core::Execution::Idle
+        && mapping.state.intent == sync_core::Intent::Enabled
+        && mapping
+            .last_run
+            .as_ref()
+            .is_some_and(|run| run.outcome == sync_core::RunOutcome::Success)
+        && !mapping.filter_migration_held
+        && mapping.unreviewed_conflicts.is_none();
+    let check = ctrl.clone();
+    let mapping_id = id.clone();
+    let mut section = card()
+        .test_id("archive-suggestions")
+        .child(card_title("Archive suggestions"))
+        .child(
+            view().items_start().child(
+                app_button(
+                    "Check for suggestions",
+                    BtnKind::Default,
+                    false,
+                    checking,
+                    None,
+                    None,
+                    move || {
+                        check.send(UiCommand::CheckArchiveSuggestions {
+                            mapping_id: mapping_id.clone(),
+                            refresh: true,
+                        });
+                    },
+                )
+                .test_id("archive-suggestions-check"),
+            ),
+        );
+    if let Some(latest) = latest {
+        if latest.reviewing.is_some() {
+            let cancel = ctrl.clone();
+            let mapping_id = latest.mapping_id.clone();
+            return section.child(
+                nsh_base::dialog()
+                    .label("Review archive")
+                    .on_cancel(move || {
+                        cancel.send(UiCommand::CancelArchiveReview(mapping_id.clone()));
+                    })
+                    .child(
+                        view()
+                            .flex_col()
+                            .w_full()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .p(px(12.0))
+                            .child(
+                                card()
+                                    .w_full()
+                                    .max_w(px(540.0))
+                                    .child(render_archive_review(ctrl, latest, can_archive)),
+                            ),
+                    ),
+            );
+        }
+        if can_archive && !checking && !latest.eligible.is_empty() {
+            let sender = ctrl.clone();
+            let mapping_id = id.clone();
+            section = section.child(
+                view().items_start().child(
+                    select()
+                        .accessibility_label("Archive this folder")
+                        .items(
+                            latest
+                                .eligible
+                                .iter()
+                                .map(|item| SelectItem::new(item.name.clone(), item.name.clone()))
+                                .collect::<Vec<_>>(),
+                        )
+                        .trigger(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .p(px(6.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(p.border)
+                                .cursor_pointer()
+                                .focus_visible(focus_ring)
+                                .child(text("Archive this folder…").text_color(p.fg))
+                                .child(text("▾").text_color(p.muted)),
+                        )
+                        .popup_style(move |style| {
+                            style
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(p.border)
+                                .rounded(px(8.0))
+                                .p(px(4.0))
+                        })
+                        .on_change(move |value: &Option<SharedString>| {
+                            if let Some(folder) = value {
+                                sender.send(UiCommand::ReviewArchive {
+                                    mapping_id: mapping_id.clone(),
+                                    folder: folder.to_string(),
+                                    originals: None,
+                                });
+                            }
+                        }),
+                ),
+            );
+        }
+        if let Some(message) = &latest.message {
+            section = section.child(
+                text(message.clone())
+                    .text_size(px(S_SMALL))
+                    .text_color(p.muted),
+            );
+        } else if checking || latest.suggestions.is_empty() {
+            section = section.child(
+                text(if checking {
+                    "Checking folders…"
+                } else {
+                    "No archive suggestions right now."
+                })
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+            );
+        }
+        for suggestion in &latest.suggestions {
+            let item = &suggestion.candidate;
+            let sender = ctrl.clone();
+            let folder = item.name.clone();
+            let mapping_id = id.clone();
+            let fingerprint = suggestion.fingerprint.clone();
+            let details = format!(
+                "{} · estimated savings {}",
+                archive_file_summary(item.file_count, item.bytes),
+                archive_time_saved(item.estimated_seconds_saved)
+            );
+            let archive = ctrl.clone();
+            let archive_id = id.clone();
+            let archive_folder = item.name.clone();
+            section = section.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        view()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(text(item.name.clone()))
+                            .child(text(details).text_size(px(S_SMALL)).text_color(p.muted)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .when(can_archive, |row| {
+                                row.child(
+                                    link_button("Archive this folder…", S_SMALL, move || {
+                                        archive.send(UiCommand::ReviewArchive {
+                                            mapping_id: archive_id.clone(),
+                                            folder: archive_folder.clone(),
+                                            originals: None,
+                                        });
+                                    })
+                                    .test_id(&format!("archive-review-{}", item.name)),
+                                )
+                            })
+                            .child(
+                                link_button("Not now", S_SMALL, move || {
+                                    sender.send(UiCommand::DismissArchiveSuggestion {
+                                        mapping_id: mapping_id.clone(),
+                                        folder: folder.clone(),
+                                        fingerprint: fingerprint.clone(),
+                                    });
+                                })
+                                .accessibility_label(format!(
+                                    "Dismiss archive suggestion for {}",
+                                    item.name
+                                ))
+                                .test_id(&format!("archive-suggestion-dismiss-{}", item.name)),
+                            ),
+                    ),
+            );
+        }
+    }
+    section
+}
+
+fn render_archive_review(
+    ctrl: &AppController,
+    view_model: &crate::contract::ArchiveSuggestions,
+    can_archive: bool,
+) -> View {
+    let p = Palette::current();
+    let folder = view_model.reviewing.as_deref().unwrap_or("");
+    let mut sheet = view()
+        .flex_col()
+        .gap(px(8.0))
+        .test_id("archive-review-sheet")
+        .child(card_title(format!("Archive {folder}?")));
+    if view_model.checking {
+        sheet = sheet.child(text("Checking the folder…").text_color(p.muted));
+    }
+    if let Some(message) = &view_model.message {
+        sheet = sheet.child(text(message.clone()).text_color(p.muted));
+    }
+    if let Some(review) = &view_model.review {
+        let item = &review.candidate;
+        let last_change = chrono::DateTime::from_timestamp(item.last_changed_unix_secs, 0)
+            .map_or_else(
+                || "Unknown".to_owned(),
+                |when| {
+                    when.with_timezone(&chrono::Local)
+                        .format("%b %-d, %Y")
+                        .to_string()
+                },
+            );
+        sheet = sheet
+            .child(text(archive_file_summary(item.file_count, item.bytes)))
+            .child(kv_row("Newest change", text(last_change).into_element()))
+            .child(kv_row("Estimated time saved", text(archive_time_saved(item.estimated_seconds_saved)).into_element()))
+            .child(text("Originals move to Archived Originals"))
+            .child(mono_text(review.holding_path.to_string_lossy().into_owned(), S_CAPTION, p.fg))
+            .when(review.name_repair_count > 0, |sheet| sheet.child(text(format!(
+                "{} {} will be fixed before archiving.",
+                review.name_repair_count, if review.name_repair_count == 1 { "name" } else { "names" }
+            ))))
+            .child(text("Google Drive copies move to this folder’s Recovery folder in Google Drive."))
+            .child(text("Google Docs, shortcuts, and other files outside the archive stay where they are. If the folder contains any of them on Google Drive, FolderSync stops the archive."));
+    }
+    let change = ctrl.clone();
+    let mapping_id = view_model.mapping_id.clone();
+    let folder = folder.to_owned();
+    if !view_model.checking {
+        sheet = sheet.child(
+            view().items_start().child(
+                link_button("Change…", S_SMALL, move || {
+                    let mapping_id = mapping_id.clone();
+                    let folder = folder.clone();
+                    choose_folder(
+                        change.clone(),
+                        "Choose Archived Originals folder",
+                        move |path| UiCommand::ReviewArchive {
+                            mapping_id,
+                            folder,
+                            originals: Some(path),
+                        },
+                    );
+                })
+                .test_id("archive-review-change-originals"),
+            ),
+        );
+    }
+    let start = ctrl.clone();
+    let cancel = ctrl.clone();
+    let id = view_model.mapping_id.clone();
+    let cancel_id = id.clone();
+    sheet.child(
+        view()
+            .flex_row()
+            .gap(px(8.0))
+            .flex_wrap()
+            .child(
+                app_button(
+                    "Cancel",
+                    BtnKind::Default,
+                    false,
+                    false,
+                    None,
+                    None,
+                    move || {
+                        cancel.send(UiCommand::CancelArchiveReview(cancel_id.clone()));
+                    },
+                )
+                .test_id("archive-review-cancel"),
+            )
+            .child(
+                app_button(
+                    "Archive",
+                    BtnKind::Primary,
+                    false,
+                    !can_archive || view_model.checking || view_model.review.is_none(),
+                    None,
+                    None,
+                    move || start.send(UiCommand::StartArchive(id.clone())),
+                )
+                .test_id("archive-review-confirm"),
+            ),
     )
 }
 
@@ -1274,6 +1617,129 @@ mod tests {
             app.screen()
                 .enabled("id:reveal-archive-original-Removed")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn detail_shows_passive_archive_suggestions_and_can_dismiss_one() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<DetailFixture>())).unwrap();
+        app.first_render().unwrap();
+        let content = |app: &Headless| app.screen().texts().join("\n");
+        assert!(content(&app).contains("Archive suggestions"));
+        assert!(content(&app).contains("Finished research"));
+        assert!(content(&app).contains("120 files"));
+        assert!(content(&app).contains("under 1 min"));
+        assert!(
+            app.screen()
+                .enabled("id:archive-suggestions-check")
+                .unwrap()
+        );
+        app.press("id:archive-suggestion-dismiss-Finished research")
+            .unwrap();
+        assert!(!content(&app).contains("Finished research"));
+        app.press("id:archive-suggestions-check").unwrap();
+        assert!(!content(&app).contains("Finished research"));
+    }
+
+    #[test]
+    fn detail_reviews_archive_destinations_before_confirmation() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<DetailFixture>())).unwrap();
+        app.first_render().unwrap();
+        app.press("id:archive-review-Finished research").unwrap();
+        let content = app.screen().texts().join("\n");
+        assert!(content.contains("Archive Finished research?"));
+        assert!(content.contains("120 files"));
+        assert!(content.contains("Newest change"));
+        assert!(content.contains("Estimated time saved"));
+        assert!(content.contains("FolderSync Archived Originals"));
+        assert!(content.contains("Recovery folder in Google Drive"));
+        assert!(content.contains("Google Docs, shortcuts"));
+        assert!(
+            app.screen()
+                .enabled("id:archive-review-change-originals")
+                .unwrap()
+        );
+        app.press("id:archive-review-cancel").unwrap();
+        assert!(!app.screen().texts().contains(&"Archive Finished research?"));
+        app.press("id:archive-review-Finished research").unwrap();
+        app.press("id:archive-review-confirm").unwrap();
+        assert!(
+            app.screen()
+                .enabled("id:reveal-archive-original-Finished research")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .enabled("id:archive-review-Finished research")
+                .is_err()
+        );
+    }
+
+    #[component]
+    fn InvalidArchiveLocationFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        render_archive_review(
+            &ctrl,
+            &crate::contract::ArchiveSuggestions {
+                mapping_id: MappingId::new("documents"),
+                checking: false,
+                suggestions: Vec::new(),
+                message: Some("The chosen folder must be on the same disk.".into()),
+                eligible: Vec::new(),
+                reviewing: Some("Finished".into()),
+                review: None,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn archive_review_keeps_change_available_after_invalid_location() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<InvalidArchiveLocationFixture>(),
+        ))
+        .unwrap();
+        app.first_render().unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"The chosen folder must be on the same disk.")
+        );
+        assert!(
+            app.screen()
+                .enabled("id:archive-review-change-originals")
+                .unwrap()
+        );
+        assert!(!app.screen().enabled("id:archive-review-confirm").unwrap());
+    }
+
+    #[component]
+    fn ArchiveHoldDetailFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let id = MappingId::new("documents");
+        ctrl.snapshot.update(|snap| {
+            let mapping = snap.mappings.iter_mut().find(|m| m.id == id).unwrap();
+            mapping.archive_move_held = true;
+            mapping.archive_move_cause =
+                Some("Archive copies could not be verified for Finished/changed.txt.".into());
+        });
+        detail_view(ctrl, id)
+    }
+
+    #[test]
+    fn detail_shows_archive_hold_cause_and_path() {
+        let mut config = EngineConfig::new(Root::of::<ArchiveHoldDetailFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let content = app.screen().texts().join("\n");
+        assert!(content.contains("Archive needs review"));
+        assert!(content.contains("Archive copies could not be verified for Finished/changed.txt."));
+        assert!(app.screen().enabled("text:Finish archive").unwrap());
+        assert!(
+            app.screen()
+                .enabled("text:Put the moved files back")
+                .unwrap()
         );
     }
 }

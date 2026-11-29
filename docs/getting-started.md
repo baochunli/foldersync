@@ -149,6 +149,10 @@ them to Git.
    recovery locations. **Review** shows the same path, and saved drafts keep
    your choice. After first sync, you can move or delete the originals in Finder.
    Leave active folders as ordinary files if you want individual edits to sync.
+   After setup, find **Archive suggestions** on the synced folder's page.
+   **Not now** hides a suggestion until its included files change. To archive
+   an eligible top-level folder later, choose **Archive this folder…**, review
+   the destinations, and choose **Archive**.
    [Archiving folders](household-guide.md#archive-folders-during-setup)
 5. In **Recovery copies**, review both paths. By default, local recovery uses
    `FolderSyncRecovery/<local-folder-name>` in the mapped folder's parent.

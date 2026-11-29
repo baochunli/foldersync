@@ -294,6 +294,23 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
                 let id = mid.clone();
                 let rid = latest_run_id_for(snap, mid);
                 match cause_kind {
+                    _ if snap
+                        .mapping(mid)
+                        .is_some_and(|mapping| mapping.archive_move_held) =>
+                    {
+                        actions = actions.child(
+                            app_button(
+                                "Review archive…",
+                                BtnKind::Primary,
+                                true,
+                                false,
+                                None,
+                                None,
+                                move || c1.open_recovery(id.clone()),
+                            )
+                            .test_id(&format!("review-archive-{mid}")),
+                        );
+                    }
                     RecoveryCauseKind::Interrupted => {
                         let id_run = mid.clone();
                         let rid_run = rid.clone();
@@ -628,8 +645,10 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
         } else {
             recovery_info.as_ref().map(|(_, _, n, _)| *n).unwrap_or(0)
         };
-        let detail_text = checklist
-            .map(|rc| rc.cause.clone())
+        let detail_text = m
+            .archive_move_cause
+            .clone()
+            .or_else(|| checklist.map(|rc| rc.cause.clone()))
             .or_else(|| recovery_info.as_ref().map(|(_, d, _, _)| d.clone()))
             .unwrap_or_default();
         let copies_part = match copies_count {
@@ -637,7 +656,7 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
             1 => "1 recovery copy was kept.".to_owned(),
             n => format!("{n} recovery copies were kept."),
         };
-        let evidence_line = if m.filter_migration_held {
+        let evidence_line = if m.filter_migration_held || m.archive_move_held {
             detail_text
         } else if detail_text.trim().is_empty() {
             copies_part
@@ -671,7 +690,7 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                                     .text_color(p.fg),
                             )
                             .child(link_button(
-                                if m.filter_migration_held {
+                                if m.filter_migration_held || m.archive_move_held {
                                     "Show run log"
                                 } else {
                                     "Show run log and recovery copies"
@@ -705,7 +724,7 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
             );
         }
 
-        if !copies_list.is_empty() {
+        if !m.archive_move_held && !copies_list.is_empty() {
             let mut copies_section = view()
                 .flex_col()
                 .gap(px(4.0))
@@ -809,8 +828,10 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                         move || c_recheck.send(UiCommand::InspectRecovery(id_recheck.clone())),
                     )),
                 );
-        } else if m.filter_migration_held {
-            let idle = matches!(m.state.execution, Execution::Idle | Execution::Interrupted);
+        } else if m.filter_migration_held || m.archive_move_held {
+            let archive = m.archive_move_held;
+            let idle = m.state.execution == Execution::Idle
+                || (!archive && m.state.execution == Execution::Interrupted);
             let can_resolve = idle && inspected_ok && identities_ok && orphan_alive == Some(false);
             let waiting = (!can_resolve).then_some("Waiting for recovery checks and the job slot");
             let mut actions = view()
@@ -820,20 +841,35 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                 .pt(px(4.0))
                 .child(
                     app_button(
-                        "Finish excluding",
+                        if archive {
+                            "Finish archive"
+                        } else {
+                            "Finish excluding"
+                        },
                         BtnKind::Primary,
                         false,
                         !can_resolve,
                         None,
                         waiting,
                         move || {
-                            c_run.send(UiCommand::ResolveFilterMigration {
-                                mapping_id: id_run.clone(),
-                                restore: false,
+                            c_run.send(if archive {
+                                UiCommand::ResolveArchive {
+                                    mapping_id: id_run.clone(),
+                                    restore: false,
+                                }
+                            } else {
+                                UiCommand::ResolveFilterMigration {
+                                    mapping_id: id_run.clone(),
+                                    restore: false,
+                                }
                             });
                         },
                     )
-                    .test_id("recovery-finish-excluding"),
+                    .test_id(if archive {
+                        "recovery-finish-archive"
+                    } else {
+                        "recovery-finish-excluding"
+                    }),
                 )
                 .child(
                     app_button(
@@ -844,13 +880,24 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                         None,
                         waiting,
                         move || {
-                            c_keep.send(UiCommand::ResolveFilterMigration {
-                                mapping_id: id_keep.clone(),
-                                restore: true,
+                            c_keep.send(if archive {
+                                UiCommand::ResolveArchive {
+                                    mapping_id: id_keep.clone(),
+                                    restore: true,
+                                }
+                            } else {
+                                UiCommand::ResolveFilterMigration {
+                                    mapping_id: id_keep.clone(),
+                                    restore: true,
+                                }
                             });
                         },
                     )
-                    .test_id("recovery-restore-exclusions"),
+                    .test_id(if archive {
+                        "recovery-restore-archive"
+                    } else {
+                        "recovery-restore-exclusions"
+                    }),
                 );
             if idle && inspected_ok && !can_resolve {
                 let c_recheck = ctrl.clone();
@@ -866,7 +913,11 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                 ));
             }
             body = body
-                .child(text("The run log lists files moved to Google Drive Recovery. Finish excluding to apply the new selection, or put the moved files back to keep the previous selection.").text_color(p.fg).pt(px(8.0)))
+                .child(text(if archive {
+                    "Finish archive checks the saved files and completes the archive. Put the moved files back returns them to available names in the synced folder."
+                } else {
+                    "The run log lists files moved to Google Drive Recovery. Finish excluding to apply the new selection, or put the moved files back to keep the previous selection."
+                }).text_color(p.fg).pt(px(8.0)))
                 .child(actions);
         } else {
             let can_resume =
@@ -931,7 +982,7 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                 );
         }
 
-        if !m.filter_migration_held {
+        if !m.filter_migration_held && !m.archive_move_held {
             body = body.child(
                 text("To get back a file: choose it in Show run log and recovery copies, then Copy to inspection folder…. FolderSync never puts it back into the synced folder for you.")
                     .text_size(px(S_SMALL))
@@ -1009,4 +1060,48 @@ fn attention_opens_the_last_engine_run_when_skips_lead_history() {
         .unwrap();
     mapping.recent_runs.truncate(1);
     assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
+}
+
+#[cfg(test)]
+#[component]
+fn ArchiveRecoveryFixture() -> impl IntoElement {
+    let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+    let id = MappingId::new("documents");
+    let cause = "Archive copies could not be verified for Finished/changed.txt.";
+    ctrl.snapshot.update(|snap| {
+        let mapping = snap.mappings.iter_mut().find(|m| m.id == id).unwrap();
+        mapping.archive_move_held = true;
+        mapping.archive_move_cause = Some(cause.into());
+        snap.recovery_checklist = Some(crate::contract::RecoveryChecklistData {
+            mapping_id: id.clone(),
+            inspected: true,
+            is_paused: false,
+            orphan_alive: Some(false),
+            has_ambiguous_case: false,
+            has_lock_file: false,
+            workdir_files: Vec::new(),
+            cause: cause.into(),
+            next_step: String::new(),
+            latest_run_id: None,
+            recovery_copies: Vec::new(),
+            identities_verified: true,
+            identity_check_detail: "Folder identities match.".into(),
+        });
+    });
+    recovery_view(ctrl, id)
+}
+
+#[test]
+fn archive_recovery_exposes_only_archive_actions_and_the_failed_path() {
+    use nsh_core::element::Root;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+    let mut app = Headless::start(EngineConfig::new(Root::of::<ArchiveRecoveryFixture>())).unwrap();
+    app.first_render().unwrap();
+    let shown = app.screen().texts().join("\n");
+    assert!(shown.contains("Finished/changed.txt"));
+    assert!(!shown.contains("Run normally and resume"));
+    assert!(!shown.contains("FolderSync never puts it back"));
+    assert!(app.screen().enabled("id:recovery-finish-archive").unwrap());
+    assert!(app.screen().enabled("id:recovery-restore-archive").unwrap());
 }

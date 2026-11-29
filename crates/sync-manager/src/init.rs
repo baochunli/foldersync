@@ -472,13 +472,9 @@ impl EndpointListing {
             .next()
             .map(|finding| finding.next_step.clone());
         result.name_findings = findings.map(|finding| finding.cause.clone()).collect();
-        let renamed_folders: BTreeSet<_> = planned
-            .iter()
-            .filter_map(|path| path.split('/').next())
-            .collect();
         result
             .archive_candidates
-            .retain(|candidate| !renamed_folders.contains(candidate.name.as_str()));
+            .retain(|candidate| !planned.contains(candidate.name.as_str()));
         Ok(result)
     }
 
@@ -589,6 +585,7 @@ impl EndpointListing {
         let now = Utc::now().timestamp();
         result.archive_candidates = archive_totals
             .into_iter()
+            .filter(|(name, _)| validate_names(&[format!("{name}.zip")]).is_empty())
             .map(|(name, (count, bytes, latest))| {
                 archive_candidate(name.to_owned(), count, bytes, latest, now)
             })

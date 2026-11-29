@@ -981,7 +981,7 @@ test("Overview and Detail show the next check and distinguish the wrong disk", a
   expect(app.texts()).toContain("A different disk named PhotoSSD is connected");
   await app.press("id:open-detail-documents");
   expect(app.texts()).toContain("In about 7 minutes");
-  expect(app.texts()).toContain("Watching for changes");
+  expect(app.texts()).toContain("Watching for changes · safety check every hour");
   expect(app.texts()).toContain("Last Google Drive check");
   expect(app.texts()).toContain("Fallback schedule");
   await app.press("id:nav-overview");

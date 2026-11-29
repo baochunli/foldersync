@@ -678,6 +678,10 @@ impl AccountService {
         &self.state_dir
     }
 
+    pub(crate) fn process_runner(&self) -> &dyn ProcessRunner {
+        self.process_runner.as_ref()
+    }
+
     /// Non-fatal startup diagnostics (such as recovery-needed missing configs
     /// with preserved `rclone.conf.old*` backups, or stale credentials left
     /// behind by an interrupted registration).

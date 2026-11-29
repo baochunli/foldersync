@@ -166,6 +166,21 @@ pub enum LsJsonError {
 }
 
 impl LsJsonRequest {
+    /// Uses the same qualified commands against absolute local fixture paths.
+    pub fn local_fixture(
+        engine: EngineIdentity,
+        config_path: PathBuf,
+    ) -> Result<Self, LsJsonError> {
+        validate_local_path("config_path", &config_path)?;
+        Ok(Self {
+            engine,
+            config_path,
+            remote_name: String::new(),
+            is_drive: false,
+            password_command: None,
+        })
+    }
+
     pub fn new(
         engine: EngineIdentity,
         config_path: PathBuf,
@@ -211,6 +226,10 @@ impl LsJsonRequest {
     }
 
     fn target(&self, subpath: &str) -> Result<OsString, LsJsonError> {
+        if self.remote_name.is_empty() {
+            validate_local_path("local fixture path", Path::new(subpath))?;
+            return Ok(subpath.into());
+        }
         if !subpath.is_empty() {
             if self.is_drive {
                 validate_remote_path_str(subpath)?;
@@ -338,6 +357,41 @@ impl LsJsonRequest {
         self.list_recursive_inventory(subpath, filters_file, runner, false)
     }
 
+    /// Full inventory for an archive: include objects normally hidden by Drive flags.
+    pub fn list_archive_inventory(
+        &self,
+        subpath: &str,
+        depth_one: bool,
+        runner: &dyn ProcessRunner,
+    ) -> Result<Vec<LsJsonEntry>, LsJsonError> {
+        let mut args = self.with_config_args(vec![
+            "lsjson".into(),
+            self.target(subpath)?,
+            "--hash-type=SHA-256".into(),
+            "--log-level=ERROR".into(),
+        ]);
+        if depth_one {
+            args.extend(["--max-depth".into(), "1".into()]);
+        } else {
+            args.push("--recursive".into());
+        }
+        if self.is_drive {
+            args.extend([
+                "--drive-skip-gdocs=false".into(),
+                "--drive-show-all-gdocs".into(),
+                "--drive-skip-shortcuts=false".into(),
+                "--drive-skip-dangling-shortcuts=false".into(),
+            ]);
+        }
+        let output = self.run(args, &QualificationManifest::embedded()?, runner)?;
+        if !output.output.stderr_text().trim().is_empty() {
+            return Err(LsJsonError::VerificationIncomplete {
+                reason: output.output.stderr_text(),
+            });
+        }
+        parse_lsjson_entries(&complete_stdout(&output)?)
+    }
+
     fn list_recursive_inventory(
         &self,
         subpath: &str,
@@ -383,8 +437,10 @@ impl LsJsonRequest {
         bandwidth_limit_mib_s: Option<u32>,
         runner: &dyn ProcessRunner,
     ) -> Result<(), LsJsonError> {
-        validate_remote_path_str(source)?;
-        validate_remote_path_str(destination)?;
+        if !self.remote_name.is_empty() {
+            validate_remote_path_str(source)?;
+            validate_remote_path_str(destination)?;
+        }
         validate_local_path("files_from_raw", files_from_raw)?;
         if remote_paths_overlap(source, destination) {
             return Err(RequestError::OverlappingPaths {
@@ -546,6 +602,29 @@ impl LsJsonRequest {
             ],
             runner,
         )?;
+        Ok(())
+    }
+
+    /// Uploads to a private archive staging name. The caller verifies the result.
+    pub fn stage_archive(
+        &self,
+        zip: &Path,
+        staging_path: &str,
+        bandwidth_limit_mib_s: Option<u32>,
+        runner: &dyn ProcessRunner,
+    ) -> Result<(), LsJsonError> {
+        validate_local_path("staged archive", zip)?;
+        validate_bandwidth_limit(bandwidth_limit_mib_s)?;
+        let mut args = vec![
+            "copyto".into(),
+            zip.as_os_str().into(),
+            self.target(staging_path)?,
+            "--immutable".into(),
+            "--ignore-existing".into(),
+            "--retries=1".into(),
+        ];
+        args.extend(bandwidth_limit_args(bandwidth_limit_mib_s));
+        self.run_command(args, runner)?;
         Ok(())
     }
 

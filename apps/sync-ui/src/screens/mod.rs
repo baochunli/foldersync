@@ -287,18 +287,31 @@ impl AppController {
     /// Navigates to a route in the content area.
     pub fn navigate(&self, route: ScreenRoute) {
         let previous = self.route.get_untracked();
-        if route != previous {
+        let changed = route != previous;
+        if changed {
             self.invalidate_picker_route();
             match previous {
                 ScreenRoute::AddMapping => self.send(UiCommand::WizardLeave),
                 ScreenRoute::MappingDetail(id) => {
-                    self.send(UiCommand::DismissRecoveryChangeError(id))
+                    self.send(UiCommand::DismissRecoveryChangeError(id.clone()));
+                    self.send(UiCommand::CancelArchiveSuggestionCheck(id));
                 }
                 _ => {}
             }
         }
         if let ScreenRoute::MappingDetail(id) = &route {
             self.send(UiCommand::RefreshArchivedOriginals(id.clone()));
+            if changed
+                && self.snapshot.with_untracked(|snap| {
+                    snap.mapping(id)
+                        .is_some_and(|m| m.state.readiness() == sync_core::Readiness::Ready)
+                })
+            {
+                self.send(UiCommand::CheckArchiveSuggestions {
+                    mapping_id: id.clone(),
+                    refresh: false,
+                });
+            }
         }
         self.route.set(route);
     }

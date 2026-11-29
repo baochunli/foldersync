@@ -16,19 +16,19 @@ use sync_core::{
     VolumeIdentity, VolumeKind, WallTime, apply_event, apply_user_action, available_actions,
 };
 use sync_manager::{
-    ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase, NameRename,
-    NameRenameBatch, init::SuggestedFolderInventory,
+    ArchiveChoices, ArchiveState, ArchiveStatus, ArchiveSuggestion, ExclusionMatch,
+    FilterMigrationPhase, NameRename, NameRenameBatch, init::SuggestedFolderInventory,
 };
 
 use crate::contract::{
-    AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, AttentionItem, AttentionKind,
-    AttentionPriority, CloudFolderCandidate, DemoActivityPhase, DemoPreset,
-    FilterMigrationProgress, FinderExtensionStatus, FolderSize, IconKind, InspectedRunSnapshot,
-    LocationCheck, MappingSnapshot, PreferencesSnapshot, RecoveryCauseKind, RecoveryChecklistData,
-    RecoveryCopyItem, RecoveryVolume, ReviewScenario, RunPhase, RunRecordSnapshot,
-    STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute, StatusModifier,
-    SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts,
-    VolumeSnapshot, WizardCheck, WizardDraft, WizardStep, is_low_space,
+    AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveReviewDetails,
+    ArchiveSuggestions, AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate,
+    DemoActivityPhase, DemoPreset, FilterMigrationProgress, FinderExtensionStatus, FolderSize,
+    IconKind, InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
+    RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
+    RunPhase, RunRecordSnapshot, STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck,
+    ScreenRoute, StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
+    UnreviewedConflicts, VolumeSnapshot, WizardCheck, WizardDraft, WizardStep, is_low_space,
 };
 use crate::system_actions::{RecordingSystemActions, SystemActions};
 
@@ -59,6 +59,7 @@ pub struct DemoSource {
     folder_creation: RefCell<Option<(u64, String)>>,
     next_event_id: RefCell<u64>,
     prior_account_status: RefCell<BTreeMap<AccountId, AccountStatus>>,
+    archive_suggestion_dismissed: Cell<bool>,
     system_actions: Arc<dyn SystemActions>,
 }
 
@@ -86,6 +87,7 @@ impl DemoSource {
             folder_creation: RefCell::new(None),
             next_event_id: RefCell::new(100),
             prior_account_status: RefCell::new(BTreeMap::new()),
+            archive_suggestion_dismissed: Cell::new(false),
             system_actions,
         }
     }
@@ -151,6 +153,7 @@ impl DemoSource {
                 self.saved_wizards.borrow_mut().clear();
                 *snap = build_snapshot(preset);
                 self.prior_account_status.borrow_mut().clear();
+                self.archive_suggestion_dismissed.set(false);
             }
             UiCommand::DismissError => {
                 snap.action_error = None;
@@ -163,6 +166,122 @@ impl DemoSource {
                 }
             }
             UiCommand::RefreshArchivedOriginals(_) => {}
+            UiCommand::CheckArchiveSuggestions { mapping_id, .. } => {
+                let eligible = (mapping_id.as_str() == "documents"
+                    && !snap.archives.iter().any(|item| {
+                        item.mapping_id == mapping_id && item.folder == "Finished research"
+                    }))
+                .then(|| {
+                    archive_candidate(
+                        "Finished research".into(),
+                        120,
+                        240_000,
+                        1_500_000_000,
+                        1_600_000_000,
+                    )
+                });
+                let suggestion = eligible
+                    .as_ref()
+                    .filter(|_| !self.archive_suggestion_dismissed.get())
+                    .map(|candidate| ArchiveSuggestion {
+                        candidate: candidate.clone(),
+                        fingerprint: "demo-archive-fingerprint".into(),
+                    });
+                snap.archive_suggestions = Some(ArchiveSuggestions {
+                    mapping_id,
+                    checking: false,
+                    suggestions: suggestion.into_iter().collect(),
+                    message: None,
+                    eligible: eligible.into_iter().collect(),
+                    reviewing: None,
+                    review: None,
+                });
+            }
+            UiCommand::CancelArchiveSuggestionCheck(id) => {
+                if snap
+                    .archive_suggestions
+                    .as_ref()
+                    .is_some_and(|view| view.mapping_id == id)
+                {
+                    snap.archive_suggestions = None;
+                }
+            }
+            UiCommand::DismissArchiveSuggestion {
+                mapping_id,
+                folder,
+                fingerprint,
+            } => {
+                if let Some(view) = snap.archive_suggestions.as_mut()
+                    && view.mapping_id == mapping_id
+                    && view.suggestions.iter().any(|item| {
+                        item.candidate.name == folder && item.fingerprint == fingerprint
+                    })
+                {
+                    view.suggestions
+                        .retain(|item| item.candidate.name != folder);
+                    self.archive_suggestion_dismissed.set(true);
+                }
+            }
+            UiCommand::ReviewArchive {
+                mapping_id,
+                folder,
+                originals,
+            } => {
+                if let Some(view) = snap
+                    .archive_suggestions
+                    .as_mut()
+                    .filter(|view| view.mapping_id == mapping_id)
+                    && let Some(candidate) = view
+                        .eligible
+                        .iter()
+                        .find(|item| item.name == folder)
+                        .cloned()
+                {
+                    view.reviewing = Some(folder.clone());
+                    view.review = Some(ArchiveReviewDetails {
+                        candidate,
+                        name_repair_count: 0,
+                        holding_path: PathBuf::from(
+                            originals
+                                .unwrap_or_else(|| "/Fixture/FolderSync Archived Originals".into()),
+                        )
+                        .join("Documents")
+                        .join(folder),
+                    });
+                }
+            }
+            UiCommand::CancelArchiveReview(id) => {
+                if let Some(view) = snap
+                    .archive_suggestions
+                    .as_mut()
+                    .filter(|view| view.mapping_id == id)
+                {
+                    view.review = None;
+                    view.reviewing = None;
+                }
+            }
+            UiCommand::StartArchive(id) => {
+                if let Some(view) = snap
+                    .archive_suggestions
+                    .as_mut()
+                    .filter(|view| view.mapping_id == id)
+                    && let Some(review) = view.review.take()
+                {
+                    let folder = review.candidate.name;
+                    view.reviewing = None;
+                    view.eligible.retain(|item| item.name != folder);
+                    view.suggestions
+                        .retain(|item| item.candidate.name != folder);
+                    snap.archives.push(ArchiveStatus {
+                        mapping_id: id,
+                        folder,
+                        state: ArchiveState::Complete,
+                        holding_path: Some(review.holding_path),
+                        original_bytes: Some(review.candidate.bytes),
+                    });
+                }
+            }
+            UiCommand::ResolveArchive { .. } => {}
             UiCommand::ChangeLocalRecoveryFolder { mapping_id, path } => {
                 let path = normalize_path(&path);
                 if let Some(index) = snap.mappings.iter().position(|m| m.id == mapping_id) {
@@ -3072,6 +3191,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             active_run: None,
             active_bandwidth_limit_mib_s: None,
             archives: Vec::new(),
+            archive_suggestions: None,
             queue_order: Vec::new(),
             attention_items: Vec::new(),
             recent_events: Vec::new(),
@@ -3118,6 +3238,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             active_run: None,
             active_bandwidth_limit_mib_s: None,
             archives: Vec::new(),
+            archive_suggestions: None,
             queue_order: Vec::new(),
             attention_items: Vec::new(),
             recent_events: Vec::new(),
@@ -3863,6 +3984,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         active_run,
         active_bandwidth_limit_mib_s: None,
         archives: Vec::new(),
+        archive_suggestions: None,
         queue_order: Vec::new(),
         attention_items: Vec::new(),
         recent_events,
@@ -3964,6 +4086,8 @@ fn make_mapping(
             .then(|| "Google Drive changes can't be watched for shared drives.".to_owned()),
         scheduling_enabled: state.readiness() == Readiness::Ready,
         filter_migration_held: false,
+        archive_move_held: false,
+        archive_move_cause: None,
         volume_issue: None,
         included_subfolders,
         total_subfolders,
