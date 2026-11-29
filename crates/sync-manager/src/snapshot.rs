@@ -85,6 +85,8 @@ pub struct MappingStatusSnapshot {
     pub retry_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub change_watch: Option<ChangeWatchSnapshot>,
+    #[serde(default)]
+    pub change_watch_unavailable_reason: Option<String>,
     pub active_generation_id: Option<GenerationId>,
     pub active_generation_fingerprint: Option<String>,
     pub last_run_id: Option<RunId>,

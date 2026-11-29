@@ -308,12 +308,18 @@ Perform on a Developer-ID-signed and notarized `FolderSync.app` built via `packa
 
 Add `--dry-run` to the usual owner-run `tests/qualification/run-drive.sh`
 arguments to print the manual skip scenarios for a disposable shared My Drive
-parent and APFS mapping. Use two independently authenticated accounts, check the skip in
-Activity and Mapping Detail, and confirm the history row has no engine
-artifacts. Exercise cross-root moves, revoked access, marker replacement,
-bearer expiry, unmount/remount, and the 24-hour full-check deadline.
+parent and APFS mapping. Use two independently authenticated accounts.
+Confirm the watched mapping shows an hourly safety check. After an unchanged
+check, confirm the diagnostic history row has no engine artifacts, Activity
+has no new row, and **Last run** keeps its previous time. Check that losing
+watch coverage immediately restores the configured fallback interval and
+that the hourly cadence returns when both watches recover. Exercise
+cross-root moves, revoked access, marker replacement, bearer expiry,
+unmount/remount, and the 24-hour full-check deadline.
 Record paired timing for unchanged checks and full listings, with separate
-evidence for real Drive and the packaged macOS app.
+evidence for real Drive and the packaged macOS app. If endpoint counts are
+available, verify that an unchanged check with fresh account evidence makes
+zero additional Drive requests.
 
 ### Live change triggers
 

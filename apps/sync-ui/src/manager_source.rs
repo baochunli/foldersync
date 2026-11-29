@@ -1602,21 +1602,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             );
             true
         }
-        ManagerEvent::RunSkipped {
-            check,
-            mapping_name,
-        } => {
-            state.recent_runs_dirty = true;
-            push_ui_event(
-                state,
-                format!("{mapping_name} · {}", unchanged_check_label(&check)),
-                Some((
-                    "Open mapping".to_owned(),
-                    ScreenRoute::MappingDetail(check.mapping_id),
-                )),
-            );
-            true
-        }
+        ManagerEvent::RunSkipped { .. } => false,
         ManagerEvent::NameRenamesRecorded { mapping_id, .. } => {
             state.name_rename_history.remove(&mapping_id);
             true
@@ -5029,13 +5015,10 @@ fn project_ui_snapshot(
         state.recent_runs_cache.clear();
         for m in &mgr_snap.mappings {
             let runs = mgr
-                .list_recent_run_history(&m.id, DEFAULT_RECENT_RUNS_FOR_UI)
+                .list_recent_runs(&m.id, DEFAULT_RECENT_RUNS_FOR_UI)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|entry| match entry {
-                    sync_manager::RunHistoryEntry::Engine(run) => project_run_record(*run),
-                    sync_manager::RunHistoryEntry::Skipped(check) => project_unchanged_check(check),
-                })
+                .map(project_run_record)
                 .collect();
             state.recent_runs_cache.insert(m.id.clone(), runs);
         }
@@ -5286,6 +5269,7 @@ fn project_ui_snapshot(
                 retry: m.retry_at.is_some(),
             }),
             change_watch: m.change_watch.clone(),
+            change_watch_unavailable_reason: m.change_watch_unavailable_reason.clone(),
             included_subfolders: 0,
             total_subfolders: excluded_subfolders.len(),
             included_size_label: "measured on sync".to_owned(),
@@ -5466,42 +5450,6 @@ fn build_volume_snapshot(
         low_space,
         last_seen_label: None,
     }
-}
-
-fn unchanged_check_label(check: &sync_manager::SkippedCheck) -> String {
-    let baseline = format_short_timestamp(&check.last_full_check_at);
-    format!("Up to date — no changes since {baseline} (last full check {baseline})")
-}
-
-fn project_unchanged_check(check: sync_manager::SkippedCheck) -> RunRecordSnapshot {
-    let changes_label = unchanged_check_label(&check);
-    RunRecordSnapshot {
-        run_id: check.id,
-        can_inspect: false,
-        started_label: format_short_timestamp(&check.checked_at),
-        duration_label: "—".to_owned(),
-        result_label: "Checked".to_owned(),
-        result_tone: Tone::Ok,
-        result_icon: IconKind::Check,
-        changes_label,
-    }
-}
-
-#[test]
-fn unchanged_check_presents_the_full_check_time_without_engine_inspection() {
-    let check = sync_manager::SkippedCheck {
-        id: RunId::new("check-1"),
-        mapping_id: MappingId::new("mapped"),
-        checked_at: "2026-11-20T00:05:00Z".into(),
-        last_full_check_at: "2026-11-20T00:00:00Z".into(),
-    };
-    let baseline = format_short_timestamp(&check.last_full_check_at);
-    let row = project_unchanged_check(check);
-    assert_eq!(
-        row.changes_label,
-        format!("Up to date — no changes since {baseline} (last full check {baseline})")
-    );
-    assert!(!row.can_inspect);
 }
 
 fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Tone, IconKind) {
@@ -5702,6 +5650,27 @@ fn build_redacted_diagnostics_text(state: &WorkerState) -> String {
                     ));
                 }
             }
+            match mgr.list_recent_run_history(&m.id, 5) {
+                Ok(history) => {
+                    let mut checks = history
+                        .into_iter()
+                        .filter_map(|entry| match entry {
+                            sync_manager::RunHistoryEntry::Skipped(check) => Some(check),
+                            sync_manager::RunHistoryEntry::Engine(_) => None,
+                        })
+                        .peekable();
+                    if checks.peek().is_some() {
+                        out.push_str("  Recent unchanged checks:\n");
+                        for check in checks {
+                            out.push_str(&format!(
+                                "    * outcome=skipped_unchanged checked_at={} last_full_check_at={}\n",
+                                check.checked_at, check.last_full_check_at
+                            ));
+                        }
+                    }
+                }
+                Err(_) => out.push_str("  Recent unchanged checks unavailable.\n"),
+            }
             if let Ok(report) = mgr.inspect_recovery(m.id.clone())
                 && !report.open_cases.is_empty()
             {
@@ -5888,7 +5857,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
 }
 
 #[test]
-fn skip_event_names_the_mapping_in_activity_and_opens_its_detail() {
+fn skipped_checks_do_not_appear_in_activity() {
     let temp = tempfile::tempdir().unwrap();
     let source = ManagerSource::spawn(
         ManagerSourceConfig {
@@ -5907,34 +5876,35 @@ fn skip_event_names_the_mapping_in_activity_and_opens_its_detail() {
         checked_at: "2026-01-01T00:05:00Z".into(),
         last_full_check_at: "2026-01-01T00:00:00Z".into(),
     };
-    let label = format!("Research · {}", unchanged_check_label(&check));
     source.inbox.push_event(ManagerEvent::RunSkipped {
         check,
         mapping_name: "Research".into(),
     });
+    source.inbox.push_event(ManagerEvent::MappingAdded {
+        mapping_id,
+        timestamp: "2026-01-01T00:06:00Z".into(),
+    });
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
+    let recent_events = loop {
         let snapshot = source.snapshot();
-        if let Some(event) = snapshot
+        if snapshot
             .recent_events
             .iter()
-            .find(|event| event.message == label)
+            .any(|event| event.message == "Added mapping this mapping.")
         {
-            assert_eq!(
-                event.link,
-                Some((
-                    "Open mapping".to_owned(),
-                    ScreenRoute::MappingDetail(mapping_id)
-                ))
-            );
-            break;
+            break snapshot.recent_events;
         }
         assert!(
             Instant::now() < deadline,
-            "skip Activity event missing: {:?}",
+            "mapping-added Activity event missing: {:?}",
             snapshot.recent_events
         );
         thread::sleep(Duration::from_millis(10));
-    }
+    };
     source.shutdown();
+    assert_eq!(
+        recent_events.len(),
+        1,
+        "unexpected Activity: {recent_events:?}"
+    );
 }

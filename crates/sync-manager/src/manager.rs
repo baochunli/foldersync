@@ -6213,6 +6213,7 @@ fn schedule_tick(
     let now = inner.clock.now_utc();
     let mut roots = BTreeSet::new();
     let mut queued = false;
+    let mut watch_changed = false;
     let mappings = guard.store.list_mappings()?;
     let mut orphan = None;
     for mut mapping in mappings {
@@ -6236,12 +6237,32 @@ fn schedule_tick(
                 // Keep recording changes, but admit a stopped mapping only on
                 // its schedule or an explicit Resume or disk reconnect hint.
                 .filter(|_| !stopped && change_detection::watch_candidate(guard, &mapping));
-            let live_supported = watch.is_some_and(|watch| watch.is_watching(now))
-                && guard
-                    .store
-                    .list_open_recovery_cases(&mapping.id)?
-                    .is_empty();
-            let resume_poll_due = watch.is_some_and(|watch| watch.resume_poll_due(now));
+            let has_recovery = !guard
+                .store
+                .list_open_recovery_cases(&mapping.id)?
+                .is_empty();
+            let live_supported = watch.is_some_and(|watch| watch.is_watching(now)) && !has_recovery;
+            let fallback_reason = if !stopped {
+                change_detection::fallback_reason(guard, &mapping, now, has_recovery)?
+            } else {
+                None
+            };
+            let fallback_interval = if !stopped && fallback_reason.is_none() {
+                sync_core::policy::WATCHED_SAFETY_CHECK_INTERVAL.as_secs()
+            } else {
+                mapping.schedule_interval_secs
+            };
+            watch_changed |= guard.latest_snapshot.mappings.iter().any(|view| {
+                view.id == mapping.id
+                    && view.execution == Execution::Idle
+                    && mapping.state.execution == Execution::Idle
+                    && !guard.scheduling_paused
+                    && view.change_watch_unavailable_reason.as_deref() != fallback_reason
+            });
+            let account_poll_first = watch.is_some_and(|watch| {
+                watch.resume_poll_due(now)
+                    || (fallback_reason.is_none() && watch.renewal_pending(now))
+            });
             let hint = !drive_mapping && changed.contains(&root);
             if !drive_mapping {
                 roots.insert(root);
@@ -6265,11 +6286,10 @@ fn schedule_tick(
                 .pending
                 .as_ref()
                 .filter(|_| live_supported && schedule.retry_at.is_none());
-            // Give the resume poll one bounded turn before an ordinary fallback.
+            // Give the account poll one bounded turn before an ordinary fallback.
             // An overdue full safety check still enters the queue immediately.
-            let fallback_due = !resume_poll_due
-                && debounce.is_none()
-                && schedule.due(now, mapping.schedule_interval_secs);
+            let fallback_due =
+                !account_poll_first && debounce.is_none() && schedule.due(now, fallback_interval);
             let cause = debounce
                 .filter(|pending| now >= pending.due_at())
                 .map(|pending| pending.cause);
@@ -6339,7 +6359,7 @@ fn schedule_tick(
         inner.worker_cv.notify_all();
     }
     let reprioritized = prioritize_overdue_checks(&mut guard.job_queue, &guard.skip_baselines, now);
-    if queued || reprioritized {
+    if queued || reprioritized || watch_changed {
         publish_updated_snapshot(inner, guard)?;
     }
     Ok(roots)
@@ -6453,7 +6473,7 @@ fn drive_endpoint_error(error: AccountError) -> EndpointCheckError {
     (event, Box::new(drive_error(error)))
 }
 
-fn verify_drive_generation(
+fn verify_drive_generation_configuration(
     drive: &LockedDrive<'_>,
     mapping: &MappingRecord,
     generation: &GenerationRecord,
@@ -6469,6 +6489,15 @@ fn verify_drive_generation(
             next_step: "Review the Drive collection selected for this mapping.".into(),
         }));
     }
+    Ok(())
+}
+
+fn verify_drive_generation(
+    drive: &LockedDrive<'_>,
+    mapping: &MappingRecord,
+    generation: &GenerationRecord,
+) -> Result<(), EndpointCheckError> {
+    verify_drive_generation_configuration(drive, mapping, generation)?;
     drive_recovery_directory(drive, mapping, false, &|| false).map_err(drive_endpoint_error)?;
     drive
         .verify_collection(&mapping.collection)
@@ -8048,13 +8077,24 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                 && !guard.storage_blocked_mappings.contains(&m.id)
         });
         let retry_at = schedule.and_then(|schedule| schedule.retry_at);
+        let stopped = m.last_run_outcome == Some(RunOutcome::Stopped);
+        let change_watch_unavailable_reason = if schedule.is_some() && !stopped {
+            change_detection::fallback_reason(guard, &m, clock.now_utc(), !open_cases.is_empty())?
+        } else {
+            None
+        };
         let next_poll_at = schedule
             .filter(|_| retry_at.is_none())
             .map(|schedule| {
-                if m.last_run_outcome == Some(RunOutcome::Stopped) {
+                if stopped {
                     return schedule.next_check(m.schedule_interval_secs);
                 }
-                let next = schedule.next_poll(m.schedule_interval_secs);
+                let interval = if change_watch_unavailable_reason.is_none() {
+                    sync_core::policy::WATCHED_SAFETY_CHECK_INTERVAL.as_secs()
+                } else {
+                    m.schedule_interval_secs
+                };
+                let next = schedule.next_poll(interval);
                 guard.skip_baselines.get(&m.id).map_or(next, |baseline| {
                     next.min(baseline.finished_at + change_detection::FULL_CHECK_INTERVAL)
                 })
@@ -8074,11 +8114,12 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
         let recovery_change_blocker =
             recovery_change_blocker(guard, &m, !open_cases.is_empty()).map(str::to_owned);
         let change_watch = schedule
-            .filter(|_| guard.live_online && open_cases.is_empty())
+            .filter(|_| !stopped && guard.live_online && open_cases.is_empty())
             .and_then(|schedule| {
                 let drive = guard.drive_watches.get(&m.account_id)?;
                 if !change_detection::watch_candidate(guard, &m)
-                    || !drive.is_watching(clock.now_utc())
+                    || (change_watch_unavailable_reason.is_some()
+                        && !drive.is_watching(clock.now_utc()))
                     || schedule.local_checked_at.is_none()
                 {
                     return None;
@@ -8087,7 +8128,6 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                     pending_at: schedule
                         .pending
                         .as_ref()
-                        .filter(|_| m.last_run_outcome != Some(RunOutcome::Stopped))
                         .map(|pending| schedule.retry_at.unwrap_or_else(|| pending.due_at())),
                     local_checked_at: schedule.local_checked_at,
                     drive_checked_at: drive.last_checked,
@@ -8141,6 +8181,7 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             next_poll_at,
             retry_at,
             change_watch,
+            change_watch_unavailable_reason: change_watch_unavailable_reason.map(str::to_owned),
             active_generation_id: m.active_generation_id,
             active_generation_fingerprint: fingerprint,
             last_run_id: m.last_run_id,

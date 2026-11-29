@@ -129,10 +129,14 @@ delete in Finder. Open a ZIP to retrieve an included file.
   Edits and deletions can sync in either direction. Watch status and last
   check times appear in Mapping Detail, and Activity shows what prompted a run.
   Watching pauses while the Mac sleeps or is offline.
-- Set the **Fallback schedule** in Mapping Detail. Its default is five minutes.
-  Shared drives and network volumes use that schedule. Choose **Sync now**
-  for one ready mapping or **Sync all now** in the menu bar or Overview to
-  run every ready mapping.
+- FolderSync runs an hourly safety check when it can watch both folders.
+  If either side can't be watched, it uses the **Fallback schedule** in
+  Mapping Detail. The default is five minutes. Shared drives and network
+  volumes always use that schedule. Mapping Detail shows how often the
+  folder is checked and why watching is unavailable. A skipped check stays
+  in diagnostic history. Activity and **Last run** show sync runs.
+- Choose **Sync now** for one ready mapping or **Sync all now** in the menu
+  bar or Overview to run every ready mapping.
 - Use **Stop** to end the current run. Choose **Force stop** if you need it
   to end sooner. Mapping Detail shows **Stopped** and the next scheduled time
   when one is available. Edits on this Mac or in Drive wait until the mapping

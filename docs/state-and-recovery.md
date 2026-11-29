@@ -393,16 +393,18 @@ rename it by hand. The next sync can apply the change again.
 
 The manager schedules regular syncs when mappings are Ready and Enabled. A
 stopped first sync can also be scheduled through its checked resume path.
-Active mappings default to a five-minute scan interval. For large archival
-mappings, start with the 15-minute archive preset and increase to 30 or 60
-minutes if scans take a significant part of the interval. The interval is
-configurable from one minute to 24 hours.
+When both the local APFS journal and the Drive account's change feed are
+healthy, a mapping gets an hourly safety check. Loss of either source
+restores the configured fallback interval immediately. Shared drives,
+network volumes, and non-Drive remotes use the configured interval. It
+defaults to five minutes and is configurable from one minute to 24 hours.
+The 24-hour full check still applies to eligible mappings.
 
-FSEvents on macOS and inotify on Linux supply local change hints. The manager
-waits for two quiet seconds after the latest hint and at least 30 seconds after the
-last run. It queues each mapping once. Signals received during a run can trigger
-one follow-up. Routine interval scans find changes on the other endpoint.
-Wake and network-interface changes prompt a fresh check through the same queue.
+Live local events and matching Drive changes can queue a run after 45 seconds
+of quiet, capped at five minutes. Non-Drive mappings still use local change
+hints, with two quiet seconds and at least 30 seconds after the last run.
+The manager queues each mapping once. Changes received during a run can
+trigger one follow-up. Wake and network return prompt fresh change evidence.
 
 Only engine outcomes classified as retryable enter backoff. The next attempt is
 due in 30 to 36 seconds at first, doubling the base delay up to a 30-minute

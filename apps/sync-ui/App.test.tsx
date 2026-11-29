@@ -4,6 +4,19 @@ import { expect, open, test } from "nsh/test";
 
 const DESKTOP = { width: 1120, height: 760, platform: "macos" as const };
 
+test("Detail explains the watched safety check and the configured fallback", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:open-detail-documents");
+  expect(app.texts()).toContain("Watching for changes · safety check every hour");
+  expect(app.texts()).toContain("Used when live watching is unavailable.");
+  expect(app.texts()).toContain("Last completed at 14:38");
+
+  await app.press("id:nav-overview");
+  await app.press("id:open-detail-family");
+  expect(app.texts()).toContain("Safety check every 5 min");
+  expect(app.texts()).toContain("Google Drive changes can't be watched for shared drives.");
+});
+
 test("Detail allows recovery folder changes when the mapping is idle", async () => {
   const app = await open(".", DESKTOP);
   const change = "id:detail-change-local-recovery";
