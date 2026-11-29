@@ -1292,6 +1292,7 @@ fn run_and_report_name_changes(
     mapping_id: &MappingId,
     out: &mut dyn Write,
     start: impl FnOnce(&SyncManager) -> Result<CommandAcceptance, ManagerError>,
+    verification_error: impl FnOnce(String) -> CliError,
 ) -> Result<MappingStatusSnapshot, CliError> {
     let previous = mgr
         .name_rename_history(mapping_id)?
@@ -1313,7 +1314,7 @@ fn run_and_report_name_changes(
             .find(|item| &item.id == mapping_id)
             .and_then(|item| item.last_run_id.as_ref());
         verify_new_run_succeeded(&mgr, mapping_id, prev_run_id, mapping)
-            .map_err(CliError::Failed)?;
+            .map_err(verification_error)?;
         Ok(mapping.clone())
     })();
     // Even a failed run can have made local name changes before reaching bisync.
@@ -1340,12 +1341,22 @@ fn cmd_init(rt: &CliRuntime, args: &[String], out: &mut dyn Write) -> Result<(),
     let (id, state_dir, finder_dir) = parse_mapping_and_flags(args)?;
     let mapping_id = MappingId::new(id);
     let mgr = rt.open_manager(state_dir, finder_dir)?;
-    let mapping = run_and_report_name_changes(mgr, &mapping_id, out, |mgr| {
-        mgr.initialize(InitializeCommand {
-            mapping_id: mapping_id.clone(),
-            expected_direction: None,
-        })
-    })?;
+    let mapping = run_and_report_name_changes(
+        mgr,
+        &mapping_id,
+        out,
+        |mgr| {
+            mgr.initialize(InitializeCommand {
+                mapping_id: mapping_id.clone(),
+                expected_direction: None,
+            })
+        },
+        |message| {
+            CliError::Failed(format!(
+                "Initialization for `{mapping_id}` failed: {message}"
+            ))
+        },
+    )?;
     writeln!(out, "Initialized `{}`: {}", mapping.id, mapping.status_text)?;
     Ok(())
 }
@@ -1354,8 +1365,13 @@ fn cmd_run_once(rt: &CliRuntime, args: &[String], out: &mut dyn Write) -> Result
     let (id, state_dir, finder_dir) = parse_mapping_and_flags(args)?;
     let mapping_id = MappingId::new(id);
     let mgr = rt.open_manager(state_dir, finder_dir)?;
-    let mapping =
-        run_and_report_name_changes(mgr, &mapping_id, out, |mgr| mgr.run_now(mapping_id.clone()))?;
+    let mapping = run_and_report_name_changes(
+        mgr,
+        &mapping_id,
+        out,
+        |mgr| mgr.run_now(mapping_id.clone()),
+        CliError::Failed,
+    )?;
     writeln!(
         out,
         "Run completed for `{}`: {}",

@@ -48,6 +48,11 @@ test("First sync previews local name changes in Subfolders and Review", async ()
   await app.press("id:wizard-name-renames-toggle");
   expect(app.texts()).toContain("Reports/Notes?.txt → Reports/Notes-.txt");
 
+  expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(false);
+  await app.press("id:wizard-no-other-sync-checkbox");
+  expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(true);
+  expect(app.texts()).toContain("Reports/Notes?.txt → Reports/Notes-.txt");
+
   await app.press("id:wizard-step-4");
   expect(app.shows("id:wizard-name-renames")).toBe(true);
   expect(app.texts()).toContain("Meeting 10:30.docx → Meeting 10-30.docx");

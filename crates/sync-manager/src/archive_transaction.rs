@@ -655,24 +655,22 @@ fn component(name: &str) -> Result<(), ManagerError> {
 }
 
 fn cstr(name: &OsStr) -> Result<CString, ManagerError> {
-    CString::new(name.as_bytes()).map_err(|_| reject("An archive path contains a NUL byte"))
+    CString::new(name.as_bytes()).map_err(|_| path_rejected("A path component contains a NUL byte"))
 }
 
 pub(crate) fn open_absolute_dir(path: &Path) -> Result<File, ManagerError> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
-        return Err(reject("Archive paths must be absolute"));
+        return Err(path_rejected("Paths must be absolute"));
     }
     let mut dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open("/")
-        .map_err(|e| io_error("open the filesystem root", e))?;
+        .map_err(|e| path_io_error("open the filesystem root", e))?;
     for component in components {
         let Component::Normal(name) = component else {
-            return Err(reject(
-                "Archive paths must not contain traversal components",
-            ));
+            return Err(path_rejected("Paths must not contain traversal components"));
         };
         dir = open_child_dir(&dir, name)?;
     }
@@ -689,12 +687,12 @@ pub(crate) fn open_child_dir(dir: &File, name: &OsStr) -> Result<File, ManagerEr
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
-    file_from_fd(fd, "open an archive directory")
+    file_from_fd(fd).map_err(|e| path_io_error("open the folder", e))
 }
 
-fn file_from_fd(fd: i32, what: &str) -> Result<File, ManagerError> {
+fn file_from_fd(fd: i32) -> io::Result<File> {
     if fd < 0 {
-        return Err(io_error(what, io::Error::last_os_error()));
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: Successful open returned an owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -726,7 +724,7 @@ pub(crate) fn path_entry(dir: &File, name: &OsStr) -> Result<Option<Entry>, Mana
         if error.kind() == io::ErrorKind::NotFound {
             return Ok(None);
         }
-        return Err(io_error("inspect an archive path", error));
+        return Err(path_io_error("inspect the item", error));
     }
     let mode = stat.st_mode & libc::S_IFMT;
     Ok(Some(Entry {
@@ -763,7 +761,7 @@ fn replay_zip_date(
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
-    let zip = file_from_fd(fd, "open the verified archive")?;
+    let zip = file_from_fd(fd).map_err(|e| io_error("open the verified archive", e))?;
     if !zip
         .metadata()
         .map_err(|e| io_error("inspect the verified archive", e))?
@@ -837,7 +835,7 @@ fn create_partial(dir: &File, name: &str) -> Result<File, ManagerError> {
             0o600 as libc::c_uint,
         )
     };
-    file_from_fd(fd, "create the archive partial")
+    file_from_fd(fd).map_err(|e| io_error("create the archive partial", e))
 }
 
 fn remove_partial(dir: &File, name: &str, expected: Identity) -> Result<(), ManagerError> {
@@ -930,16 +928,27 @@ pub(crate) fn rename_exclusive(
         )
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let result = return Err(reject(
-        "This platform does not support exclusive archive moves",
+    let result = return Err(path_rejected(
+        "This platform does not support exclusive renames",
     ));
     if result != 0 {
-        return Err(io_error(
-            "move an archive path without replacing existing data",
+        return Err(path_io_error(
+            "move the item without replacing existing data",
             io::Error::last_os_error(),
         ));
     }
     Ok(())
+}
+
+fn path_rejected(cause: impl Into<String>) -> ManagerError {
+    ManagerError::PreflightRejected {
+        cause: cause.into(),
+        next_step: "Check folder access and permissions, then try again.".to_owned(),
+    }
+}
+
+fn path_io_error(action: &str, error: io::Error) -> ManagerError {
+    path_rejected(format!("Could not {action}: {error}"))
 }
 
 fn reject(cause: impl Into<String>) -> ManagerError {

@@ -65,6 +65,38 @@ fn moves_nested_items_and_preserves_exclusions_symlinks_and_history() {
 }
 
 #[test]
+fn refuses_state_overlap_through_an_ancestor_alias_in_either_direction() {
+    let (temp, root, state, mapping) = fixture();
+    let canonical_temp = temp.path().canonicalize().unwrap();
+    let alias = if temp.path() == canonical_temp {
+        let alias = canonical_temp.join("alias");
+        symlink(&canonical_temp, &alias).unwrap();
+        alias
+    } else {
+        // macOS can expose the private temporary directory through /var.
+        temp.path().to_owned()
+    };
+    let nested_state = root.join("nested-state");
+    let nested_root = state.join("nested-data");
+    fs::create_dir(&nested_state).unwrap();
+    fs::create_dir(&nested_root).unwrap();
+    for (mapping_root, state_alias) in [
+        (&root, alias.join("data/nested-state")),
+        (&nested_root, alias.join("state")),
+    ] {
+        assert!(!state_alias.starts_with(mapping_root));
+        assert!(!mapping_root.starts_with(&state_alias));
+        let old = mapping_root.join("Work:notes");
+        fs::write(&old, "source").unwrap();
+
+        let error = apply(mapping_root, &state_alias, &mapping, &BTreeSet::new()).unwrap_err();
+        assert!(error.cause().contains("cannot overlap"));
+        assert!(old.is_file());
+        assert!(!state_alias.join("mappings").exists());
+    }
+}
+
+#[test]
 fn parent_rename_cannot_change_exclusion_coverage() {
     let entries = [
         ("Leave:out", true, true),
@@ -103,6 +135,8 @@ fn preserves_destination_that_appears_after_the_vacancy_check() {
         .unwrap();
     assert!(batch.renamed.is_empty());
     assert_eq!(batch.failures.len(), 1);
+    assert!(batch.failures[0].contains("without replacing existing data"));
+    assert!(!batch.failures[0].contains("archive"));
     assert_eq!(
         fs::read_to_string(root.join("Work:notes")).unwrap(),
         "source"

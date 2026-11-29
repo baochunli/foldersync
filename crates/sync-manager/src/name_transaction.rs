@@ -738,14 +738,21 @@ pub(crate) fn apply_with_filters(
     if cancelled() {
         return Ok(None);
     }
-    if state_dir.starts_with(root) || root.starts_with(state_dir) {
+    let dir = batches_dir(state_dir, mapping_id)?;
+    let state_root = state_dir.canonicalize().map_err(|error| ManagerError::Io {
+        cause: format!("Could not resolve the FolderSync state folder: {error}."),
+        next_step: "Check that FolderSync can access its state folder.".to_owned(),
+    })?;
+    let folder = open_absolute_dir(root)?;
+    let mapping_root = root
+        .canonicalize()
+        .map_err(|error| reject(format!("Could not resolve the mapping folder: {error}.")))?;
+    if state_root.starts_with(&mapping_root) || mapping_root.starts_with(&state_root) {
         return Err(reject(
             "FolderSync state cannot overlap the mapping folder.",
         ));
     }
-    let dir = batches_dir(state_dir, mapping_id)?;
     let active = dir.join("pending.json");
-    let folder = open_absolute_dir(root)?;
     let filters = filter_sets(exclusions, proposed);
     let pending = match read_record::<Pending>(state_dir, &active)? {
         Some(record) => record,
