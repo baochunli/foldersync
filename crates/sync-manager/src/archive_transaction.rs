@@ -44,13 +44,13 @@ pub struct ArchivedOriginal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Identity {
-    device: u64,
-    inode: u64,
+pub(crate) struct Identity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 impl Identity {
-    fn for_file(file: &File) -> io::Result<Self> {
+    pub(crate) fn for_file(file: &File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
             device: metadata.dev(),
@@ -105,10 +105,16 @@ impl ArchiveTimestamp {
     }
 }
 
-struct Entry {
+pub(crate) struct Entry {
     stamp: Stamp,
-    is_dir: bool,
-    is_file: bool,
+    pub(crate) is_dir: bool,
+    pub(crate) is_file: bool,
+}
+
+impl Entry {
+    pub(crate) fn identity(&self) -> Identity {
+        self.stamp.id
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -652,7 +658,7 @@ fn cstr(name: &OsStr) -> Result<CString, ManagerError> {
     CString::new(name.as_bytes()).map_err(|_| reject("An archive path contains a NUL byte"))
 }
 
-fn open_absolute_dir(path: &Path) -> Result<File, ManagerError> {
+pub(crate) fn open_absolute_dir(path: &Path) -> Result<File, ManagerError> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return Err(reject("Archive paths must be absolute"));
@@ -673,7 +679,7 @@ fn open_absolute_dir(path: &Path) -> Result<File, ManagerError> {
     Ok(dir)
 }
 
-fn open_child_dir(dir: &File, name: &OsStr) -> Result<File, ManagerError> {
+pub(crate) fn open_child_dir(dir: &File, name: &OsStr) -> Result<File, ManagerError> {
     let name = cstr(name)?;
     // SAFETY: Valid, open directory descriptor and NUL-terminated single path component.
     let fd = unsafe {
@@ -698,9 +704,13 @@ fn identity(file: &File) -> Result<Identity, ManagerError> {
     Identity::for_file(file).map_err(|e| io_error("identify an archive path", e))
 }
 
-#[allow(clippy::unnecessary_cast)] // libc field widths differ by target.
 fn entry(dir: &File, name: &str) -> Result<Option<Entry>, ManagerError> {
-    let name = cstr(OsStr::new(name))?;
+    path_entry(dir, OsStr::new(name))
+}
+
+#[allow(clippy::unnecessary_cast)] // libc field widths differ by target.
+pub(crate) fn path_entry(dir: &File, name: &OsStr) -> Result<Option<Entry>, ManagerError> {
+    let name = cstr(name)?;
     // SAFETY: Valid directory descriptor, NUL-terminated path, and writable stat buffer.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
@@ -890,7 +900,7 @@ fn sync_dir(dir: &File) -> Result<(), ManagerError> {
         .map_err(|e| io_error("flush an archive directory", e))
 }
 
-fn rename_exclusive(
+pub(crate) fn rename_exclusive(
     source: &File,
     source_name: &str,
     target: &File,

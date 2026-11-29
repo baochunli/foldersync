@@ -124,6 +124,63 @@ impl Fixture {
 }
 
 #[test]
+fn preview_and_first_sync_skip_archiving_folders_with_planned_name_changes() {
+    for folder in ["Finished:2025", "Finished"] {
+        let fixture = Fixture::new();
+        let mut config = fixture.config("state");
+        let launcher = Arc::new(FakeBisyncLauncher::new());
+        launcher.push_script(Default::default());
+        config.launcher = launcher;
+        let manager = fixture.open(config);
+        let root = fixture.local.join(folder);
+        fs::create_dir(&root).unwrap();
+        let command = fixture.command(&fixture.local, "one");
+        let selection = archive_choices(folder, ArchiveChoiceOrigin::UserChosen);
+        if folder == "Finished" {
+            fs::write(root.join("Existing.txt"), b"fixture").unwrap();
+            manager
+                .add_mapping_with_archives(command.clone(), selection.clone())
+                .unwrap();
+        }
+        fs::write(root.join("Note:2025.txt"), b"note").unwrap();
+
+        let preview = manager
+            .preflight_mapping_preview_with_archives(&command, Some(&fixture.id), &selection)
+            .unwrap();
+        let local = preview.local_inventory.unwrap();
+        assert!(local.name_findings.is_empty());
+        assert!(local.archive_candidates.is_empty());
+        assert!(preview.checked_archives.is_empty());
+        assert!(preview.archive_errors.is_empty());
+        assert!(root.join("Note:2025.txt").exists());
+        if folder != "Finished" {
+            manager
+                .add_mapping_with_archives(command, selection)
+                .unwrap();
+        }
+        manager
+            .start_initialize(InitializeCommand {
+                mapping_id: fixture.id.clone(),
+                expected_direction: Some(InitPreference::Path1),
+            })
+            .unwrap();
+        let status = manager.wait_until_idle(Duration::from_secs(10)).unwrap();
+        assert_eq!(status.mappings[0].readiness, Readiness::Ready, "{status:?}");
+        assert!(status.archives.is_empty());
+        assert_eq!(
+            fs::read(
+                fixture
+                    .local
+                    .join(folder.replace(':', "-"))
+                    .join("Note-2025.txt")
+            )
+            .unwrap(),
+            b"note"
+        );
+    }
+}
+
+#[test]
 fn resume_reuses_the_finished_zip_and_counts_it_as_already_present() {
     if pinned_binary_path().is_none() {
         eprintln!("Skipping archive resume: pinned rclone is absent");

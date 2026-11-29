@@ -36,6 +36,33 @@ async function pickDemoFolder(app: Awaited<ReturnType<typeof open>>) {
   await app.press("id:wizard-demo-valid-folder");
 }
 
+test("First sync previews local name changes in Subfolders and Review", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:add-mapping-btn");
+  await pickDemoFolder(app);
+  await app.press("id:wizard-step-6");
+  await app.press("id:review-variant-upload");
+  expect(app.texts()).toContain("4 names contain characters Google Drive or other computers can't use. FolderSync will replace them with “-”.");
+  expect(app.texts()).toContain("Meeting 10:30.docx → Meeting 10-30.docx");
+  expect(app.texts()).not.toContain("Reports/Notes?.txt → Reports/Notes-.txt");
+  await app.press("id:wizard-name-renames-toggle");
+  expect(app.texts()).toContain("Reports/Notes?.txt → Reports/Notes-.txt");
+
+  await app.press("id:wizard-step-4");
+  expect(app.shows("id:wizard-name-renames")).toBe(true);
+  expect(app.texts()).toContain("Meeting 10:30.docx → Meeting 10-30.docx");
+});
+
+test("Mapping Detail shows rename activity and expands the full list", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:open-detail-documents");
+  expect(app.texts().join("\n")).toContain("Renamed 4 items");
+  expect(app.texts()).not.toContain("Reports/Notes?.txt → Reports/Notes-.txt");
+  await app.press("id:detail-name-renames-toggle-demo-name-renames");
+  expect(app.texts()).toContain("Reports/Notes?.txt → Reports/Notes-.txt");
+  expect(app.texts().join("\n")).toContain("Could not rename");
+});
+
 test("Overview shows every state label, actions, Sync now verb, and Paper Mono path nodes", async () => {
   const app = await open(".", DESKTOP);
   const allTexts = app.texts();

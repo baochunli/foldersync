@@ -16,8 +16,8 @@ use sync_core::{
     WallTime, apply_event, apply_user_action, available_actions,
 };
 use sync_manager::{
-    ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase,
-    init::SuggestedFolderInventory,
+    ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase, NameRename,
+    NameRenameBatch, init::SuggestedFolderInventory,
 };
 
 use crate::contract::{
@@ -34,6 +34,21 @@ use crate::system_actions::{RecordingSystemActions, SystemActions};
 
 const DEMO_BUILD_FILES: usize = 608;
 const DEMO_BUILD_BYTES: u64 = 2_300_000_000;
+
+fn demo_name_renames() -> Vec<NameRename> {
+    [
+        ("Meeting 10:30.docx", "Meeting 10-30.docx"),
+        ("Budget|draft.xlsx", "Budget-draft.xlsx"),
+        ("Plan<draft>.txt", "Plan-draft-.txt"),
+        ("Reports/Notes?.txt", "Reports/Notes-.txt"),
+    ]
+    .into_iter()
+    .map(|(from, to)| NameRename {
+        from: from.to_owned(),
+        to: to.to_owned(),
+    })
+    .collect()
+}
 
 /// In-memory manager stand-in used only when demo mode is explicitly requested.
 pub struct DemoSource {
@@ -743,6 +758,7 @@ impl DemoSource {
                         .collect()
                 });
                 snap.wizard.filter_review = Some(crate::contract::FilterReview {
+                    name_renames: Vec::new(),
                     added,
                     removed,
                     narrowing,
@@ -2180,6 +2196,11 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
     let projects_upload = wizard.selected_folder == "Projects"
         && wizard.review_scenario == ReviewScenario::LocalToCloud
         && !wizard.local_path.is_empty();
+    wizard.name_renames = if projects_upload && !wizard.changing_subfolders {
+        demo_name_renames()
+    } else {
+        Vec::new()
+    };
     if wizard.suggest_exclusions {
         let mut observed = BTreeMap::new();
         let measure_projects = wizard.selected_folder == "Projects"
@@ -2635,6 +2656,7 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         marker_reused: true,
         found_symlinks: Vec::new(),
         found_name_issues: Vec::new(),
+        name_renames: Vec::new(),
         blocked_populated_pair: None,
         no_other_sync_confirmed: false,
         reviewed_fingerprint: None,
@@ -3734,6 +3756,18 @@ fn make_mapping(
         cloud_recovery_path: cloud_recovery_path.to_owned(),
         found_symlinks,
         recent_runs,
+        name_rename_history: Ok(Arc::from(if id == "documents" {
+            vec![NameRenameBatch {
+                id: "demo-name-renames".to_owned(),
+                renamed: demo_name_renames(),
+                failures: vec![
+                    "Could not rename Report:notes.txt because it changed during the check."
+                        .to_owned(),
+                ],
+            }]
+        } else {
+            Vec::new()
+        })),
         generation,
         fingerprint: fingerprint.to_owned(),
         engine_options: default_engine_options(),

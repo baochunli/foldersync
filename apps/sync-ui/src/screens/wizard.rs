@@ -11,7 +11,8 @@ use sync_core::{
     archive::ArchiveCandidate, policy::ARCHIVE_MIN_FILES,
 };
 use sync_manager::{
-    ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase, init::SuggestedFolderInventory,
+    ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase, NameRename,
+    init::SuggestedFolderInventory,
 };
 
 use crate::contract::{
@@ -322,6 +323,9 @@ fn render_filter_change(
                 if check.ok { p.ok } else { p.err },
                 &check.message,
             ));
+        }
+        if !review.name_renames.is_empty() {
+            checks = checks.child(render_name_rename_preview(review.name_renames.clone()));
         }
         let can_apply = review.can_apply();
         let c_consent = ctrl.clone();
@@ -1848,19 +1852,6 @@ fn render_step_subfolders(
         side_card = side_card.child(render_suggestions(ctrl.clone(), draft));
     }
 
-    let name_check = if draft.found_name_issues.is_empty() {
-        check_row(IconKind::Check, p.ok, "No duplicate or clashing names.")
-    } else {
-        check_row(
-            IconKind::Octagon,
-            p.err,
-            &format!(
-                "{} duplicate or clashing names found: {}",
-                draft.found_name_issues.len(),
-                draft.found_name_issues.join(", ")
-            ),
-        )
-    };
     let symlink_check = if draft.found_symlinks.is_empty() {
         check_row(IconKind::Check, p.ok, "No symbolic links found.")
     } else {
@@ -1889,7 +1880,7 @@ fn render_step_subfolders(
         card()
         .flex_1()
         .child(card_title("What was found"))
-        .child(name_check)
+        .child(render_name_checks(draft))
         .child(symlink_check)
         .child(check_row(
             IconKind::Alert,
@@ -2288,7 +2279,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
             .child(
                 text("")
                     .child(mono_text(format!("Data/{}", draft.selected_folder), S_CAPTION, p.fg))
-                    .child(text(" is filled from the local folder. Local files are not changed by the first sync.")),
+                    .child(text(" is filled from the local folder.")),
             )
             .child(
                 text("A marker file is added to both sides so other computers can join. This is an estimate; files can change before the sync starts.")
@@ -2497,6 +2488,9 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
         root = root.child(scenario_bar);
     }
     root = root.child(sides).child(direction_card);
+    if !draft.name_renames.is_empty() || !draft.found_name_issues.is_empty() {
+        root = root.child(card().child(render_name_checks(draft)));
+    }
     if draft.selected_archives().next().is_some() {
         let mut archives = card().child(card_title("Upload as archives"));
         let (files, bytes) = draft.selected_archives().fold((0_u64, 0_u64), |acc, item| {
@@ -3184,6 +3178,78 @@ fn check_row(icon_kind: IconKind, tint: AdaptiveColor, message: &str) -> View {
         )
 }
 
+fn render_name_checks(draft: &WizardDraft) -> View {
+    let p = Palette::current();
+    if draft.found_name_issues.is_empty() && draft.name_renames.is_empty() {
+        return check_row(IconKind::Check, p.ok, "No duplicate or clashing names.");
+    }
+
+    let mut checks = view().flex_col().w_full().min_w(px(0.0)).gap(px(4.0));
+    if !draft.name_renames.is_empty() {
+        checks = checks.child(render_name_rename_preview(draft.name_renames.clone()));
+    }
+    for problem in &draft.found_name_issues {
+        checks = checks.child(check_row(IconKind::Octagon, p.err, problem));
+    }
+    checks
+}
+
+fn render_name_rename_preview(changes: Vec<NameRename>) -> impl IntoElement {
+    const PREVIEW_COUNT: usize = 3;
+    let show_all = signal(false);
+    dynamic(move || {
+        let p = Palette::current();
+        let expanded = show_all.get();
+        let count = changes.len();
+        let subject = if count == 1 {
+            "1 name contains".to_owned()
+        } else {
+            format!("{count} names contain")
+        };
+        let mut preview = view()
+            .test_id("wizard-name-renames")
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .items_start()
+            .gap(px(3.0))
+            .child(check_row(
+                IconKind::Swap,
+                p.muted,
+                &format!("{subject} characters Google Drive or other computers can't use. FolderSync will replace them with “-”."),
+            ));
+        for change in changes
+            .iter()
+            .take(if expanded { count } else { PREVIEW_COUNT })
+        {
+            preview = preview.child(
+                mono_text(change.label(), S_SMALL, p.muted)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .pl(px(23.0)),
+            );
+        }
+        if count > PREVIEW_COUNT {
+            preview = preview.child(
+                link_button(
+                    if expanded {
+                        "Show fewer names"
+                    } else {
+                        "Show all names"
+                    },
+                    S_SMALL,
+                    move || {
+                        show_all.set(!expanded);
+                    },
+                )
+                .role(AccessibilityRole::Button)
+                .test_id("wizard-name-renames-toggle"),
+            );
+        }
+        preview
+    })
+}
+
 fn bullet(line: &str) -> View {
     let p = Palette::current();
     view()
@@ -3245,6 +3311,7 @@ mod tests {
         filter_snapshot.wizard.changing_subfolders = true;
         filter_snapshot.wizard.editing_mapping_id = Some(sync_core::MappingId::new("fixture"));
         filter_snapshot.wizard.filter_review = Some(crate::contract::FilterReview {
+            name_renames: Vec::new(),
             added: vec!["cache/**".into()],
             removed: Vec::new(),
             checks: Vec::new(),

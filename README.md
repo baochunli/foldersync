@@ -124,6 +124,14 @@ and file count before choosing subfolder exclusions. FolderSync compares that
 estimate with free space on known volumes and checks the chosen destination
 again during setup. Review the first sync before starting it.
 
+FolderSync replaces reserved punctuation and control characters with `-` in
+included file and folder names on this Mac. For example, `Meeting 10:30.docx`
+becomes `Meeting 10-30.docx`, or `Meeting 10-30 (2).docx` if that name is taken.
+The wizard previews changes before **Start first sync**. See completed changes
+in Mapping Detail under **Name changes on this Mac**. Rename an affected item
+directly in Google Drive if FolderSync flags its name there. To undo a local
+rename, change the name by hand. The next sync can change it again.
+
 In **Choose what to include**, use **Left out of Google Drive: build and cache
 folders** to review the default build and cache exclusions. Before a first
 upload to an empty Drive folder, choose **Upload as one archive** for any

@@ -310,6 +310,28 @@ local marker. An unrecognized or ambiguous cloud marker blocks first sync.
 If a failed or concurrent setup leaves a staged marker in Recovery, it is
 available for inspection there.
 
+### Local name change journal
+
+FolderSync records each batch in private mapping state before renaming. The
+journal records the original and new relative paths and the local identities
+used to verify the operation. The mapping’s `name-renames` directory contains
+the pending batch and a record for each completed batch. FolderSync works from
+the deepest paths up and uses exclusive renames so an occupied destination is
+preserved. The next eligible sync after a restart reconciles the journal
+against the bound folder before it launches the sync engine. It skips an item
+whose identity has changed.
+
+Included file and folder names have reserved punctuation and control
+characters replaced with `-`. If the new name is taken, FolderSync adds a
+suffix such as ` (2)` before the extension. Rename flagged Drive items in
+Google Drive. Existing bisync listings remain opaque. Changing an
+already-synced name appears to bisync as one deletion and one creation, so
+the configured deletion limit stays in force.
+
+Mapping Detail keeps the list under **Name changes on this Mac**. Use **Show
+details** to see both names and any skipped changes. To restore a local name,
+rename it by hand. The next sync can apply the change again.
+
 ## Automatic scheduling
 
 The manager schedules verified mappings when they are Ready and Enabled. Active

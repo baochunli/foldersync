@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use sync_core::archive::ArchiveCandidate;
 use sync_core::{
@@ -15,7 +16,7 @@ use sync_core::{
 };
 use sync_manager::{
     ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveStatus, ExclusionMatch,
-    FilterMigrationPhase, init::SuggestedFolderInventory,
+    FilterMigrationPhase, NameRename, NameRenameBatch, init::SuggestedFolderInventory,
 };
 
 use sync_manager::StoppedFirstSync;
@@ -487,6 +488,7 @@ pub struct MappingSnapshot {
     pub cloud_recovery_path: String,
     pub found_symlinks: Vec<String>,
     pub recent_runs: Vec<RunRecordSnapshot>,
+    pub name_rename_history: Result<Arc<[NameRenameBatch]>, String>,
     pub generation: u32,
     pub fingerprint: String,
     pub engine_options: Vec<String>,
@@ -1403,6 +1405,7 @@ pub enum ReviewScenario {
 /// Advisory exclusion changes and the checks performed before initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterReview {
+    pub name_renames: Vec<NameRename>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub checks: Vec<LocationCheck>,
@@ -1498,6 +1501,7 @@ pub struct WizardDraft {
     /// Unsupported items observed during inventory (§18).
     pub found_symlinks: Vec<String>,
     pub found_name_issues: Vec<String>,
+    pub name_renames: Vec<NameRename>,
     /// When `BothPopulated` is triggered in the demo, remembers the `(folder, normalized_local_path)`
     /// pair that was blocked so Start stays blocked for that pair while a different valid destination
     /// re-derives the scenario from demo data.

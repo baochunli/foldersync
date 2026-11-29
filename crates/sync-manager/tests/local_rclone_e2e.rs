@@ -41,6 +41,21 @@ impl ProcessRunner for SlowFirstSync {
     }
 }
 
+struct SeedLegacyName(PathBuf);
+
+impl ProcessRunner for SeedLegacyName {
+    fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
+        if spec.args.first().is_some_and(|arg| arg == "bisync")
+            && spec.args.iter().any(|arg| arg == "--resync-mode")
+        {
+            // Insert the old name after FolderSync's setup checks so pinned
+            // bisync records it in a genuine baseline on both sides.
+            write_rel(&self.0, "Meeting 10:30.txt", b"meeting notes");
+        }
+        RealProcessRunner.spawn(spec, options)
+    }
+}
+
 struct RealFixture {
     temp: TempDir,
     state_dir: PathBuf,
@@ -1080,6 +1095,73 @@ fn deletion_guard_abort_is_recorded_as_recovery_hold_surviving_restart() {
 }
 
 #[test]
+fn sanitizing_an_already_synced_name_preserves_the_deletion_guard() {
+    if !require_pinned_rclone("sanitizing_an_already_synced_name_preserves_the_deletion_guard") {
+        return;
+    }
+
+    let id = MappingId::new("research");
+    let old = "Meeting 10:30.txt";
+    let new = "Meeting 10-30.txt";
+    for percent in [10, 5] {
+        let fx = RealFixture::new();
+        for i in 0..11 {
+            write_rel(&fx.local_dir, &format!("item-{i:02}.txt"), b"keep me");
+        }
+        let mut config = ManagerConfig::with_state_dir(&fx.state_dir);
+        config.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
+            None,
+            Arc::new(SeedLegacyName(fx.local_dir.clone())),
+        ));
+        let mgr = SyncManager::open(config).unwrap();
+        mgr.register_local_fixture_account("local-1", "Local Fixture")
+            .unwrap();
+        let mut mapping = fx.add_mapping_cmd();
+        mapping.max_delete_percent = percent;
+        mgr.add_mapping(mapping).unwrap();
+        mgr.initialize(InitializeCommand {
+            mapping_id: id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+        let initialized = mgr.wait_until_idle(Duration::from_secs(30)).unwrap();
+        assert_eq!(initialized.mappings[0].readiness, Readiness::Ready);
+        let before = tree_hashes(&fx.remote_dir);
+        assert_eq!(before, tree_hashes(&fx.local_dir));
+        assert_eq!(before.len(), 12);
+        assert_eq!(before[old], sha256_bytes(b"meeting notes"));
+
+        mgr.run_now(id.clone()).unwrap();
+        let checked = mgr.wait_until_idle(Duration::from_secs(30)).unwrap();
+        let mut renamed = before.clone();
+        let hash = renamed.remove(old).unwrap();
+        assert!(renamed.insert(new.to_owned(), hash).is_none());
+        assert_eq!(tree_hashes(&fx.local_dir), renamed);
+
+        // One deletion out of 12 files (13 with the marker) is inside the
+        // 10% limit, but exceeds 5%. No other file should change.
+        if percent == 10 {
+            assert_eq!(checked.mappings[0].readiness, Readiness::Ready);
+            assert_eq!(tree_hashes(&fx.remote_dir), renamed);
+            let run = mgr.list_runs(&id).unwrap().remove(0);
+            assert_eq!(
+                fs::read(Path::new(&run.backup_dir2).join(old)).unwrap(),
+                b"meeting notes"
+            );
+        } else {
+            assert_eq!(checked.mappings[0].readiness, Readiness::RecoveryRequired);
+            assert_eq!(tree_hashes(&fx.remote_dir), before);
+            let recovery = mgr.inspect_recovery(id.clone()).unwrap();
+            assert_eq!(
+                recovery.open_cases[0].case.reason_kind,
+                "deletion_guard_aborted"
+            );
+        }
+        mgr.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn interrupted_run_transitions_to_recovery_required_surviving_restart() {
     if !require_pinned_rclone("interrupted_run_transitions_to_recovery_required_surviving_restart")
     {
@@ -1225,6 +1307,7 @@ fn narrowing_populated_mapping_catches_up_and_keeps_excluded_local_fixture_files
     })
     .unwrap();
     let before = mgr.wait_until_idle(Duration::from_secs(60)).unwrap();
+    mgr.set_scheduling_paused(true).unwrap();
     let old_id = before.mappings[0].active_generation_id.as_ref().unwrap();
     let old_generation = mgr.get_generation(old_id).unwrap().unwrap();
     let old_filters = fs::read(&old_generation.filters_file_path).unwrap();
@@ -1238,6 +1321,13 @@ fn narrowing_populated_mapping_catches_up_and_keeps_excluded_local_fixture_files
             .cause()
             .contains("already contain data")
     );
+
+    let included = "proj/src/notes\nnew.txt";
+    let renamed = "proj/src/notes-new.txt";
+    let newly_excluded = "proj/build/new:object.o";
+    write_rel(&fx.local_dir, included, b"new source notes");
+    write_rel(&fx.local_dir, newly_excluded, b"new build object");
+    let before_preview = tree_hashes(&fx.local_dir);
     let preview = mgr
         .propose_filter_change(
             &id,
@@ -1246,6 +1336,21 @@ fn narrowing_populated_mapping_catches_up_and_keeps_excluded_local_fixture_files
                 .into(),
         )
         .unwrap();
+    let previewed = &preview
+        .preflight()
+        .local_inventory
+        .as_ref()
+        .unwrap()
+        .name_renames;
+    assert_eq!(previewed.len(), 1);
+    assert_eq!(previewed[0].from, included);
+    assert_eq!(previewed[0].to, renamed);
+    assert_eq!(
+        previewed[0].label(),
+        "proj/src/notes\\nnew.txt → proj/src/notes-new.txt"
+    );
+    assert_eq!(tree_hashes(&fx.local_dir), before_preview);
+    assert!(mgr.name_rename_history(&id).unwrap().is_empty());
     write_rel(&fx.local_dir, "proj/src/a.txt", b"pending source edit");
     mgr.apply_filter_change(preview).unwrap();
     let after = mgr.wait_until_idle(Duration::from_secs(60)).unwrap();
@@ -1254,6 +1359,26 @@ fn narrowing_populated_mapping_catches_up_and_keeps_excluded_local_fixture_files
     assert_ne!(mapping.active_generation_id.as_ref(), Some(old_id));
     assert!(mapping.scheduling_enabled);
     assert_eq!(tree_hashes(&fx.local_dir), tree_hashes(&fx.remote_dir));
+    assert!(!fx.local_dir.join(included).exists());
+    assert_eq!(
+        fs::read(fx.local_dir.join(renamed)).unwrap(),
+        b"new source notes"
+    );
+    assert_eq!(
+        fs::read(fx.local_dir.join(newly_excluded)).unwrap(),
+        b"new build object"
+    );
+    assert!(!fx.local_dir.join("proj/build/new-object.o").exists());
+    let history = mgr.name_rename_history(&id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].renamed.len(), 1);
+    assert_eq!(history[0].renamed[0].from, included);
+    assert!(
+        history[0]
+            .summary()
+            .contains("proj/src/notes\\nnew.txt → proj/src/notes-new.txt")
+    );
+    assert!(!history[0].summary().contains('\n'));
     assert_eq!(
         fs::read(fx.remote_dir.join("proj/src/a.txt")).unwrap(),
         b"pending source edit"

@@ -148,6 +148,97 @@ impl Fixture {
 }
 
 #[test]
+fn first_sync_renames_unsupported_local_characters() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fs::write(root.join("Meeting 10:30.txt"), b"meeting").unwrap();
+    fx.initialize("notes");
+
+    assert!(!root.join("Meeting 10:30.txt").exists());
+    assert_eq!(
+        fs::read(root.join("Meeting 10-30.txt")).unwrap(),
+        b"meeting"
+    );
+    let history = fx
+        .manager
+        .name_rename_history(&MappingId::new("notes"))
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].renamed[0].label(),
+        "Meeting 10:30.txt → Meeting 10-30.txt"
+    );
+}
+
+#[test]
+fn scheduled_sync_renames_unsupported_local_characters_before_launch() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fx.tick(0, &[]);
+    fx.initialize("notes");
+    fx.tick(1, &[]);
+
+    fs::write(root.join("Meeting 10:30.txt"), b"meeting").unwrap();
+    let (running, release) = fx.hold_next_run();
+    fx.tick(601, &[]);
+    running.recv_timeout(DEADLINE).unwrap();
+    let still_present = root.join("Meeting 10:30.txt").exists();
+    let renamed = fs::read(root.join("Meeting 10-30.txt"));
+    release.send(()).unwrap();
+    fx.idle();
+
+    assert!(!still_present);
+    assert_eq!(renamed.unwrap(), b"meeting");
+    let history = fx
+        .manager
+        .name_rename_history(&MappingId::new("notes"))
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].renamed[0].label(),
+        "Meeting 10:30.txt → Meeting 10-30.txt"
+    );
+}
+
+#[test]
+fn failed_name_change_does_not_stop_a_scheduled_sync_and_can_be_retried() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fx.tick(0, &[]);
+    fx.initialize("notes");
+    fx.tick(1, &[]);
+    let stem = "a".repeat(250);
+    let original = root.join(format!("{stem}:.txt"));
+    let target = root.join(format!("{stem}-.txt"));
+    fs::write(&original, b"original").unwrap();
+    fs::write(&target, b"existing").unwrap();
+
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(601, &[]);
+    assert_eq!(
+        fx.idle().mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    let id = MappingId::new("notes");
+    let history = fx.manager.name_rename_history(&id).unwrap();
+    assert_eq!(history[0].failures.len(), 1);
+    assert!(history[0].failures[0].contains("too long"));
+
+    fs::remove_file(&target).unwrap();
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.manager.run_now(id).unwrap();
+    fx.idle();
+    assert!(!original.exists());
+    assert_eq!(fs::read(target).unwrap(), b"original");
+}
+
+#[test]
 fn hints_coalesce_and_one_dirty_follow_up_respects_cooldown() {
     let fx = Fixture::new();
     fx.add("notes");

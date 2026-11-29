@@ -40,6 +40,34 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    the source and that the folder selection still matches the original setup.
    If a check fails, preserve both folders and review the paths shown.
 
+## File and folder name changes
+
+FolderSync replaces each `:`, `\`, `<`, `>`, `"`, `|`, `?`, `*`, and control
+character with `-` in included names inside the mapping on this Mac. The
+rest of the name keeps its original spelling, case, and spacing. A name
+already in use, including a case or Unicode equivalent, gets a numbered
+suffix. For example, `Meeting 10:30.docx` becomes `Meeting 10-30.docx`, or
+`Meeting 10-30 (2).docx` if the first name is taken. Existing clashing names
+or names that exceed the length limit still need your attention.
+
+During setup, **Show all names** expands the preview. The changes happen when
+you choose **Start first sync**. FolderSync also checks names before changing
+subfolder selections and before each scheduled or manual sync of an enabled
+mapping. A folder rename that would change which items your exclusions cover
+is skipped. If a custom pattern uses advanced syntax such as character
+classes, review it and change affected names by hand. If a rename fails
+during a regular sync, the run continues and FolderSync can retry the item
+on the next run. A changed name that has already
+synced counts as a deletion of the old name and creation of the new name.
+The usual deletion limit still applies.
+
+Open Mapping Detail and look under **Name changes on this Mac**. **Show
+details** lists the original and new names and any skipped changes. `sync-cli
+init` and `sync-cli run-once` print their new name changes as well. To undo a
+rename, change the name by hand. FolderSync can change it again the next time
+it checks that folder. If FolderSync flags a name on Drive, rename the item
+directly in Google Drive.
+
 ## Archive folders during setup
 
 Before a first upload to an empty Drive folder, use **Upload as one archive**
@@ -47,7 +75,8 @@ beside any included top-level subfolder with files. FolderSync checks the box
 by default for folders with at least 100 included files and no included file
 modified in the past 12 months. Other folders start unchecked. The count
 applies your exclusions, including build and cache folders. Folders with no
-included files have a disabled checkbox.
+included files have a disabled checkbox. Folders that contain pending name
+changes sync as ordinary files in this setup.
 
 **Tick all** checks every available archive. **Tick all suggested** checks
 the suggested archives and keeps your other choices. FolderSync checks those

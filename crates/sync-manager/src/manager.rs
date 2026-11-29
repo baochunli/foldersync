@@ -57,14 +57,16 @@ use crate::{
         ValidatedFinderAction, claim_finder_action_files,
     },
     init::{
-        DetailedEndpointInventory, DetectedVolume, EndpointInventory, EndpointListing,
-        ResumeInventory, decide_init_direction, detect_volume_identity, detect_volume_with,
-        establish_drive_marker, establish_local_pair_markers, inspect_drive_endpoint,
-        inspect_local_endpoint, list_drive_endpoint, list_local_endpoint, read_marker_bytes,
-        render_filters_file, verify_drive_marker_with_runner, verify_endpoint_access_marker,
-        verify_first_sync_subset,
+        DRIVE_RENAME_NEXT_STEP, DetailedEndpointInventory, DetectedVolume, EndpointInventory,
+        EndpointListing, ResumeInventory, checked_local_inventory, decide_init_direction,
+        detect_volume_identity, detect_volume_with, establish_drive_marker,
+        establish_local_pair_markers, inspect_drive_endpoint, inspect_local_endpoint,
+        inspect_mapping_local_inventory, list_drive_endpoint, list_local_endpoint,
+        read_marker_bytes, render_filters_file, verify_drive_marker_with_runner,
+        verify_endpoint_access_marker, verify_first_sync_subset,
     },
     launcher::{BisyncLauncher, LaunchPlan, LaunchStopper, RealBisyncLauncher},
+    name_transaction::{self, NameRename, NameRenameBatch},
     platform::{
         DiskSpaceInfo, MountedVolume, OsProcessInspector, OsVolumeProbe, ProcessInspector,
         ProcessProbeResult, StateLock, VolumeProbe, ensure_private_dir_under,
@@ -96,6 +98,7 @@ const ENGINE_PROFILE_VERSION: &str = "v1";
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
+const NAME_CHECK_PHASE: &str = "checking_local_names";
 
 fn plain_readiness_label(readiness: Readiness) -> &'static str {
     match readiness {
@@ -278,6 +281,7 @@ pub struct WizardInventoryCache {
     local: Option<(PathBuf, EndpointListing)>,
     fixture: Option<(PathBuf, EndpointListing)>,
     drive: Option<CachedDriveListing>,
+    previous_filters: Option<BTreeSet<String>>,
 }
 
 struct CachedDriveListing {
@@ -300,7 +304,7 @@ impl WizardInventoryCache {
         cached_local_listing(&mut self.local, root, || {
             list_local_endpoint(root, progress)
         })?
-        .inventory(collection, exclusions)
+        .local_rename_inventory(collection, exclusions, true, None)
     }
 }
 
@@ -407,6 +411,12 @@ fn validate_archive_preview(preview: PreflightPreview) -> Result<ArchiveChoices,
         ));
     }
     Ok(preview.checked_archives)
+}
+
+fn archive_contains_rename(folder: &str, renames: &[NameRename]) -> bool {
+    renames
+        .iter()
+        .any(|rename| rename.from.split('/').next() == Some(folder))
 }
 
 fn effective_exclusions(extra: &BTreeSet<String>) -> Result<BTreeSet<String>, ManagerError> {
@@ -1795,7 +1805,12 @@ impl SyncManager {
         let (local_inventory, local_names) = match local {
             Ok(listing) => (
                 listing
-                    .inventory(&collection, &exclusions)
+                    .local_rename_inventory(
+                        &collection,
+                        &exclusions,
+                        true,
+                        cache.previous_filters.as_ref(),
+                    )
                     .map_err(|error| error.cause()),
                 listing.root_names.as_slice(),
             ),
@@ -1871,6 +1886,9 @@ impl SyncManager {
             .iter()
             .filter(|(folder, choice)| {
                 choice.origin != ArchiveChoiceOrigin::Declined
+                    && !local_inventory.as_ref().is_ok_and(|inventory| {
+                        archive_contains_rename(folder, &inventory.name_renames)
+                    })
                     && !previous_archives
                         .iter()
                         .any(|record| &record.subfolder == *folder)
@@ -2004,12 +2022,17 @@ impl SyncManager {
             max_delete_percent: mapping.max_delete_percent,
             schedule_interval: Duration::from_secs(mapping.schedule_interval_secs),
         };
-        let preflight = self.preflight_mapping_preview_controlled(
+        let mut cache = WizardInventoryCache {
+            previous_filters: old.is_subset(&new).then(|| old.clone()),
+            ..WizardInventoryCache::default()
+        };
+        let preflight = self.preflight_mapping_preview_cached(
             &cmd,
             Some(mapping_id),
             &ArchiveChoices::new(),
             cancellation,
             progress,
+            &mut cache,
         )?;
         let mut preview = FilterChangePreview {
             mapping_id: mapping_id.clone(),
@@ -2718,6 +2741,14 @@ impl SyncManager {
             .list_runs_for_mapping(mapping_id)
     }
 
+    /// Local name changes and per-item failures recorded for this mapping, newest first.
+    pub fn name_rename_history(
+        &self,
+        mapping_id: &MappingId,
+    ) -> Result<Vec<NameRenameBatch>, ManagerError> {
+        name_transaction::history(&self.inner.state_dir, mapping_id)
+    }
+
     pub fn list_recent_runs(
         &self,
         mapping_id: &MappingId,
@@ -3415,6 +3446,18 @@ impl SyncManager {
         } = prepared;
         let mut guard = self.inner.state.lock().unwrap();
         let existing_same = guard.store.get_mapping(&cmd.id)?;
+        if guard.preflight_mapping.as_ref() == Some(&cmd.id)
+            || guard
+                .active_init_attempt
+                .as_ref()
+                .is_some_and(|(id, _)| id == &cmd.id)
+        {
+            return Err(ManagerError::InvalidState {
+                mapping_id: cmd.id,
+                cause: "First sync setup is already running.".to_owned(),
+                next_step: "Wait for setup to finish before editing the mapping.".to_owned(),
+            });
+        }
         if guard
             .archive_progress
             .as_ref()
@@ -3423,6 +3466,16 @@ impl SyncManager {
             return Err(archive_rejected(
                 "Wait for the archive job to finish before editing setup.",
             ));
+        }
+        if let Some(existing) = &existing_same
+            && existing.local_binding != cmd.local_binding
+            && name_transaction::has_pending(&self.inner.state_dir, &cmd.id)?
+        {
+            return Err(ManagerError::PreflightRejected {
+                cause: "A name change is still being recovered for this mapping.".to_owned(),
+                next_step: "Finish a sync with the current Mac folder before changing it."
+                    .to_owned(),
+            });
         }
         if let Some(existing) = &existing_same
             && (!existing.archive_folders.is_empty()
@@ -4456,10 +4509,15 @@ impl SyncManager {
         if matches!(
             mapping.state.execution,
             Execution::Running | Execution::Stopping
-        ) || guard
-            .active_run
-            .as_ref()
-            .is_some_and(|a| a.mapping_id == mapping.id)
+        ) || guard.preflight_mapping.as_ref() == Some(&mapping.id)
+            || guard
+                .active_init_attempt
+                .as_ref()
+                .is_some_and(|(id, _)| id == &mapping.id)
+            || guard
+                .active_run
+                .as_ref()
+                .is_some_and(|a| a.mapping_id == mapping.id)
             || guard
                 .archive_progress
                 .as_ref()
@@ -4520,6 +4578,12 @@ impl SyncManager {
             return Err(archive_rejected(
                 "An unfinished archive needs recovery. Restart FolderSync before removing this mapping.",
             ));
+        }
+        if name_transaction::has_pending(&self.inner.state_dir, &mapping.id)? {
+            return Err(ManagerError::PreflightRejected {
+                cause: "A name change is still being recovered for this mapping.".to_owned(),
+                next_step: "Finish a sync with this mapping before removing it.".to_owned(),
+            });
         }
         guard.job_queue.retain(|j| j.mapping_id != mapping.id);
         guard.storage_blocked_mappings.remove(&mapping.id);
@@ -6037,6 +6101,29 @@ fn reconcile_startup_state(
     let mut reconciled_mappings = BTreeSet::new();
 
     for mut run in unfinished {
+        if run.child_pid.is_none() && run.last_verified_phase == NAME_CHECK_PHASE {
+            // This phase is durable and must be left before attempting a spawn.
+            // The next eligible sync can safely reconcile the local name journal.
+            let detail = "FolderSync stopped while checking Mac filenames, before starting sync.";
+            run.status = "interrupted".to_owned();
+            run.finished_at = Some(now.clone());
+            run.outcome_kind = Some("canceled_before_spawn".to_owned());
+            run.outcome_detail = Some(detail.to_owned());
+            run.last_verified_phase = "aborted_pre_spawn".to_owned();
+            let mut mapping = store.get_mapping(&run.mapping_id)?;
+            if let Some(mapping) = &mut mapping {
+                mapping.state.execution = Execution::Idle;
+                mapping.last_run_id = Some(run.id.clone());
+                mapping.last_run_outcome = Some(RunOutcome::Interrupted);
+                mapping.last_run_completed_at = Some(now.clone());
+                mapping.last_run_summary_text = Some(detail.to_owned());
+                mapping.updated_at = now.clone();
+                reconciled_mappings.insert(mapping.id.clone());
+            }
+            write_run_outcome_json(state_dir, &run);
+            store.commit_run_terminal(&run, mapping.as_ref(), None)?;
+            continue;
+        }
         let (_, has_lock) = inspect_workdir_readonly(&run.workdir_path);
         let lock_note = if has_lock {
             " A bisync lock file (.lck) is present in the work directory."
@@ -6352,7 +6439,6 @@ fn prepare_confirmed_archives(
     let journal = setup_archive_journal(&inner.state_dir, mapping);
     let volume = observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding);
     let volume = volume.check(&mapping.id, &mapping.local_binding)?;
-    journal.recover(root)?;
     let originals = journal.originals()?;
     let pending: Vec<_> = mapping
         .archive_folders
@@ -6417,7 +6503,12 @@ fn prepare_confirmed_archives(
 
         // Verify the same first-sync preconditions required by the ordinary
         // onboarding path before making any local archive changes.
-        let local = inspect_local_endpoint(root, &mapping.collection, exclusions)?;
+        let local = checked_local_inventory(inspect_mapping_local_inventory(
+            root,
+            &mapping.collection,
+            exclusions,
+            false,
+        )?)?;
         let destination = match remote {
             RemoteEndpoint::LocalDir(remote_root) => {
                 inspect_local_endpoint(remote_root, &mapping.collection, exclusions)?
@@ -7109,6 +7200,95 @@ struct InitPreflightOutput {
     gen_record: GenerationRecord,
 }
 
+fn record_local_name_renames(
+    inner: &ManagerInner,
+    mapping_id: &MappingId,
+    root: &Path,
+    exclusions: &BTreeSet<String>,
+    proposed: Option<&BTreeSet<String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<NameRenameBatch>, ManagerError> {
+    let batch = name_transaction::apply_with_filters(
+        root,
+        &inner.state_dir,
+        mapping_id,
+        exclusions,
+        proposed,
+        cancelled,
+    )?;
+    if batch.is_some() {
+        inner
+            .event_bus
+            .publish_event(ManagerEvent::NameRenamesRecorded {
+                mapping_id: mapping_id.clone(),
+            });
+    }
+    Ok(batch)
+}
+
+fn check_name_rename_failures(batch: Option<NameRenameBatch>) -> Result<(), ManagerError> {
+    if let Some(failure) = batch.as_ref().and_then(|batch| batch.failures.first()) {
+        return Err(ManagerError::PreflightRejected {
+            cause: failure.clone(),
+            next_step: "Review the name changes in mapping details and try again.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn skip_changed_archive_choices(
+    inner: &ManagerInner,
+    mapping: &mut MappingRecord,
+    renames: &[NameRename],
+) -> Result<(), ManagerError> {
+    if !mapping
+        .archive_folders
+        .keys()
+        .any(|folder| archive_contains_rename(folder, renames))
+    {
+        return Ok(());
+    }
+    let guard = inner.state.lock().unwrap();
+    let mut current = lookup_mapping(&guard.store, &mapping.id)?;
+    let originals = guard.archive_originals.get(&mapping.id);
+    current.archive_folders.retain(|folder, _| {
+        !archive_contains_rename(folder, renames)
+            || originals
+                .is_some_and(|originals| originals.iter().any(|item| &item.subfolder == folder))
+    });
+    guard.store.update_mapping_draft(&current)?;
+    mapping.archive_folders = current.archive_folders;
+    Ok(())
+}
+
+fn preflight_drive_inventory(
+    drive: &LockedDrive<'_>,
+    collection: &CloudCollection,
+    exclusions: &BTreeSet<String>,
+) -> Result<(EndpointInventory, Option<Vec<u8>>), ManagerError> {
+    let (remote, marker) = inspect_drive_endpoint(drive, collection, exclusions)?;
+    if let Some(cause) = remote.name_findings.first() {
+        return Err(ManagerError::PreflightRejected {
+            cause: cause.clone(),
+            next_step: remote
+                .first_name_finding_next_step
+                .filter(|step| step != DRIVE_RENAME_NEXT_STEP)
+                .unwrap_or_default(),
+        });
+    }
+    Ok((
+        EndpointInventory {
+            root: remote.root,
+            classification: remote.classification,
+            item_count: remote.all_items_count,
+            has_valid_marker: remote.has_valid_marker,
+            file_count: remote.file_count,
+            total_bytes: remote.total_bytes,
+        },
+        marker,
+    ))
+}
+
 /// Runs initialization preflight (layout validation, recursive endpoint inventory,
 /// engine metadata qualification, recovery dir creation, marker setup, and frozen
 /// generation artifacts) strictly WITHOUT holding `inner.state` mutex.
@@ -7192,6 +7372,73 @@ fn run_init_preflight_unlocked(
         &mapping.remote_endpoint_kind,
         &mapping.remote_endpoint_value,
     )?;
+    if is_cancelled() {
+        return Ok(None);
+    }
+    if !mapping.archive_folders.is_empty() {
+        setup_archive_journal(&inner.state_dir, mapping).recover(&canonical_local)?;
+    }
+    let mut mapping = mapping.clone();
+    let preview = inspect_mapping_local_inventory(
+        &canonical_local,
+        &mapping.collection,
+        &effective_filters,
+        true,
+    )?;
+    if !preview.name_renames.is_empty() {
+        let renames = preview.name_renames.clone();
+        let local = checked_local_inventory(preview)?;
+        let remote = match &remote_ep {
+            RemoteEndpoint::LocalDir(root) => {
+                inspect_local_endpoint(root, &mapping.collection, &effective_filters)?
+            }
+            RemoteEndpoint::DriveRemote { .. } => {
+                let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
+                let drive = inner
+                    .accounts
+                    .locked_drive(&account.id, &control)
+                    .map_err(drive_error)?;
+                drive_mapping_configuration_matches(
+                    &drive,
+                    &mapping,
+                    &account.remote_root_folder_id,
+                )?;
+                drive
+                    .verify_collection(&mapping.collection)
+                    .map_err(drive_error)?;
+                preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?.0
+            }
+            RemoteEndpoint::OtherRemote { .. } => {
+                return Err(ManagerError::PreflightRejected {
+                    cause: "This remote does not support first sync.".into(),
+                    next_step: "Choose a supported Drive account.".into(),
+                });
+            }
+        };
+        decide_init_direction(&mapping.id, &local, &remote, expected_direction)?;
+        inner.launcher.engine_metadata()?;
+        verify_local_disk()?;
+        if is_cancelled() {
+            return Ok(None);
+        }
+        // Archive choices were checked against the original names and inputs.
+        // Drop affected choices before the journal changes those paths.
+        skip_changed_archive_choices(inner, &mut mapping, &renames)?;
+    }
+    check_name_rename_failures(record_local_name_renames(
+        inner,
+        &mapping.id,
+        &canonical_local,
+        &effective_filters,
+        None,
+        is_cancelled,
+    )?)?;
+    if is_cancelled() {
+        return Ok(None);
+    }
+    effective_filters = mapping.exclusions.iter().cloned().collect();
+    effective_filters.extend(archive_staging_filter(&mapping.archive_folders));
+    let mapping = &mapping;
     if !mapping.archive_folders.is_empty() {
         prepare_confirmed_archives(
             inner,
@@ -7211,8 +7458,12 @@ fn run_init_preflight_unlocked(
     // Inventory the final tree after the ZIPs have replaced the original folders.
     let (direction, engine_meta, expected) = match &remote_ep {
         RemoteEndpoint::LocalDir(remote_root) => {
-            let local_inv =
-                inspect_local_endpoint(&canonical_local, &mapping.collection, &effective_filters)?;
+            let local_inv = checked_local_inventory(inspect_mapping_local_inventory(
+                &canonical_local,
+                &mapping.collection,
+                &effective_filters,
+                false,
+            )?)?;
             if is_cancelled() {
                 return Ok(None);
             }
@@ -7274,24 +7525,14 @@ fn run_init_preflight_unlocked(
             drive
                 .verify_collection(&mapping.collection)
                 .map_err(drive_error)?;
-            let local_inv =
-                inspect_local_endpoint(&canonical_local, &mapping.collection, &effective_filters)?;
-            let (remote, marker) =
-                inspect_drive_endpoint(&drive, &mapping.collection, &effective_filters)?;
-            if let Some(cause) = remote.name_findings.first() {
-                return Err(ManagerError::PreflightRejected {
-                    cause: cause.clone(),
-                    next_step: remote.first_name_finding_next_step.unwrap_or_default(),
-                });
-            }
-            let remote_inv = EndpointInventory {
-                root: remote.root,
-                classification: remote.classification,
-                item_count: remote.all_items_count,
-                has_valid_marker: remote.has_valid_marker,
-                file_count: remote.file_count,
-                total_bytes: remote.total_bytes,
-            };
+            let local_inv = checked_local_inventory(inspect_mapping_local_inventory(
+                &canonical_local,
+                &mapping.collection,
+                &effective_filters,
+                false,
+            )?)?;
+            let (remote_inv, marker) =
+                preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?;
             let direction =
                 decide_init_direction(&mapping.id, &local_inv, &remote_inv, expected_direction)?;
             let engine_meta = inner.launcher.engine_metadata()?;
@@ -7844,6 +8085,7 @@ struct PreparedRun {
     is_init: bool,
     expected: Option<RunInventory>,
     is_resume: bool,
+    rename_proposed_filters: Option<BTreeSet<String>>,
     log_file: fs::File,
 }
 
@@ -8056,7 +8298,12 @@ fn prepare_run_locked(
         outcome_kind: None,
         outcome_detail: None,
         conflict_paths: Vec::new(),
-        last_verified_phase: "pre_spawn".to_string(),
+        last_verified_phase: if matches!(purpose, RunPurpose::Bisync(RunMode::Normal)) {
+            NAME_CHECK_PHASE
+        } else {
+            "pre_spawn"
+        }
+        .to_owned(),
         files_checked: 0,
         files_transferred: 0,
         first_sync_total_files: match first_sync {
@@ -8123,6 +8370,7 @@ fn prepare_run_locked(
             _ => None,
         },
         is_resume: resume_from.is_some(),
+        rename_proposed_filters: None,
         log_file,
     })
 }
@@ -8830,6 +9078,31 @@ fn execute_prepared_job(
                 Ok(())
             });
     let verification = verification.and_then(|()| {
+        let proposed = prepared.rename_proposed_filters.as_ref();
+        if prepared.plan.mode != RunMode::Normal
+            || (prepared.mapping.state.intent != Intent::Enabled && proposed.is_none())
+        {
+            return Ok(());
+        }
+        let cancelled = || {
+            let guard = inner.state.lock().unwrap();
+            launch_cancellation(&guard, &prepared.run.id).is_some()
+        };
+        let batch = record_local_name_renames(
+            inner,
+            &prepared.mapping.id,
+            &prepared.generation.config.path1,
+            &prepared.generation.config.effective_filters,
+            proposed,
+            &cancelled,
+        )
+        .map_err(|error| (None, Box::new(error)))?;
+        if proposed.is_some() {
+            check_name_rename_failures(batch).map_err(|error| (None, Box::new(error)))?;
+        }
+        Ok(())
+    });
+    let verification = verification.and_then(|()| {
         if !resume {
             return Ok(None);
         }
@@ -8956,7 +9229,14 @@ fn execute_prepared_job(
             let _ = forwarder.join();
             return;
         }
-        if resume && let Err(err) = guard.store.update_first_sync_progress(&run) {
+        let persist_before_spawn = if run.last_verified_phase == NAME_CHECK_PHASE {
+            guard.store.mark_run_spawn_attempt(&run.id)
+        } else if resume {
+            guard.store.update_first_sync_progress(&run)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = persist_before_spawn {
             drop(prepared_launch);
             drop(line_tx);
             abort_endpoint_check_failed_locked(inner, &mut guard, run, None, err, volume);

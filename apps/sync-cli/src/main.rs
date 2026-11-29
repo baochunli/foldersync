@@ -11,10 +11,10 @@ use rclone_adapter::{ProcessRunner, RealProcessRunner};
 use sync_core::{AccountId, MappingId, Readiness, RunId, RunOutcome};
 use sync_manager::{
     AccountError, AccountService, AccountServiceConfig, AddDriveAccountRequest, AddMappingCommand,
-    CollectionSkipReason, FolderSizeStatus, ImportAccountRequest, InitializeCommand, ManagerConfig,
-    ManagerError, MappingStatusSnapshot, PasswordCommandFactory, RESERVED_LOCAL_FIXTURE_ACCOUNT_ID,
-    SecretStore, SecretStoreError, SecretString, SyncManager, SystemSecretStore,
-    run_credential_helper,
+    CollectionSkipReason, CommandAcceptance, FolderSizeStatus, ImportAccountRequest,
+    InitializeCommand, ManagerConfig, ManagerError, MappingStatusSnapshot, PasswordCommandFactory,
+    RESERVED_LOCAL_FIXTURE_ACCOUNT_ID, SecretStore, SecretStoreError, SecretString, SyncManager,
+    SystemSecretStore, run_credential_helper,
 };
 
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1287,74 +1287,81 @@ fn verify_new_run_succeeded(
     }
 }
 
+fn run_and_report_name_changes(
+    mgr: SyncManager,
+    mapping_id: &MappingId,
+    out: &mut dyn Write,
+    start: impl FnOnce(&SyncManager) -> Result<CommandAcceptance, ManagerError>,
+) -> Result<MappingStatusSnapshot, CliError> {
+    let previous = mgr
+        .name_rename_history(mapping_id)?
+        .into_iter()
+        .next()
+        .map(|batch| batch.id);
+    let result = (|| {
+        let ack = start(&mgr)?;
+        let snap = mgr.wait_until_idle(DEFAULT_WAIT_TIMEOUT)?;
+        let mapping = snap
+            .mappings
+            .iter()
+            .find(|item| &item.id == mapping_id)
+            .ok_or_else(|| CliError::Failed(format!("Mapping `{mapping_id}` disappeared.")))?;
+        let prev_run_id = ack
+            .snapshot
+            .mappings
+            .iter()
+            .find(|item| &item.id == mapping_id)
+            .and_then(|item| item.last_run_id.as_ref());
+        verify_new_run_succeeded(&mgr, mapping_id, prev_run_id, mapping)
+            .map_err(CliError::Failed)?;
+        Ok(mapping.clone())
+    })();
+    // Even a failed run can have made local name changes before reaching bisync.
+    let history = mgr.name_rename_history(mapping_id);
+    mgr.shutdown()?;
+    let history = history?;
+    let new_count = history
+        .iter()
+        .position(|batch| Some(&batch.id) == previous.as_ref())
+        .unwrap_or(history.len());
+    for batch in history[..new_count].iter().rev() {
+        writeln!(out, "{}", batch.summary())?;
+        for renamed in batch.renames_after_summary() {
+            writeln!(out, "  {}", renamed.label())?;
+        }
+        for skipped in &batch.failures {
+            writeln!(out, "  {skipped}")?;
+        }
+    }
+    result
+}
+
 fn cmd_init(rt: &CliRuntime, args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
     let (id, state_dir, finder_dir) = parse_mapping_and_flags(args)?;
-    let mapping_id = MappingId::new(id.clone());
+    let mapping_id = MappingId::new(id);
     let mgr = rt.open_manager(state_dir, finder_dir)?;
-    let ack = mgr.initialize(InitializeCommand {
-        mapping_id: mapping_id.clone(),
-        expected_direction: None,
+    let mapping = run_and_report_name_changes(mgr, &mapping_id, out, |mgr| {
+        mgr.initialize(InitializeCommand {
+            mapping_id: mapping_id.clone(),
+            expected_direction: None,
+        })
     })?;
-    let snap = mgr.wait_until_idle(DEFAULT_WAIT_TIMEOUT)?;
-    let mapping = snap
-        .mappings
-        .iter()
-        .find(|m| m.id == mapping_id)
-        .ok_or_else(|| CliError::Failed(format!("Mapping `{id}` disappeared after init.")))?
-        .clone();
-    let prev_run_id = ack
-        .snapshot
-        .mappings
-        .iter()
-        .find(|m| m.id == mapping_id)
-        .and_then(|m| m.last_run_id.as_ref());
-    let verification = verify_new_run_succeeded(&mgr, &mapping_id, prev_run_id, &mapping);
-    mgr.shutdown()?;
-
-    match verification {
-        Ok(()) => {
-            writeln!(out, "Initialized `{}`: {}", mapping.id, mapping.status_text)?;
-            Ok(())
-        }
-        Err(msg) => Err(CliError::Failed(format!(
-            "Initialization for `{}` failed: {msg}",
-            mapping.id
-        ))),
-    }
+    writeln!(out, "Initialized `{}`: {}", mapping.id, mapping.status_text)?;
+    Ok(())
 }
 
 fn cmd_run_once(rt: &CliRuntime, args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
     let (id, state_dir, finder_dir) = parse_mapping_and_flags(args)?;
-    let mapping_id = MappingId::new(id.clone());
+    let mapping_id = MappingId::new(id);
     let mgr = rt.open_manager(state_dir, finder_dir)?;
-    let ack = mgr.run_now(mapping_id.clone())?;
-    let snap = mgr.wait_until_idle(DEFAULT_WAIT_TIMEOUT)?;
-    let mapping = snap
-        .mappings
-        .iter()
-        .find(|m| m.id == mapping_id)
-        .ok_or_else(|| CliError::Failed(format!("Mapping `{id}` disappeared after run.")))?
-        .clone();
-    let prev_run_id = ack
-        .snapshot
-        .mappings
-        .iter()
-        .find(|m| m.id == mapping_id)
-        .and_then(|m| m.last_run_id.as_ref());
-    let verification = verify_new_run_succeeded(&mgr, &mapping_id, prev_run_id, &mapping);
-    mgr.shutdown()?;
-
-    match verification {
-        Ok(()) => {
-            writeln!(
-                out,
-                "Run completed for `{}`: {}",
-                mapping.id, mapping.status_text
-            )?;
-            Ok(())
-        }
-        Err(msg) => Err(CliError::Failed(msg)),
-    }
+    let mapping =
+        run_and_report_name_changes(mgr, &mapping_id, out, |mgr| mgr.run_now(mapping_id.clone()))?;
+    writeln!(
+        out,
+        "Run completed for `{}`: {}",
+        mapping.id, mapping.status_text
+    )?;
+    Ok(())
 }
 
 fn cmd_pause(rt: &CliRuntime, args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
@@ -1402,6 +1409,71 @@ mod tests {
             String::from_utf8_lossy(&out).into_owned(),
             String::from_utf8_lossy(&err).into_owned(),
         )
+    }
+
+    #[test]
+    fn init_and_run_once_print_only_new_rename_batches() {
+        if pinned_binary_path().is_none() {
+            eprintln!("Skipping: pinned rclone is absent; run scripts/fetch-rclone.sh");
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let local = root.join("local");
+        let remote = root.join("remote");
+        let recovery = root.join("recovery");
+        fs::create_dir(&local).unwrap();
+        fs::create_dir(&remote).unwrap();
+        fs::write(local.join("Meeting 10:30.txt"), b"meeting notes").unwrap();
+        let rt = CliRuntime {
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            process_runner: Arc::new(RealProcessRunner),
+            rclone_binary_override: None,
+            password_command_factory: None,
+            echo_auth_url_to_process_stdout: false,
+        };
+        let cli = |args: &[&str]| {
+            let mut flags = vec!["--state-dir", state.to_str().unwrap()];
+            flags.extend_from_slice(args);
+            let (status, out, err) = run_args(&rt, &flags);
+            assert_eq!(status, ExitCode::SUCCESS, "{err}");
+            out
+        };
+        cli(&[
+            "add-mapping",
+            "--id",
+            "research",
+            "--local-dir",
+            local.to_str().unwrap(),
+            "--remote-dir",
+            remote.to_str().unwrap(),
+            "--recovery-dir",
+            recovery.to_str().unwrap(),
+        ]);
+
+        let initialized = cli(&["init", "research"]);
+        assert!(initialized.contains("Renamed 1 item"));
+        assert!(initialized.contains("Meeting 10:30.txt → Meeting 10-30.txt"));
+        let subsequent = [
+            ("Notes?.txt", "Notes-.txt"),
+            ("Notes*.txt", "Notes- (2).txt"),
+            ("Outline<.txt", "Outline-.txt"),
+            ("Report|.txt", "Report-.txt"),
+        ];
+        for (name, _) in subsequent {
+            fs::write(local.join(name), b"additional notes").unwrap();
+        }
+
+        let synced = cli(&["run-once", "research"]);
+        assert!(synced.contains("Renamed 4 items"));
+        for (name, target) in subsequent {
+            // Sibling order decides which colliding name gets the suffix.
+            assert!(synced.contains(&format!("{name} →")));
+            assert!(synced.contains(target));
+        }
+        assert!(!synced.contains("Meeting 10:30.txt"));
+        assert!(!cli(&["run-once", "research"]).contains("Renamed"));
     }
 
     #[test]

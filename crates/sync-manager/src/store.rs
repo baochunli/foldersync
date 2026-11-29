@@ -1314,6 +1314,20 @@ impl SqliteStateStore {
         Ok(())
     }
 
+    pub(crate) fn mark_run_spawn_attempt(&self, run_id: &RunId) -> Result<(), ManagerError> {
+        let updated = self.conn.execute(
+            "UPDATE runs SET last_verified_phase = 'pre_spawn' WHERE id = ?1 AND finished_at IS NULL",
+            [run_id.as_str()],
+        ).map_err(|err| storage_err("Failed to record the sync launch attempt", err))?;
+        if updated != 1 {
+            return Err(storage_err(
+                "Failed to record the sync launch attempt",
+                "the active run is missing",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn update_first_sync_progress(&self, run: &RunRecord) -> Result<(), ManagerError> {
         self.conn.execute(
             "UPDATE runs SET first_sync_total_files = ?2, files_already_present = ?3 WHERE id = ?1",
