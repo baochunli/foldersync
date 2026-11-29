@@ -108,7 +108,18 @@ impl Fixture {
     }
 
     fn initialize(&self, id: &str) {
-        self.launcher.push_script(FakeLaunchScript::default());
+        self.launcher.push_script(FakeLaunchScript {
+            on_spawn: Some(Arc::new(|plan| {
+                for side in ["path1", "path2"] {
+                    fs::write(
+                        plan.workdir.join(format!("fixture.{side}.lst")),
+                        "# bisync listing v1 from 2026-01-01T00:00:00.000000000+0000\n",
+                    )
+                    .unwrap();
+                }
+            })),
+            ..Default::default()
+        });
         self.manager
             .initialize(InitializeCommand {
                 mapping_id: MappingId::new(id),
@@ -144,6 +155,156 @@ impl Fixture {
             ..Default::default()
         });
         (running_rx, release)
+    }
+}
+
+#[test]
+fn stopped_normal_run_continues_on_schedule_unless_paused() {
+    for paused in [false, true] {
+        let fx = Fixture::new();
+        fx.add("notes");
+        fx.initialize("notes");
+        let (running, running_rx) = mpsc::channel();
+        fx.launcher.push_script(FakeLaunchScript {
+            wait_for_stop: true,
+            lines: [
+                "Signal received: interrupt",
+                "Graceful shutdown completed successfully.",
+            ]
+            .map(|msg| rclone_adapter::OutputLine {
+                stream: rclone_adapter::StreamKind::Stderr,
+                truncated: false,
+                text: serde_json::json!({"level":"notice", "msg":msg}).to_string(),
+            })
+            .to_vec(),
+            on_wait: Some(Arc::new(move || running.send(()).unwrap())),
+            ..Default::default()
+        });
+        fx.manager.run_now("notes").unwrap();
+        running_rx.recv_timeout(DEADLINE).unwrap();
+        if paused {
+            fx.manager.pause("notes").unwrap();
+        } else {
+            fx.manager.stop_run("notes").unwrap();
+        }
+        let mapping = &fx.idle().mappings[0];
+        assert_eq!(mapping.readiness, Readiness::Ready);
+        assert_eq!(mapping.counters.open_recovery_cases, 0);
+        assert_eq!(
+            fx.manager.list_runs(&MappingId::new("notes")).unwrap()[0]
+                .outcome_kind
+                .as_deref(),
+            Some("stopped")
+        );
+        fx.launcher.push_script(FakeLaunchScript::default());
+        fx.tick(300, &[]);
+        fx.idle();
+        assert_eq!(
+            fx.launcher.launched_plans().len(),
+            if paused { 2 } else { 3 }
+        );
+        if !paused {
+            assert_eq!(fx.launcher.launched_plans()[2].mode, RunMode::Normal);
+        }
+    }
+}
+
+#[test]
+fn stopped_first_sync_continues_at_the_next_poll() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let (running, running_rx) = mpsc::channel();
+    fx.launcher.push_script(FakeLaunchScript {
+        wait_for_stop: true,
+        on_wait: Some(Arc::new(move || running.send(()).unwrap())),
+        ..Default::default()
+    });
+    fx.manager
+        .initialize(InitializeCommand {
+            mapping_id: MappingId::new("notes"),
+            expected_direction: None,
+        })
+        .unwrap();
+    running_rx.recv_timeout(DEADLINE).unwrap();
+    fx.manager.force_stop("notes").unwrap();
+    let mapping = &fx.idle().mappings[0];
+    assert_eq!(mapping.readiness, Readiness::NeedsInitialization);
+    assert_eq!(mapping.counters.open_recovery_cases, 0);
+    assert_eq!(
+        mapping.next_poll_at,
+        Some(fx.epoch + TimeDelta::seconds(300))
+    );
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(299, &[]);
+    assert_eq!(fx.launcher.launched_plans().len(), 1);
+    fx.tick(300, &[]);
+    assert_eq!(fx.idle().mappings[0].readiness, Readiness::Ready);
+    let plans = fx.launcher.launched_plans();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].mode, plans[1].mode);
+    assert_eq!(plans[0].workdir, plans[1].workdir);
+}
+
+#[test]
+fn normal_continuation_accepts_old_listings_and_preserves_an_unowned_lock() {
+    for unowned_lock in [false, true] {
+        let fx = Fixture::new();
+        fx.add("notes");
+        fx.initialize("notes");
+        let (running, running_rx) = mpsc::channel();
+        fx.launcher.push_script(FakeLaunchScript {
+            wait_for_stop: true,
+            on_wait: Some(Arc::new(move || running.send(()).unwrap())),
+            ..Default::default()
+        });
+        fx.manager.run_now("notes").unwrap();
+        running_rx.recv_timeout(DEADLINE).unwrap();
+        let dir = &fx.launcher.launched_plans()[1].workdir;
+        let session = dir.join("fixture");
+        let lock = session.with_extension("lck");
+        for side in ["path1", "path2"] {
+            fs::copy(
+                dir.join(format!("fixture.{side}.lst")),
+                dir.join(format!("fixture.{side}.lst-old")),
+            )
+            .unwrap();
+        }
+        fs::remove_file(dir.join("fixture.path1.lst")).unwrap();
+        if unowned_lock {
+            fs::write(
+                &lock,
+                serde_json::json!({ "PID": "1", "Session": session }).to_string(),
+            )
+            .unwrap();
+        }
+
+        fx.manager.force_stop("notes").unwrap();
+        let stopped = fx.idle();
+        assert_eq!(
+            stopped.mappings[0].last_run_outcome,
+            Some(RunOutcome::Stopped)
+        );
+        assert_eq!(stopped.mappings[0].counters.open_recovery_cases, 0);
+        fx.launcher.push_script(FakeLaunchScript::default());
+        fx.tick(300, &[]);
+        let outcome = fx.idle();
+        if unowned_lock {
+            assert!(lock.is_file());
+            assert_eq!(fx.launcher.launched_plans().len(), 2);
+            assert_eq!(outcome.mappings[0].readiness, Readiness::RecoveryRequired);
+            assert_eq!(
+                fx.manager.inspect_recovery("notes").unwrap().open_cases[0]
+                    .case
+                    .reason_kind,
+                "continuation_failed"
+            );
+        } else {
+            assert_eq!(fx.launcher.launched_plans().len(), 3);
+            assert_eq!(
+                outcome.mappings[0].last_run_outcome,
+                Some(RunOutcome::Success)
+            );
+        }
     }
 }
 
@@ -294,7 +455,7 @@ fn stopping_a_claimed_poll_before_spawn_restarts_the_interval() {
     fx.tick(600, &[]);
     assert_eq!(
         fx.idle().mappings[0].last_run_outcome,
-        Some(RunOutcome::Interrupted)
+        Some(RunOutcome::Stopped)
     );
     assert_eq!(fx.launcher.launched_plans().len(), 1);
     fx.tick(601, &[]);
@@ -306,28 +467,52 @@ fn stopping_a_claimed_poll_before_spawn_restarts_the_interval() {
 }
 
 #[test]
-fn resuming_after_a_force_stopped_poll_respects_the_hint_cooldown() {
+fn force_stopping_a_claimed_poll_restarts_the_interval() {
     let fx = Fixture::new();
     interrupt_claimed_poll(&fx, true);
-    assert_eq!(fx.idle().mappings[0].readiness, Readiness::RecoveryRequired);
-    fx.manager.complete_recovery("notes", false).unwrap();
-    let resumed = fx.manager.resume("notes").unwrap();
+    let stopped = fx.idle();
+    assert_eq!(stopped.mappings[0].readiness, Readiness::Ready);
     assert_eq!(
-        resumed.snapshot.mappings[0].next_poll_at,
+        stopped.mappings[0].next_poll_at,
         Some(fx.epoch + TimeDelta::seconds(601))
     );
 
-    // Keep ticks within the wake threshold so they cannot replace Resume's hint.
-    for second in [302, 314, 326, 330] {
-        fx.tick(second, &[]);
+    fx.launcher.push_script(FakeLaunchScript::default());
+    for second in [302, 330, 331, 600] {
+        fx.tick(second, &[&fx.root("notes")]);
         assert_eq!(
             fx.idle().mappings[0].last_run_outcome,
-            Some(RunOutcome::Interrupted)
+            Some(RunOutcome::Stopped)
         );
         assert_eq!(fx.launcher.launched_plans().len(), 1);
     }
+    fx.tick(601, &[]);
+    assert_eq!(
+        fx.idle().mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+}
+
+#[test]
+fn resume_hint_restarts_a_stopped_mapping_after_the_cooldown() {
+    let fx = Fixture::new();
+    interrupt_claimed_poll(&fx, false);
+    fx.manager.pause("notes").unwrap();
+    fx.tick(302, &[]);
+    let resume = fx.manager.resume("notes").unwrap();
+    assert_eq!(
+        resume.snapshot.mappings[0].next_poll_at,
+        Some(fx.epoch + TimeDelta::seconds(331))
+    );
     fx.launcher.push_script(FakeLaunchScript::default());
-    fx.tick(331, &[]);
+
+    for second in [314, 326, 330] {
+        fx.tick(second, &[&fx.root("notes")]);
+        assert_eq!(fx.launcher.launched_plans().len(), 1);
+    }
+    // A filesystem event on this tick must not replace the explicit hint.
+    fx.tick(331, &[&fx.root("notes")]);
     assert_eq!(
         fx.idle().mappings[0].last_run_outcome,
         Some(RunOutcome::Success)
@@ -362,7 +547,7 @@ fn interrupt_claimed_poll(fx: &Fixture, force_stop: bool) {
     let snapshot = fx.idle();
     assert_eq!(
         snapshot.mappings[0].last_run_outcome,
-        Some(RunOutcome::Interrupted)
+        Some(RunOutcome::Stopped)
     );
     assert_eq!(fx.launcher.launched_plans().len(), 1);
 }

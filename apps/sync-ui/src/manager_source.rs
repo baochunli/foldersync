@@ -52,10 +52,10 @@ use crate::{
         FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize, IconKind,
         InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
         RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
-        RunPhase, RunRecordSnapshot, ScheduledCheck, ScreenRoute, StatusModifier, SubfolderNode,
-        Tone, TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts, VolumeSnapshot,
-        WizardCheck, WizardDraft, WizardStep, default_local_recovery_path, format_bytes,
-        is_low_space,
+        RunPhase, RunRecordSnapshot, STOPPED_RUN_MESSAGE, ScheduledCheck, ScreenRoute,
+        StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
+        UnreviewedConflicts, VolumeSnapshot, WizardCheck, WizardDraft, WizardStep,
+        default_local_recovery_path, format_bytes, is_low_space,
     },
     system_actions::{
         LaunchAtLoginOutcome, SystemActionOutcome, SystemActionRequest, SystemActions,
@@ -1310,6 +1310,7 @@ fn run_failure_reason(outcome: &str) -> &'static str {
         "retryable" => "a temporary problem interrupted the sync",
         "invalid_config" => "the sync settings need review",
         "corrupt_state" => "the sync history needs review",
+        "continuation_failed" => "FolderSync could not resume the stopped sync",
         "launch_error" => "FolderSync could not start the sync",
         "deletion_guard_aborted" => "the deletion limit was reached",
         "interrupted" | "force_stopped" => "the sync was interrupted",
@@ -1322,6 +1323,9 @@ fn activity_run_finish_message(
     outcome: &str,
     files_transferred: Option<u64>,
 ) -> String {
+    if outcome == "stopped" {
+        return format!("{mapping_name} · {STOPPED_RUN_MESSAGE}");
+    }
     let result = match outcome {
         "success" => match files_transferred {
             Some(0) => "no files transferred".to_owned(),
@@ -1381,6 +1385,11 @@ fn activity_finish_messages_show_transfer_counts_and_plain_outcomes() {
         ),
         ("auth_failure", None, "failed: sign-in is required"),
         (
+            "continuation_failed",
+            None,
+            "failed: FolderSync could not resume the stopped sync",
+        ),
+        (
             "unexpected_code",
             None,
             "failed: see the run details for the cause",
@@ -1391,6 +1400,19 @@ fn activity_finish_messages_show_transfer_counts_and_plain_outcomes() {
             format!("Sync finished for Chairs · {expected}.")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_runs_have_neutral_history_and_resumable_activity_copy() {
+    assert_eq!(
+        activity_run_finish_message("Research", "stopped", None),
+        "Research · Stopped. Nothing was lost — the next sync picks up where this one stopped."
+    );
+    assert_eq!(
+        run_result_display(Some("stopped"), "stopped"),
+        ("Stopped", Tone::Neutral, IconKind::Stop)
+    );
 }
 
 /// Handles one manager event and returns `true` iff a UI snapshot rebuild is needed.
@@ -1516,7 +1538,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     state.wizard.first_sync_stopping = false;
                 } else if matches!(
                     outcome.as_str(),
-                    "first_sync_stopped" | "canceled_before_spawn"
+                    "stopped" | "first_sync_stopped" | "canceled_before_spawn"
                 ) {
                     state.wizard.first_sync_stopping = false;
                 } else if outcome != "preflight_failed" {
@@ -1619,9 +1641,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             let name = activity_mapping_name(state, &mapping_id);
             push_ui_event(
                 state,
-                format!(
-                    "FolderSync ran out of time while stopping {name}. Review recovery after reopening."
-                ),
+                format!("FolderSync will check whether {name} finished stopping when it reopens."),
                 None,
             );
             true
@@ -5438,6 +5458,7 @@ fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Ton
     match outcome {
         Some("success") => ("Completed", Tone::Ok, IconKind::Check),
         Some("success_with_conflicts") => ("Completed with conflicts", Tone::Attn, IconKind::Bang),
+        Some("stopped") => ("Stopped", Tone::Neutral, IconKind::Stop),
         Some("first_sync_stopped") => ("First sync stopped", Tone::Neutral, IconKind::Stop),
         Some("interrupted" | "force_stopped" | "canceled_before_spawn") => {
             ("Interrupted", Tone::Err, IconKind::Octagon)
@@ -5526,14 +5547,11 @@ fn build_real_attention_items(
                         StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
                         _ => None,
                     }
-                    .unwrap_or_else(|| {
-                        "An earlier run was interrupted or hit a safety stop.".to_owned()
-                    }),
+                    .unwrap_or_else(|| "The last sync could not safely continue.".to_owned()),
                     what_did:
                         "Kept the sync state and recovery copies intact and held this mapping."
                             .to_owned(),
-                    next_step: "Open Start recovery… to inspect the run log and recovery copies."
-                        .to_owned(),
+                    next_step: "Choose Start recovery… to check the saved sync state.".to_owned(),
                     kind: AttentionKind::RecoveryRequired {
                         cause_kind: RecoveryCauseKind::Interrupted,
                     },

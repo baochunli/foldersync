@@ -50,7 +50,23 @@ Verified local scenarios (`sync-cli` + `sync-manager` + pinned `rclone 1.76.0` o
 | `three_client_edit_vs_delete` | `client-a` deletes `doc-a.txt` while `client-b` edits it; A syncs delete first, then B, C, A, B converge across cycles | **PASS** — B's edited version survives on all 3 clients + remote; pre-delete version verified in recovery |
 | `three_client_offline_return` | `client-c` stays offline while A and B create, edit, and delete (`sub/report.bin`) across 2 cycles; C edits `doc-b.txt` offline and adds a new file, then returns for multi-cycle convergence | **PASS** — C's new file propagates, both conflicting `doc-b.txt` versions survive as conflict copies, and deleted `sub/report.bin` is not resurrected |
 | `deletion_guard_abort_and_recovery` | Pause/resume intent persistence, followed by deleting 4 of 10 files (40%) with `--max-delete-percent 10` | **PASS** — `sync-cli run-once` exits non-zero, latches `RecoveryRequired`, publishes Finder `status.json` `state = "attention"`, and preserves all 10 remote files by SHA-256 |
-| `interruption_at_phases` | (A) Missing `RCLONE_TEST` pre-listing; (B) 500 uniquely identifiable truth-set batch files (`128 KiB` each), requiring partial transfer progress before `SIGINT` (`1 <= n < 500`), re-sampled destination count strictly `< 500` immediately after `SIGINT` and after process exit, positive interrupted-transfer evidence in the run's `outcome.json`/`output.ndjson`, `RecoveryRequired` hold + refusal to auto-rerun, and follow-up `--resilient --recover` + clean second cycle against the preserved workdir verifying all 501/501 truth-set SHA-256 hashes (reports `NOT VERIFIED`, never `PASS`, if mid-transfer interruption is not positively established); (C) simulated mid-run crash (`running` SQLite row) reconciled on `sync-cli status --json` | **PASS** — post-signal and post-exit destination counts remained `< 500`, run log/outcome recorded the interrupted transfer, `RecoveryRequired` hold enforced, workdir preserved, and 501/501 truth-set SHA-256 hashes converged after follow-up cycles |
+| `interruption_at_phases` | (A) Missing `RCLONE_TEST` before listing. (B) Mid-transfer SIGINT. (C) Startup with a dead child and a usable workdir. (D) Startup with a dead child and a corrupt listing. | **PASS** — A preserved the destination, B and C continued with exact hashes, and D held the mapping for recovery. |
+
+Phase A requires the access check to abort and the destination file to retain
+its original hash. Phase B uses 500 files of 128 KiB each and requires SIGINT
+delivery and signal evidence in the run log. The destination must show
+partial progress before the signal and fewer than
+500 batch files immediately after the signal and after exit. The run must
+record `Stopped` with readiness `Ready` and preserve its workdir. Phase C
+requires the same outcome and readiness after `sync-cli status --json`
+reconciles the unfinished run and writes its outcome evidence. Both phases
+continue through `sync-cli run-once`. The harness verifies normal mode, the
+preserved workdir, and `--resilient --recover` in `argv.json`. Both sync trees
+must match their exact SHA-256 truth sets on continuation. Phase B also
+requires a second clean cycle with the same 501 hashes, including the original
+seed file. If Phase B lacks proof of a mid-transfer SIGINT, the scenario
+reports `NOT VERIFIED`.
+Phase D requires `RecoveryRequired` and confirms that a new run cannot start.
 
 **Observed small-mapping nuance (plan §10):** Because `--max-delete 10` enforces a 10% limit on tracked files, a tiny collection with 9 or fewer tracked files treats even a single deletion or conflict rename (`1 / 5 = 20%`) as exceeding 10% and aborts safely into `RecoveryRequired`. The 3-client fixture seeds 17 tracked files (16 ordinary files + `RCLONE_TEST`, so 1 delete = 5.9%) to exercise ordinary single-file conflicts and deletions under the default 10% guard.
 
@@ -190,7 +206,7 @@ independent clients and omits cross-account recovery.
 | Edit versus delete | The competing edit survives and the pre-delete bytes remain recoverable. |
 | Offline return | A stale client preserves its competing edit without resurrecting an unrelated deletion. |
 | Deletion guard | Four local deletions stop the mapping and preserve the Drive inventory. |
-| Interruption | A mid-transfer SIGINT leaves a partial batch, diagnostic workdir, and recovery hold. |
+| Interruption | Confirm SIGINT reached the active child while the batch was partially transferred and that the batch was still incomplete after exit. Verify `Stopped`, readiness `Ready`, and a preserved workdir. Both normal `--resilient --recover` runs must reuse that workdir and match the complete truth set by path and SHA-256 on Drive and locally. The second run must finish cleanly. |
 | Rename versus edit | The renamed baseline and the edited version both survive. |
 | Drive-side edit | An upload through the connected account, outside a client, propagates and preserves the earlier bytes. |
 | Delayed upload | Either edit can become the live file on Drive and both clients. The evidence records the winner and where to find the overwritten version. |
@@ -261,7 +277,7 @@ unplug behavior requires the checks below.
   4. During upload (local → Drive)
   5. During download (Drive → local)
   6. During deletion propagation
-  - *Expected outcome:* The manager detects disk loss at the next poll, requests graceful child cancellation once, and preserves the `bisync` workdir, logs, and run record for review. Record the phase, disk UUID, unplug and stop times, engine version, and terminal outcome. After reconnecting, review recovery and compare every file on both endpoints and in `Recovery/` against the independent SHA-256 truth set through two clean follow-up cycles. A disconnect can occur before the next poll or while remote work is in flight. If any phase causes silent data loss or unacceptable resurrection, keep automatic sync on removable roots unsupported until resolved.
+  - *Expected outcome:* The manager detects disk loss at the next poll, requests graceful child cancellation once if the child is still active, and preserves the `bisync` workdir, logs, and run record. Record the phase, disk UUID, unplug and stop times, engine version, and terminal outcome. After reconnecting the verified disk, confirm that a safely stopped run can continue on schedule. If a recovery hold remains, review it before continuing. Compare every file on both endpoints and in `Recovery/` against the independent SHA-256 truth set through two clean follow-up cycles. A disconnect can occur before the next poll or while remote work is in flight. If any phase causes silent data loss or unacceptable resurrection, keep automatic sync on removable roots unsupported until resolved.
 
 ### 3. Packaged Desktop App & Finder Sync Acceptance (Owner Only, Plan §19, §20)
 
@@ -278,13 +294,13 @@ Perform on a Developer-ID-signed and notarized `FolderSync.app` built via `packa
 - [ ] **Installed-app Attention:** Trigger conflicts, a missing volume, expired sign-in, and a recovery hold with the window hidden.
   - *Expected outcome:* The menu bar shows that attention is needed. After reopening the window, the **Attention** cards explain each hold and the available next step. Desktop notifications are pending implementation.
 - [ ] **Update interruption (OS or app update terminating active sync):** Terminate the installed app during an active multi-file transfer (simulating a macOS restart/update or forced upgrade stop), then relaunch FolderSync.
-  - *Expected outcome:* Controlled shutdown requests graceful `SIGINT` when the OS permits; if terminated abruptly before completion, restart reconciles unfinished `runs` rows in SQLite, preserves the opaque `bisync` workdir, detects any surviving orphan child by PID + start time + executable without killing unrelated processes, and holds the affected mapping in `RecoveryRequired` until reviewed.
+  - *Expected outcome:* Controlled shutdown requests graceful `SIGINT` when the OS permits. If terminated abruptly, startup reconciles unfinished `runs` rows in SQLite and preserves the `bisync` workdir. Verify that a provably exited child with a usable workdir becomes `Stopped` and the mapping can continue on schedule. A live or unverified child blocks new jobs. Verify orphan identity by PID, start time, and executable, and confirm that unrelated processes keep running. Damaged sync state without a safe continuation path requires review.
 - [ ] **Finder Sync extension:** Enable `FolderSync Finder` in System Settings.
   - *Expected outcome:* Badges (`synced`, `syncing`, `attention`, `paused`, `disk_missing`, `stale`) appear only on mapped-folder roots. Check **Sync now**, **Pause**, **Open FolderSync**, and **Show last run** with the app running. With the app quit, verify **Open FolderSync** can open it and **Show last run** can open it when Finder can read the mapping snapshot.
 
 ### 4. Remaining Local / Cross-Platform Matrix Items
 
-- **Remaining local end-to-end checks:** disk full and recovery-location full, unreadable directory permissions, corrupt/missing workdir and stale `.lck` recovery, Unicode normalization and case-only rename collisions, and reviewed bulk deletion workflows in small collections. Manager preflight tests cover symlink rejection and explicit exclusion.
+- **Remaining local end-to-end checks:** disk full and recovery-location full, unreadable directory permissions, missing workdir and stale `.lck` recovery, Unicode normalization and case-only rename collisions, and reviewed bulk deletion workflows in small collections. Manager preflight tests cover symlink rejection and explicit exclusion.
 - **Linux (`linux-amd64`):** verify `rclone-adapter` local integration, `/proc/<pid>/stat` process identity, secret-store behavior, and GTK desktop packaging on Ubuntu 24.04+.
 
 

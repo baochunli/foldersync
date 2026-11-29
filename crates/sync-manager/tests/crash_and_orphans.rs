@@ -243,6 +243,108 @@ fn crash_during_local_name_pass_does_not_leave_an_orphan_hold() {
 }
 
 #[test]
+fn startup_closes_a_legacy_graceful_stop_only_with_healthy_listings() {
+    for healthy in [true, false] {
+        let env = TestEnv::new();
+        let launcher = Arc::new(FakeBisyncLauncher::new());
+        let id = MappingId::new("research");
+        let config = || {
+            let mut cfg = ManagerConfig::with_state_dir(&env.state_dir);
+            cfg.launcher = launcher.clone();
+            cfg
+        };
+        let mgr = SyncManager::open(config()).unwrap();
+        mgr.register_local_fixture_account("local-1", "Local Fixture")
+            .unwrap();
+        mgr.add_mapping(env.add_cmd()).unwrap();
+        launcher.push_script(FakeLaunchScript::default());
+        mgr.initialize(InitializeCommand {
+            mapping_id: id.clone(),
+            expected_direction: None,
+        })
+        .unwrap();
+        mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+        launcher.push_script(FakeLaunchScript::default());
+        mgr.run_now("research").unwrap();
+        mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+        let run = mgr.list_runs(&id).unwrap().remove(0);
+        mgr.shutdown().unwrap();
+
+        let header = "# bisync listing v1 from 2026-01-01T00:00:00.000000000+0000\n";
+        let row = "-        4 - - 2026-01-01T00:00:00.000000000+0000 \"note.txt\"\n";
+        fs::write(
+            run.workdir_path.join("fixture.path1.lst"),
+            format!("{header}{row}"),
+        )
+        .unwrap();
+        fs::write(
+            run.workdir_path.join("fixture.path2.lst"),
+            if healthy {
+                format!("{header}{row}")
+            } else {
+                format!("{header}damaged row\n")
+            },
+        )
+        .unwrap();
+        let mut db = SqliteStateStore::open(&env.state_dir.join("state.sqlite")).unwrap();
+        let mut mapping = db.get_mapping(&id).unwrap().unwrap();
+        mapping.state = sync_core::apply_event(
+            mapping.state,
+            sync_core::ObservedEvent::RunFinished(sync_core::RunOutcome::Interrupted),
+        )
+        .state;
+        mapping.last_run_outcome = Some(sync_core::RunOutcome::Interrupted);
+        db.commit_mapping_and_recovery(
+            &mapping,
+            Some(&sync_manager::RecoveryCaseRecord {
+                id: "legacy-stop".into(),
+                mapping_id: id.clone(),
+                run_id: Some(run.id.clone()),
+                status: "open".into(),
+                reason_kind: "interrupted".into(),
+                cause: "Sync was gracefully interrupted: Signal received: interrupt".into(),
+                next_step: "Inspect the work directory.".into(),
+                workdir_path: Some(run.workdir_path),
+                backup_dir1: None,
+                backup_dir2: None,
+                log_path: None,
+                orphan_pid: None,
+                created_at: run.started_at,
+                resolved_at: None,
+                resolution_note: None,
+            }),
+        )
+        .unwrap();
+        drop(db);
+
+        let mgr = SyncManager::open(config()).unwrap();
+        let expected = if healthy {
+            Readiness::Ready
+        } else {
+            Readiness::RecoveryRequired
+        };
+        assert_eq!(mgr.snapshot().mappings[0].readiness, expected);
+        assert_eq!(
+            mgr.inspect_recovery(id).unwrap().open_cases.len(),
+            usize::from(!healthy)
+        );
+        mgr.shutdown().unwrap();
+        let conn = rusqlite::Connection::open(env.state_dir.join("state.sqlite")).unwrap();
+        let note: Option<String> = conn
+            .query_row(
+                "SELECT resolution_note FROM recovery_cases WHERE id = 'legacy-stop'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            note.as_deref(),
+            healthy.then_some("Closed automatically: graceful stop, work folder healthy")
+        );
+    }
+}
+
+#[test]
 fn reused_pid_with_different_start_time_is_not_trusted_on_restart() {
     let env = TestEnv::new();
     let launcher = Arc::new(FakeBisyncLauncher::new());
@@ -504,7 +606,7 @@ fn live_matching_orphan_is_detected_and_blocks_second_job() {
 }
 
 #[test]
-fn force_stop_terminates_active_child_and_latches_recovery_hold_before_ack() {
+fn force_stop_terminates_active_child_and_leaves_mapping_ready() {
     let env = TestEnv::new();
     let launcher = Arc::new(FakeBisyncLauncher::new());
     launcher.push_script(FakeLaunchScript::default());
@@ -546,13 +648,20 @@ fn force_stop_terminates_active_child_and_latches_recovery_hold_before_ack() {
     }
 
     let ack = mgr.force_stop("research").unwrap();
-    assert_eq!(
-        ack.snapshot.mappings[0].readiness,
-        Readiness::RecoveryRequired
-    );
-    assert_eq!(ack.snapshot.mappings[0].execution, Execution::Interrupted);
+    assert_eq!(ack.snapshot.mappings[0].readiness, Readiness::Ready);
 
-    mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+    let finished = mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+    assert_eq!(finished.mappings[0].execution, Execution::Idle);
+    assert_eq!(
+        finished.mappings[0].last_run_outcome,
+        Some(sync_core::RunOutcome::Stopped)
+    );
+    assert!(
+        mgr.inspect_recovery("research")
+            .unwrap()
+            .open_cases
+            .is_empty()
+    );
     assert_eq!(launcher.force_stop_calls(), 1);
     mgr.shutdown().unwrap();
 }

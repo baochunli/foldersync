@@ -47,8 +47,7 @@ def is_mid_transfer_interruption_verified(
     count_after_exit: int,
     batch_count: int,
     cli_returncode: int,
-    readiness: str,
-    run_log_or_outcome_shows_interrupt: bool,
+    run_log_shows_sigint: bool,
 ) -> bool:
     """Returns True ONLY when positive evidence proves SIGINT landed mid-transfer."""
     return (
@@ -57,49 +56,33 @@ def is_mid_transfer_interruption_verified(
         and count_after_signal < batch_count
         and count_after_exit < batch_count
         and cli_returncode != 0
-        and readiness == "RecoveryRequired"
-        and run_log_or_outcome_shows_interrupt
+        and run_log_shows_sigint
     )
 
 
-def inspect_interrupted_run_evidence(state_dir: Path, run_id: str | None) -> tuple[bool, dict[str, Any]]:
-    """Checks `outcome.json` and `output.ndjson` for positive interrupted-transfer evidence."""
-    details: dict[str, Any] = {
-        "run_id": run_id,
-        "outcome_kind": None,
-        "log_has_interrupt_marker": False,
-    }
+def read_run_artifact(state_dir: Path, run_id: str | None, name: str) -> dict[str, Any]:
     if not run_id:
-        return False, details
-    run_dir = state_dir / "runs" / run_id
-    outcome_file = run_dir / "outcome.json"
-    log_file = run_dir / "output.ndjson"
+        return {}
+    path = state_dir / "runs" / run_id / name
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
-    outcome_interrupted = False
-    if outcome_file.is_file():
-        try:
-            outcome = json.loads(outcome_file.read_text(encoding="utf-8"))
-            kind = str(outcome.get("outcome_kind") or outcome.get("kind") or outcome.get("status") or "").lower()
-            details["outcome_kind"] = kind
-            if "interrupt" in kind:
-                outcome_interrupted = True
-        except Exception:  # noqa: BLE001
-            pass
 
-    log_interrupted = False
-    if log_file.is_file():
-        try:
-            raw_log = log_file.read_text(encoding="utf-8", errors="replace").lower()
-            if (
-                "signal received: interrupt" in raw_log
-                or "graceful shutdown" in raw_log
-                or "interrupted" in raw_log
-            ):
-                log_interrupted = True
-        except Exception:  # noqa: BLE001
-            pass
-    details["log_has_interrupt_marker"] = log_interrupted
-    return (outcome_interrupted or log_interrupted), details
+def is_stopped_ready(
+    mapping: dict[str, Any], run: dict[str, Any], outcome: dict[str, Any],
+) -> bool:
+    run_id = run.get("id")
+    return (
+        run_id is not None
+        and mapping["last_run_id"] == run_id == outcome.get("run_id")
+        and mapping["readiness"] == "Ready"
+        and mapping["execution"] == "Idle"
+        and mapping["intent"] == "Enabled"
+        and mapping["last_run_outcome"] == "Stopped"
+        and mapping["counters"]["open_recovery_cases"] == 0
+        and run["mode"] == "normal"
+        and run["status"] == outcome.get("status") == "stopped"
+        and run["outcome_kind"] == outcome.get("outcome_kind") == "stopped"
+    )
 
 
 def build_or_find_sync_cli(explicit: str | None) -> Path:
@@ -289,7 +272,10 @@ class ClientHarness:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                "SELECT id, mapping_id, status, outcome_kind, outcome_detail, workdir_path FROM runs ORDER BY started_at"
+                """
+                SELECT id, mapping_id, mode, status, outcome_kind, outcome_detail, workdir_path
+                FROM runs ORDER BY rowid
+                """
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
@@ -743,6 +729,99 @@ def run_deletion_guard_scenario(
         )
 
 
+def run_recover_cycle(
+    client: ClientHarness,
+    mapping_id: str,
+    previous_run_id: str,
+    workdir: Path,
+    remote: Path,
+    truth: TruthSet,
+    expected_hashes: dict[str, str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the next sync through the manager and check engine and content evidence."""
+    command = client.run_once(mapping_id, check=False)
+    mapping = client.status_json()["mappings"][0]
+    run_id = mapping["last_run_id"]
+    run = next((row for row in client.sqlite_runs() if row["id"] == run_id), {})
+    argv_doc = read_run_artifact(client.state_dir, run_id, "argv.json")
+    argv = argv_doc.get("argv", [])
+    evidence = {
+        "run_id": run_id,
+        "outcome_kind": run.get("outcome_kind"),
+        "normal_completed": (
+            command["returncode"] == 0
+            and mapping["readiness"] == "Ready"
+            and mapping["counters"]["open_recovery_cases"] == 0
+            and run_id is not None
+            and run_id != previous_run_id
+            and argv_doc.get("run_id") == run_id
+            and run.get("mapping_id") == mapping_id
+            and run.get("mode") == argv_doc.get("mode") == "normal"
+            and run.get("status") == "completed"
+            and run.get("outcome_kind") in {"success", "success_with_conflicts"}
+        ),
+        "workdir_reused": (
+            run.get("workdir_path") == str(workdir)
+            and ("--workdir", str(workdir)) in zip(argv, argv[1:])
+        ),
+        "recover_flags": {"--resilient", "--recover"}.issubset(argv) and "--resync" not in argv,
+        "exact_truth_hashes": (
+            truth.scan_tree_hashes(client.local_dir) == expected_hashes
+            and truth.scan_tree_hashes(remote) == expected_hashes
+        ),
+    }
+    evidence["passed"] = all(
+        evidence[key] for key in ("normal_completed", "workdir_reused", "recover_flags", "exact_truth_hashes")
+    )
+    return command, evidence
+
+
+def inject_dead_child_run(
+    client: ClientHarness, mapping_id: str, run_id: str, remote_recovery: Path,
+) -> Path:
+    """Simulate an unfinished normal run whose recorded child no longer exists."""
+    missing_pid = 999999
+    try:
+        os.kill(missing_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise RuntimeError(f"Injected child PID {missing_pid} is in use.")
+
+    conn = sqlite3.connect(client.state_dir / "state.sqlite")
+    try:
+        gen_id, workdir_path = conn.execute(
+            """
+            SELECT generation_id, workdir_path FROM runs
+            WHERE mapping_id = ? AND status = 'completed' ORDER BY rowid DESC LIMIT 1
+            """,
+            (mapping_id,),
+        ).fetchone()
+        workdir = Path(workdir_path)
+        if not workdir.resolve().is_relative_to(client.state_dir.resolve()):
+            raise RuntimeError("The injected run workdir is outside the fixture state directory.")
+        run_dir = client.state_dir / "runs" / run_id
+        run_dir.mkdir()
+        conn.execute(
+            """
+            INSERT INTO runs (
+                id, mapping_id, generation_id, mode, status, started_at,
+                workdir_path, backup_dir1, backup_dir2, run_dir, log_path,
+                child_pid, child_executable, conflict_paths_json, last_verified_phase
+            ) VALUES (?, ?, ?, 'normal', 'running', ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'spawned')
+            """,
+            (
+                run_id, mapping_id, gen_id, utc_now(), workdir_path,
+                str(client.recovery_dir / run_id), str(remote_recovery / run_id),
+                str(run_dir), str(run_dir / "output.ndjson"), missing_pid, str(client.rclone_bin),
+            ),
+        )
+        conn.commit()
+        return workdir
+    finally:
+        conn.close()
+
+
 def run_interruption_scenarios(
     work_dir: Path,
     sync_cli: Path,
@@ -750,11 +829,7 @@ def run_interruption_scenarios(
     fake_home: Path,
     seed: int,
 ) -> ScenarioEvidence:
-    """Tests interruption across phases:
-    - Phase A: Pre-listing access-marker absence (RCLONE_TEST missing -> safe abort, then restore & converge)
-    - Phase B: Graceful SIGINT during active multi-file transfer (run recorded interrupted, workdir preserved)
-    - Phase C: Abrupt SIGKILL crash during active run + startup reconciliation via `sync-cli status --json`
-    """
+    """Qualify pre-listing failure, mid-transfer Stop, and healthy or damaged crash recovery."""
     start = utc_now()
     cmds: list[dict[str, Any]] = []
     notes: list[str] = []
@@ -799,6 +874,9 @@ def run_interruption_scenarios(
         truth.write_into(pb_client.local_dir, "seed.txt", "int-b-seed", size_bytes=256)
         cmds.append(pb_client.add_mapping("pb", pb_remote, pb_rec_remote, collection="Data/pb"))
         cmds.append(pb_client.init("pb"))
+        pb_initial_run = pb_client.sqlite_runs()[-1]
+        pb_workdir = Path(pb_initial_run["workdir_path"])
+        pb_listing_names = {path.name for path in pb_workdir.glob("*.lst")}
 
         # Populate a 500-file batch (500 x 128 KiB = ~64 MiB), giving EVERY generated file
         # its own uniquely identifiable truth-set entry and SHA-256 outside the sync trees.
@@ -806,10 +884,12 @@ def run_interruption_scenarios(
         batch_dir = pb_client.local_dir / "batch"
         batch_dir.mkdir(parents=True, exist_ok=True)
         pb_truth_labels: list[str] = ["int-b-seed"]
+        batch_names: set[str] = set()
         for i in range(batch_count):
-            fname = f"batch/chunk-{i:04d}.bin"
+            name = f"chunk-{i:04d}.bin"
+            batch_names.add(name)
             label = f"int-b-chunk-{i:04d}"
-            truth.write_into(pb_client.local_dir, fname, label, size_bytes=131072, binary=True)
+            truth.write_into(pb_client.local_dir, f"batch/{name}", label, size_bytes=131072, binary=True)
             pb_truth_labels.append(label)
 
         proc_b = subprocess.Popen(
@@ -844,7 +924,7 @@ def run_interruption_scenarios(
                 if not pb_remote_batch.is_dir():
                     return 0
                 try:
-                    return sum(1 for _ in pb_remote_batch.iterdir())
+                    return sum(path.name in batch_names for path in pb_remote_batch.iterdir())
                 except OSError:
                     return 0
 
@@ -870,13 +950,15 @@ def run_interruption_scenarios(
                             timeout=2,
                         ).stdout
                         if "bisync" in ps_out:
+                            transferred_before_sigint = count_remote_batch()
+                            if not 1 <= transferred_before_sigint < batch_count:
+                                continue
                             try:
                                 os.kill(pid, signal.SIGINT)
                                 # Re-sample destination count immediately after sending SIGINT.
                                 transferred_after_sigint = count_remote_batch()
                                 signaled_pid = pid
                                 signal_confirmed = True
-                                transferred_before_sigint = cur_transferred
                             except ProcessLookupError:
                                 signal_confirmed = False
                             break
@@ -903,15 +985,21 @@ def run_interruption_scenarios(
             }
         )
         pb_status_after = pb_client.status_json()["mappings"][0]
-        pb_runs = pb_client.sqlite_runs()
-        last_run_id = pb_status_after.get("last_run_id") or (pb_runs[-1]["id"] if pb_runs else None)
-        log_or_outcome_interrupt, interrupt_evidence = inspect_interrupted_run_evidence(
-            pb_client.state_dir, last_run_id
+        pb_run_id = pb_status_after["last_run_id"]
+        pb_run = next((row for row in pb_client.sqlite_runs() if row["id"] == pb_run_id), {})
+        pb_outcome = read_run_artifact(pb_client.state_dir, pb_run_id, "outcome.json")
+        pb_log = pb_client.state_dir / "runs" / (pb_run_id or "") / "output.ndjson"
+        pb_log_shows_sigint = pb_log.is_file() and (
+            "signal received: interrupt" in pb_log.read_text(encoding="utf-8", errors="replace").lower()
         )
-        pb_bisync_dir = pb_client.state_dir / "mappings" / "pb" / "generation-1" / "bisync"
-        pb_filters_file = pb_client.state_dir / "mappings" / "pb" / "generation-1" / "filters.txt"
-        pb_rclone_conf = pb_client.state_dir / "accounts" / "local-fixture" / "rclone.conf"
-        pb_workdir_preserved = pb_bisync_dir.is_dir() and any(pb_bisync_dir.iterdir())
+        pb_stopped_ready = (
+            pb_run_id != pb_initial_run["id"] and is_stopped_ready(pb_status_after, pb_run, pb_outcome)
+        )
+        pb_workdir_preserved = (
+            pb_run.get("workdir_path") == str(pb_workdir)
+            and len(pb_listing_names) == 2
+            and all((pb_workdir / name).is_file() for name in pb_listing_names)
+        )
         pb_hit_mid_run = is_mid_transfer_interruption_verified(
             signal_confirmed=signal_confirmed,
             count_before_signal=transferred_before_sigint,
@@ -919,188 +1007,128 @@ def run_interruption_scenarios(
             count_after_exit=transferred_after_exit,
             batch_count=batch_count,
             cli_returncode=proc_b.returncode,
-            readiness=pb_status_after["readiness"],
-            run_log_or_outcome_shows_interrupt=log_or_outcome_interrupt,
+            run_log_shows_sigint=pb_log_shows_sigint,
         )
 
-        # Verify sync-cli refuses automatic re-run while mapping is held in RecoveryRequired.
-        held_refusal = pb_client.run_once("pb", check=False)
-        cmds.append(held_refusal)
-        pb_hold_enforced = held_refusal["returncode"] != 0
-
-        # Execute the follow-up `--resilient --recover` sync cycle + a second clean normal cycle
-        # against the preserved sync-manager bisync workdir using the verified pinned rclone,
-        # confirming all 500/500 batch files + seed.txt converge with exact truth-set SHA-256.
-        followup_ok = False
-        all_pb_converged = False
-        if pb_hit_mid_run and pb_workdir_preserved:
-            rclone_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": str(fake_home),
-                "TMPDIR": str(fake_home),
-                "FOLDERSYNC_STATE_DIR": str(pb_client.state_dir),
-                "LANG": "en_US.UTF-8",
+        pb_cycles = []
+        if pb_hit_mid_run and pb_stopped_ready and pb_workdir_preserved:
+            expected_pb = {
+                truth.records[label]["rel_path"]: truth.records[label]["sha256"]
+                for label in pb_truth_labels
             }
-            for cycle_idx in (1, 2):
-                b1 = pb_client.recovery_dir / "pb" / f"followup-cycle-{cycle_idx}"
-                b2 = pb_rec_remote / f"followup-cycle-{cycle_idx}"
-                b1.mkdir(parents=True, exist_ok=True)
-                b2.mkdir(parents=True, exist_ok=True)
-                rc_proc = subprocess.run(
-                    [
-                        str(rclone_bin),
-                        "bisync",
-                        str(pb_client.local_dir.resolve()),
-                        str(pb_remote.resolve()),
-                        "--config",
-                        str(pb_rclone_conf.resolve()),
-                        "--ask-password=false",
-                        "--workdir",
-                        str(pb_bisync_dir.resolve()),
-                        "--filters-file",
-                        str(pb_filters_file.resolve()),
-                        "--check-access",
-                        "--check-filename",
-                        "RCLONE_TEST",
-                        "--max-delete",
-                        "10",
-                        "--compare",
-                        "size,modtime",
-                        "--conflict-resolve",
-                        "none",
-                        "--conflict-loser",
-                        "num",
-                        "--check-sync",
-                        "true",
-                        "--resilient",
-                        "--recover",
-                        "--backup-dir1",
-                        str(b1.resolve()),
-                        "--backup-dir2",
-                        str(b2.resolve()),
-                        "--use-json-log",
-                        "--log-level",
-                        "INFO",
-                    ],
-                    env=rclone_env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
+            for _ in range(2):
+                command, cycle = run_recover_cycle(
+                    pb_client, "pb", pb_run_id, pb_workdir, pb_remote, truth, expected_pb,
                 )
-                cmds.append(
-                    {
-                        "client": "client-int-b",
-                        "args": ["rclone", "bisync", f"(follow-up recovery cycle {cycle_idx})"],
-                        "returncode": rc_proc.returncode,
-                        "stdout": redact_credential_stderr(rc_proc.stdout).strip()[-300:],
-                        "stderr": redact_credential_stderr(rc_proc.stderr).strip()[-400:],
-                    }
-                )
-                if rc_proc.returncode != 0:
-                    followup_ok = False
+                cmds.append(command)
+                pb_cycles.append(cycle)
+                if not cycle["passed"]:
                     break
-                followup_ok = True
-
-            if followup_ok:
-                local_hashes = truth.scan_tree_hashes(pb_client.local_dir)
-                remote_hashes = truth.scan_tree_hashes(pb_remote)
-                expected_pb = {
-                    truth.records[lbl]["rel_path"]: truth.records[lbl]["sha256"]
-                    for lbl in pb_truth_labels
-                }
-                all_pb_converged = local_hashes == expected_pb and remote_hashes == expected_pb
-
-        phase_b_verified = (
-            pb_hit_mid_run
-            and pb_workdir_preserved
-            and pb_hold_enforced
-            and followup_ok
-            and all_pb_converged
+                pb_run_id = cycle["run_id"]
+        phase_b_ok = (
+            len(pb_cycles) == 2
+            and all(cycle["passed"] for cycle in pb_cycles)
+            and pb_cycles[-1]["outcome_kind"] == "success"
         )
         notes.append(
-            f"Phase B (mid-transfer SIGINT + recovery cycle): signal_confirmed={signal_confirmed}, "
-            f"pid={signaled_pid}, progress={transferred_before_sigint}->{transferred_after_sigint}->{transferred_after_exit}/{batch_count}, "
-            f"rc={proc_b.returncode}, readiness={pb_status_after['readiness']}, "
-            f"interrupt_evidence={interrupt_evidence}, hold_enforced={pb_hold_enforced}, "
-            f"workdir_preserved={pb_workdir_preserved}, followup_recovery_cycles_ok={followup_ok}, "
-            f"all_{len(pb_truth_labels)}_truth_hashes_converged={all_pb_converged}, recorded_runs={len(pb_runs)}"
+            f"Phase B (mid-transfer SIGINT): signal_confirmed={signal_confirmed}, "
+            f"progress={transferred_before_sigint}->{transferred_after_sigint}->{transferred_after_exit}/{batch_count}, "
+            f"run_log_shows_sigint={pb_log_shows_sigint}, readiness={pb_status_after['readiness']}, "
+            f"outcome_kind={pb_outcome.get('outcome_kind')}, workdir_preserved={pb_workdir_preserved}, "
+            f"continuation_cycles={pb_cycles}"
         )
 
-        # --- Phase C: Abrupt SIGKILL crash + startup reconciliation ---
-        pc_remote = work_dir / "int-c-remote" / "Data" / "pc"
-        pc_remote.mkdir(parents=True, exist_ok=True)
+        # --- Phase C: Unfinished run with an exited child and a healthy workdir ---
+        pc_remote_root = work_dir / "int-c-remote"
+        pc_remote = pc_remote_root / "Data" / "pc"
+        pc_recovery = pc_remote_root / "Recovery" / "pc"
+        pc_remote.mkdir(parents=True)
         pc_client = ClientHarness("client-int-c", work_dir / "clients" / "client-int-c", sync_cli, rclone_bin, fake_home)
-        truth.write_into(pc_client.local_dir, "keep.txt", "int-c-keep", size_bytes=320)
-        cmds.append(pc_client.add_mapping("pc", pc_remote, work_dir / "int-c-remote" / "Recovery" / "pc", collection="Data/pc"))
+        pc_keep = truth.write_into(pc_client.local_dir, "keep.txt", "int-c-keep", size_bytes=320)
+        cmds.append(pc_client.add_mapping("pc", pc_remote, pc_recovery, collection="Data/pc"))
         cmds.append(pc_client.init("pc"))
+        pc_pending = truth.write_into(pc_client.local_dir, "pending.txt", "int-c-pending", size_bytes=384)
 
-        # Inject a simulated mid-run crash by inserting an unfinished 'running' row with a
-        # non-existent PID (reconciled_exited path) + preserving bisync workdir, matching
-        # an abrupt SIGKILL of sync-cli before terminal DB commit.
-        conn = sqlite3.connect(str(pc_client.state_dir / "state.sqlite"))
-        try:
-            gen_id, workdir_path = conn.execute(
-                "SELECT generation_id, workdir_path FROM runs WHERE mapping_id='pc' LIMIT 1"
-            ).fetchone()
-            crash_run_dir = pc_client.state_dir / "runs" / "run-injected-crash"
-            crash_run_dir.mkdir(parents=True, exist_ok=True)
-            conn.execute(
-                """
-                INSERT INTO runs (
-                    id, mapping_id, generation_id, mode, status, started_at,
-                    workdir_path, backup_dir1, backup_dir2, run_dir, log_path,
-                    child_pid, child_start_time_kind, child_start_time_value, child_executable,
-                    conflict_paths_json, last_verified_phase
-                ) VALUES (
-                    'run-injected-crash', 'pc', ?, 'normal', 'running', ?,
-                    ?, ?, ?, ?, ?,
-                    999999, NULL, NULL, ?,
-                    '[]', 'spawned'
-                )
-                """,
-                (
-                    gen_id,
-                    utc_now(),
-                    workdir_path,
-                    str(pc_client.recovery_dir / "run-injected-crash"),
-                    str(work_dir / "int-c-remote" / "Recovery" / "pc" / "run-injected-crash"),
-                    str(crash_run_dir),
-                    str(crash_run_dir / "output.ndjson"),
-                    str(rclone_bin),
-                ),
+        pc_run_id = "run-injected-crash"
+        pc_workdir = inject_dead_child_run(pc_client, "pc", pc_run_id, pc_recovery)
+        pc_before = {path.name: sha256_file(path) for path in pc_workdir.glob("*.lst")}
+        pc_status = pc_client.status_json()["mappings"][0]
+        pc_run = next((row for row in pc_client.sqlite_runs() if row["id"] == pc_run_id), {})
+        pc_outcome = read_run_artifact(pc_client.state_dir, pc_run_id, "outcome.json")
+        pc_workdir_preserved = (
+            pc_run.get("workdir_path") == str(pc_workdir)
+            and len(pc_before) == 2
+            and pc_before == {path.name: sha256_file(path) for path in pc_workdir.glob("*.lst")}
+        )
+        pc_stopped_ready = (
+            pc_outcome.get("last_verified_phase") == "reconciled_exited"
+            and is_stopped_ready(pc_status, pc_run, pc_outcome)
+        )
+        pc_cycle = None
+        if pc_stopped_ready and pc_workdir_preserved:
+            command, pc_cycle = run_recover_cycle(
+                pc_client, "pc", pc_run_id, pc_workdir, pc_remote, truth,
+                {"keep.txt": pc_keep, "pending.txt": pc_pending},
             )
-            conn.commit()
-        finally:
-            conn.close()
+            cmds.append(command)
+        phase_c_ok = bool(pc_cycle and pc_cycle["passed"])
+        notes.append(
+            f"Phase C (dead child, healthy workdir): readiness={pc_status['readiness']}, "
+            f"outcome_kind={pc_outcome.get('outcome_kind')}, workdir_preserved={pc_workdir_preserved}, "
+            f"continuation={pc_cycle}"
+        )
 
-        # Re-open manager via `sync-cli status --json` to trigger startup reconciliation
-        pc_status_reconciled = pc_client.status_json()["mappings"][0]
-        pc_runs = pc_client.sqlite_runs()
-        crashed_row = next((r for r in pc_runs if r["id"] == "run-injected-crash"), None)
-        pc_outcome_file = pc_client.state_dir / "runs" / "run-injected-crash" / "outcome.json"
-        pc_bisync_preserved = Path(workdir_path).is_dir() and any(Path(workdir_path).iterdir())
+        # --- Phase D: Unfinished run with an exited child and a damaged listing ---
+        pd_remote_root = work_dir / "int-d-remote"
+        pd_remote = pd_remote_root / "Data" / "pd"
+        pd_recovery = pd_remote_root / "Recovery" / "pd"
+        pd_remote.mkdir(parents=True)
+        pd_client = ClientHarness("client-int-d", work_dir / "clients" / "client-int-d", sync_cli, rclone_bin, fake_home)
+        pd_keep = truth.write_into(pd_client.local_dir, "keep.txt", "int-d-keep", size_bytes=368)
+        cmds.append(pd_client.add_mapping("pd", pd_remote, pd_recovery, collection="Data/pd"))
+        cmds.append(pd_client.init("pd"))
 
-        phase_c_ok = (
-            pc_status_reconciled["readiness"] == "RecoveryRequired"
-            and crashed_row is not None
-            and crashed_row["status"] == "interrupted"
-            and pc_outcome_file.is_file()
-            and pc_bisync_preserved
+        pd_run_id = "run-injected-corrupt"
+        pd_workdir = inject_dead_child_run(pd_client, "pd", pd_run_id, pd_recovery)
+        pd_listing, = pd_workdir.glob("*.path1.lst")
+        if pd_listing.is_symlink() or not pd_listing.is_file():
+            raise RuntimeError("Expected a regular generated Path1 listing to corrupt.")
+        damaged_listing = b"intentionally corrupt listing\n"
+        pd_listing.write_bytes(damaged_listing)
+        pd_status = pd_client.status_json()["mappings"][0]
+        pd_runs = pd_client.sqlite_runs()
+        pd_run = next((row for row in pd_runs if row["id"] == pd_run_id), {})
+        pd_outcome = read_run_artifact(pd_client.state_dir, pd_run_id, "outcome.json")
+        refusal = pd_client.run_once("pd", check=False)
+        cmds.append(refusal)
+        phase_d_ok = (
+            pd_status["last_run_id"] == pd_run_id
+            and pd_status["readiness"] == "RecoveryRequired"
+            and pd_status["last_run_outcome"] == "Interrupted"
+            and pd_status["counters"]["open_recovery_cases"] == 1
+            and pd_run.get("status") == pd_outcome.get("status") == "interrupted"
+            and pd_run.get("outcome_kind") == pd_outcome.get("outcome_kind") == "interrupted"
+            and pd_outcome.get("last_verified_phase") == "reconciled_exited"
+            and refusal["returncode"] != 0
+            and pd_client.sqlite_runs() == pd_runs
+            and pd_listing.read_bytes() == damaged_listing
+            and truth.scan_tree_hashes(pd_client.local_dir) == truth.scan_tree_hashes(pd_remote) == {"keep.txt": pd_keep}
         )
         notes.append(
-            f"Phase C (crash + startup reconciliation): readiness={pc_status_reconciled['readiness']}, "
-            f"row_status={crashed_row['status'] if crashed_row else None}, "
-            f"outcome_json_written={pc_outcome_file.is_file()}, workdir_preserved={pc_bisync_preserved}"
+            f"Phase D (dead child, corrupt listing): readiness={pd_status['readiness']}, "
+            f"outcome_kind={pd_outcome.get('outcome_kind')}, "
+            f"open_cases={pd_status['counters']['open_recovery_cases']}, blocked_and_preserved={phase_d_ok}"
         )
 
-        # Build truth-set hash accounting for every single generated file across Phases A, B (all 501), and C.
+        # Account for every generated version, including both sides of verified continuations.
         pa_local_h = truth.scan_tree_hashes(pa_client.local_dir)
         pa_remote_h = truth.scan_tree_hashes(pa_remote)
         pb_local_h = truth.scan_tree_hashes(pb_client.local_dir)
         pb_remote_h = truth.scan_tree_hashes(pb_remote)
         pc_local_h = truth.scan_tree_hashes(pc_client.local_dir)
         pc_remote_h = truth.scan_tree_hashes(pc_remote)
+        pd_local_h = truth.scan_tree_hashes(pd_client.local_dir)
+        pd_remote_h = truth.scan_tree_hashes(pd_remote)
 
         sha_index: dict[str, list[str]] = {}
         for root_name, tree_map in (
@@ -1110,30 +1138,35 @@ def run_interruption_scenarios(
             ("pb-remote", pb_remote_h),
             ("pc-local", pc_local_h),
             ("pc-remote", pc_remote_h),
+            ("pd-local", pd_local_h),
+            ("pd-remote", pd_remote_h),
         ):
             for rel, digest in tree_map.items():
                 sha_index.setdefault(digest, []).append(f"{root_name}:{rel}")
 
         acct: list[dict[str, Any]] = []
         acct_ok = True
-        for label in ["int-a-keep-v1", "int-a-keep-v2", "int-c-keep", *pb_truth_labels]:
-            rec = truth.records[label]
-            locs = sha_index.get(rec["sha256"], [])
-            if label in pb_truth_labels:
-                ok = f"pb-local:{rec['rel_path']}" in locs and f"pb-remote:{rec['rel_path']}" in locs
-            else:
-                ok = len(locs) > 0
-            if not ok:
-                acct_ok = False
-            acct.append(
-                {
-                    "label": label,
-                    "rel_path": rec["rel_path"],
-                    "sha256": rec["sha256"],
-                    "locations": locs,
-                    "verified": ok,
-                }
-            )
+        for labels, roots in (
+            (["int-a-keep-v1"], ["pa-remote"]),
+            (["int-a-keep-v2"], ["pa-local"]),
+            (pb_truth_labels, ["pb-local", "pb-remote"]),
+            (["int-c-keep", "int-c-pending"], ["pc-local", "pc-remote"]),
+            (["int-d-keep"], ["pd-local", "pd-remote"]),
+        ):
+            for label in labels:
+                rec = truth.records[label]
+                locs = sha_index.get(rec["sha256"], [])
+                ok = all(f"{root}:{rec['rel_path']}" in locs for root in roots)
+                acct_ok = acct_ok and ok
+                acct.append(
+                    {
+                        "label": label,
+                        "rel_path": rec["rel_path"],
+                        "sha256": rec["sha256"],
+                        "locations": locs,
+                        "verified": ok,
+                    }
+                )
 
         if not pb_hit_mid_run:
             scenario_status = "NOT VERIFIED"
@@ -1141,26 +1174,32 @@ def run_interruption_scenarios(
             conclusion = (
                 "NOT VERIFIED: did not prove SIGINT landed mid-transfer "
                 f"(before={transferred_before_sigint}, after_signal={transferred_after_sigint}, "
-                f"after_exit={transferred_after_exit}/{batch_count}, log_or_outcome_interrupt={log_or_outcome_interrupt})."
+                f"after_exit={transferred_after_exit}/{batch_count}, run_log_shows_sigint={pb_log_shows_sigint})."
             )
-        elif phase_a_ok and phase_b_verified and phase_c_ok and acct_ok:
+        elif phase_a_ok and phase_b_ok and phase_c_ok and phase_d_ok and acct_ok:
             scenario_status = "PASS"
             passed = True
             conclusion = (
-                f"supported (confirmed mid-transfer SIGINT at {transferred_before_sigint}->{transferred_after_sigint}->{transferred_after_exit}/{batch_count} files "
-                f"with interrupted run log/outcome, latched RecoveryRequired, and converged all {len(pb_truth_labels)}/{len(pb_truth_labels)} truth-set hashes across follow-up cycles)"
+                f"mid-transfer SIGINT at {transferred_before_sigint}->{transferred_after_sigint}->{transferred_after_exit}/{batch_count} files "
+                f"and a dead child with healthy state both returned Stopped and Ready; "
+                f"normal --recover runs matched all {len(pb_truth_labels)} Phase B and both Phase C truth-set hashes; "
+                f"corrupt state opened a recovery hold"
             )
         else:
             scenario_status = "FAIL"
             passed = False
-            conclusion = "failed (interruption hold or follow-up truth-set verification failed)"
+            conclusion = (
+                "interruption qualification failed "
+                f"(phase_a={phase_a_ok}, phase_b={phase_b_ok}, phase_c={phase_c_ok}, "
+                f"phase_d={phase_d_ok}, truth_accounting={acct_ok})"
+            )
 
         return ScenarioEvidence(
             name="interruption_at_phases",
-            description="Inject faults across phases: pre-listing missing RCLONE_TEST, verified mid-transfer SIGINT + follow-up recovery cycles over 500 truth-set files, and abrupt crash + startup reconciliation.",
+            description="Exercise a missing access marker, a mid-transfer stop, and startup with healthy or corrupt crash state.",
             started_at=start,
             finished_at=utc_now(),
-            injected_failure=f"missing RCLONE_TEST before listing; confirmed mid-transfer SIGINT ({transferred_before_sigint}->{transferred_after_sigint}->{transferred_after_exit}/{batch_count}); unfinished running row on restart",
+            injected_failure=f"missing RCLONE_TEST before listing; mid-transfer SIGINT ({transferred_before_sigint}->{transferred_after_sigint}->{transferred_after_exit}/{batch_count}); dead child with intact and corrupt listings",
             passed=passed,
             status=scenario_status,
             conclusion=conclusion,
@@ -1172,12 +1211,17 @@ def run_interruption_scenarios(
                 "phase_b_transferred_after_sigint": transferred_after_sigint,
                 "phase_b_transferred_after_exit": transferred_after_exit,
                 "phase_b_batch_count": batch_count,
-                "phase_b_log_or_outcome_interrupt": log_or_outcome_interrupt,
-                "phase_b_hold_enforced": pb_hold_enforced,
-                "phase_b_followup_ok": followup_ok,
-                "phase_b_all_truth_converged": all_pb_converged,
+                "phase_b_run_log_shows_sigint": pb_log_shows_sigint,
+                "phase_b_stopped_ready": pb_stopped_ready,
+                "phase_b_workdir_preserved": pb_workdir_preserved,
+                "phase_b_cycles": pb_cycles,
+                "phase_b_ok": phase_b_ok,
+                "phase_c_stopped_ready": pc_stopped_ready,
+                "phase_c_workdir_preserved": pc_workdir_preserved,
+                "phase_c_cycle": pc_cycle,
                 "phase_c_ok": phase_c_ok,
-                "pc_reconciled_readiness": pc_status_reconciled["readiness"],
+                "phase_d_readiness": pd_status["readiness"],
+                "phase_d_ok": phase_d_ok,
             },
             hash_accounting=acct,
             notes=notes,

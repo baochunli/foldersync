@@ -34,7 +34,7 @@ fn all_intent() -> [Intent; 2] {
     [Intent::Enabled, Intent::Paused]
 }
 
-fn all_outcomes() -> [RunOutcome; 11] {
+fn all_outcomes() -> [RunOutcome; 12] {
     [
         RunOutcome::Success,
         RunOutcome::SuccessWithConflicts,
@@ -46,6 +46,7 @@ fn all_outcomes() -> [RunOutcome; 11] {
         RunOutcome::CriticalFailure,
         RunOutcome::UnknownFailure,
         RunOutcome::CorruptState,
+        RunOutcome::Stopped,
         RunOutcome::Interrupted,
     ]
 }
@@ -83,18 +84,17 @@ fn resume_queues_run_only_when_ready() {
 }
 
 #[test]
-fn pause_does_not_stop_a_running_run() {
+fn pause_stops_a_running_run_and_keeps_the_mapping_paused() {
     let running = MappingState::new(Readiness::Ready, Execution::Running, Intent::Enabled);
     let res = apply_user_action(running, UserAction::Pause);
     assert_eq!(res.state.intent, Intent::Paused);
-    assert_eq!(res.state.execution, Execution::Running);
-    assert_eq!(res.effect, TransitionEffect::None);
+    assert_eq!(res.state.execution, Execution::Stopping);
+    assert_eq!(res.effect, TransitionEffect::RequestGracefulStop);
 
-    // Pause does not stop a running run, and Resume during Running keeps Running.
-    let resumed_while_running = apply_user_action(res.state, UserAction::Resume);
-    assert_eq!(resumed_while_running.state.intent, Intent::Enabled);
-    assert_eq!(resumed_while_running.state.execution, Execution::Running);
-    assert_eq!(resumed_while_running.effect, TransitionEffect::None);
+    let finished = apply_event(res.state, ObservedEvent::RunFinished(RunOutcome::Stopped));
+    assert_eq!(finished.state.intent, Intent::Paused);
+    assert_eq!(finished.state.execution, Execution::Idle);
+    assert_eq!(finished.state.readiness(), Readiness::Ready);
 
     // Pause does cancel a merely queued run before launch.
     let queued = MappingState::new(Readiness::Ready, Execution::Queued, Intent::Enabled);
@@ -113,10 +113,10 @@ fn stop_force_stop_and_quit_follow_plan_semantics() {
     assert_eq!(stopped.state.readiness(), Readiness::Ready);
     assert_eq!(stopped.effect, TransitionEffect::RequestGracefulStop);
 
-    // ForceStop terminates and enters Interrupted + RecoveryRequired.
+    // Show Stopping until the child exits.
     let forced = apply_user_action(stopped.state, UserAction::ForceStop);
-    assert_eq!(forced.state.execution, Execution::Interrupted);
-    assert_eq!(forced.state.readiness(), Readiness::RecoveryRequired);
+    assert_eq!(forced.state.execution, Execution::Stopping);
+    assert_eq!(forced.state.readiness(), Readiness::Ready);
     assert_eq!(forced.effect, TransitionEffect::ForceTerminateChild);
 
     // QuitRequested stops scheduling and requests graceful stop without touching intent.

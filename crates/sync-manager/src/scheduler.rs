@@ -38,15 +38,20 @@ impl Schedule {
         self.last_finished + TimeDelta::seconds(interval_secs.clamp(60, 86_400) as i64)
     }
 
-    pub fn due(&self, now: DateTime<Utc>, interval_secs: u64) -> bool {
+    pub fn next_check(&self, interval_secs: u64) -> DateTime<Utc> {
         // A network hint cannot distinguish a resolved outage from throttling,
         // which also uses retryable backoff.
         if let Some(retry_at) = self.retry_at {
-            return now >= retry_at;
+            return retry_at;
         }
-        now >= self.next_poll(interval_secs)
-            || (now >= self.last_finished + COOLDOWN
-                && self.hint_at.is_some_and(|hint| now >= hint + QUIET))
+        let poll = self.next_poll(interval_secs);
+        self.hint_at.map_or(poll, |hint| {
+            poll.min((self.last_finished + COOLDOWN).max(hint + QUIET))
+        })
+    }
+
+    pub fn due(&self, now: DateTime<Utc>, interval_secs: u64) -> bool {
+        now >= self.next_check(interval_secs)
     }
 
     pub fn finish(&mut self, now: DateTime<Utc>, retryable: bool, run_id: &str) {

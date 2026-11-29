@@ -135,7 +135,7 @@ test("Overview shows every state label, actions, Sync now verb, and Paper Mono p
   expect(joined).toContain("First sync needed");
   expect(joined).toContain("Not run yet");
   expect(joined).toContain("Runs after Research");
-  expect(joined).toContain("pauses after this run");
+  expect(joined).toContain("pause requested");
   expect(joined).toContain("Stopping · 0:24");
   expect(joined).toContain("Couldn't reach Google Drive · retrying at 14:50");
 

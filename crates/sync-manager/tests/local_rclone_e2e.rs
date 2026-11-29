@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -19,8 +19,9 @@ use sync_core::{
 };
 use sync_manager::{
     AddMappingCommand, BisyncLauncher, CommandOutcome, FakeProcessInspector, InitializeCommand,
-    LaunchPlan, LiveProcessInfo, ManagerConfig, ManagerError, ManagerEvent, ProcessProbeResult,
-    RealBisyncLauncher, RunRecord, SqliteStateStore, SyncManager,
+    LaunchPlan, LiveProcessInfo, ManagerConfig, ManagerError, ManagerEvent, OsProcessInspector,
+    ProcessInspector, ProcessProbeResult, RealBisyncLauncher, RunRecord, SqliteStateStore,
+    SyncManager,
 };
 use tempfile::TempDir;
 
@@ -35,6 +36,24 @@ impl ProcessRunner for SlowFirstSync {
                 "--transfers=1".into(),
                 "--bwlimit=512Ki".into(),
                 "--stats=200ms".into(),
+            ]);
+        }
+        RealProcessRunner.spawn(&spec, options)
+    }
+}
+
+struct SlowNormalSync;
+
+impl ProcessRunner for SlowNormalSync {
+    fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
+        let mut spec = spec.clone();
+        if spec.args.iter().any(|arg| arg == "--recover") {
+            spec.args.extend([
+                "--checkers=1".into(),
+                "--disable=Copy".into(),
+                "--transfers=1".into(),
+                "--bwlimit=512Ki".into(),
+                "--stats=100ms".into(),
             ]);
         }
         RealProcessRunner.spawn(&spec, options)
@@ -223,7 +242,7 @@ fn stop_real_first_sync(
     manager.stop_run(id.clone()).unwrap();
     manager.wait_until_idle(Duration::from_secs(90)).unwrap();
     let run = manager.list_runs(&id).unwrap().remove(0);
-    assert_eq!(run.outcome_kind.as_deref(), Some("first_sync_stopped"));
+    assert_eq!(run.outcome_kind.as_deref(), Some("stopped"));
     manager.shutdown().unwrap();
     if let Some((name, bytes)) = partial_fixture {
         let final_name = name.split('.').next().unwrap();
@@ -284,10 +303,14 @@ fn verify_stopped_and_resume(direction: InitPreference) {
 
     let manager = fx.open_manager();
     let snapshot = manager.snapshot();
+    let stopped = snapshot.mappings[0].stopped_first_sync.as_ref().unwrap();
+    assert_eq!(stopped.files_copied, copied as u64);
+    assert_eq!(stopped.total_files, Some(8));
     assert_eq!(
-        snapshot.mappings[0].status_text,
-        format!("First sync stopped · {copied} of 8 files copied")
+        snapshot.mappings[0].last_run_outcome,
+        Some(RunOutcome::Stopped)
     );
+    assert_eq!(snapshot.mappings[0].status_text, "Stopped");
     assert!(!snapshot.mappings[0].scheduling_enabled);
     assert_eq!(snapshot.mappings[0].counters.open_recovery_cases, 0);
     let id = MappingId::new("research");
@@ -1227,128 +1250,261 @@ fn sanitizing_an_already_synced_name_preserves_the_deletion_guard() {
     }
 }
 
-#[test]
-fn interrupted_run_transitions_to_recovery_required_surviving_restart() {
-    if !require_pinned_rclone("interrupted_run_transitions_to_recovery_required_surviving_restart")
-    {
-        return;
+#[derive(Clone, Copy, Debug)]
+enum NormalStopPoint {
+    Listing,
+    Transfer,
+    ForceAfterTransfer,
+}
+
+#[derive(Default)]
+struct StopLockProbe {
+    expected: Mutex<Option<(u32, PathBuf)>>,
+    dead_while_locked: Mutex<bool>,
+}
+
+impl ProcessInspector for StopLockProbe {
+    fn inspect(&self, pid: u32) -> ProcessProbeResult {
+        let result = OsProcessInspector.inspect(pid);
+        if let Some((expected_pid, lock)) = &*self.expected.lock().unwrap()
+            && pid == *expected_pid
+            && matches!(result, ProcessProbeResult::NotFound)
+            && lock.is_file()
+        {
+            *self.dead_while_locked.lock().unwrap() = true;
+        }
+        result
     }
 
-    const TIMEOUT: Duration = Duration::from_secs(120);
-    let mapping_id = MappingId::new("research");
-    for file_count in [800, 3200] {
-        let fx = RealFixture::new();
-        let mgr = fx.open_manager();
-        mgr.register_local_fixture_account("local-1", "Local Fixture")
-            .unwrap();
-        mgr.add_mapping(fx.add_mapping_cmd()).unwrap();
-        // Initialize empty pair first.
-        mgr.initialize(InitializeCommand {
-            mapping_id: mapping_id.clone(),
-            expected_direction: None,
-        })
-        .unwrap();
-        let initialized = mgr.wait_until_idle(TIMEOUT).unwrap();
-        assert_eq!(initialized.mappings[0].readiness, Readiness::Ready);
+    fn find_processes_referencing_workdir(&self, workdir: &Path) -> Option<Vec<u32>> {
+        OsProcessInspector.find_processes_referencing_workdir(workdir)
+    }
+}
 
-        let mut bytes = vec![0xABu8; 32 * 1024];
-        for i in 0..file_count {
-            let hdr = format!("INT-BLOB-{i:04}-");
-            bytes[..hdr.len()].copy_from_slice(hdr.as_bytes());
-            write_rel(&fx.local_dir, &format!("blob_{i:04}.bin"), &bytes);
-        }
-
-        let snapshots = mgr.subscribe_snapshots(1);
-        mgr.run_now("research").unwrap();
-
-        // Only the running child can create final .bin files on the destination.
-        // The snapshot subscription reports completion even if the batch finishes between polls.
-        let started = Instant::now();
-        let stop = loop {
-            assert!(
-                started.elapsed() < TIMEOUT,
-                "timed out waiting for partial destination progress in a {file_count}-file run"
+fn verify_normal_stop_and_resume(point: NormalStopPoint) {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let id = MappingId::new("research");
+    let fx = RealFixture::new();
+    write_rel(&fx.local_dir, "baseline.txt", b"unchanged baseline");
+    if matches!(point, NormalStopPoint::ForceAfterTransfer) {
+        // Give the engine time to update listings after it publishes the one
+        // complete transfer. This stop boundary has no active scratch copy.
+        for i in 0..8192 {
+            write_rel(
+                &fx.local_dir,
+                &format!("previous/file-{i:04}.txt"),
+                format!("existing file {i}").as_bytes(),
             );
-            if snapshots.latest().is_some_and(|snap| {
-                snap.mappings[0].last_run_id != initialized.mappings[0].last_run_id
-            }) {
-                break None;
-            }
-            let copied = fs::read_dir(&fx.remote_dir)
-                .unwrap()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .unwrap()
-                        .path()
-                        .extension()
-                        .is_some_and(|ext| ext == "bin")
-                })
-                .count();
-            if (1..file_count).contains(&copied) {
-                eprintln!(
-                    "StopRun at {copied}/{file_count} copied files after {:?}",
-                    started.elapsed()
-                );
-                break Some(mgr.stop_run("research"));
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-
-        let snap = mgr.wait_until_idle(TIMEOUT).unwrap();
-        let mapping = &snap.mappings[0];
-        assert_ne!(mapping.last_run_id, initialized.mappings[0].last_run_id);
-        let stopped = match stop {
-            Some(Ok(ack)) => {
-                assert_eq!(
-                    ack.outcome,
-                    CommandOutcome::StopRequested {
-                        mapping_id: mapping_id.clone()
-                    }
-                );
-                true
-            }
-            Some(Err(ManagerError::InvalidState { .. }))
-                if mapping.last_run_outcome == Some(RunOutcome::Success) =>
-            {
-                false
-            }
-            Some(Err(err)) => panic!("StopRun failed: {err}"),
-            None => false,
-        };
-
-        // A clean exit can win the race even when StopRun was acknowledged.
-        if mapping.last_run_outcome == Some(RunOutcome::Success) {
-            assert_eq!(mapping.readiness, Readiness::Ready);
-            assert_eq!(mapping.execution, Execution::Idle);
-            eprintln!("The {file_count}-file run completed before it could be interrupted");
-            mgr.shutdown().unwrap();
-            continue;
         }
-        assert_eq!(mapping.last_run_outcome, Some(RunOutcome::Interrupted));
-        assert!(stopped, "expected partial progress and a StopRun request");
-        assert_eq!(mapping.readiness, Readiness::RecoveryRequired);
-        assert_eq!(mapping.execution, Execution::Interrupted);
-        mgr.shutdown().unwrap();
-
-        // Reopen and confirm the interrupted run and its recovery hold survive restart.
-        let mgr = fx.open_manager();
-        let snap = mgr.snapshot();
-        assert_eq!(snap.mappings[0].readiness, Readiness::RecoveryRequired);
-        assert_eq!(snap.mappings[0].execution, Execution::Interrupted);
-        assert_eq!(snap.mappings[0].last_run_id, mapping.last_run_id);
-        assert_eq!(
-            snap.mappings[0].last_run_outcome,
-            Some(RunOutcome::Interrupted)
-        );
-        let report = mgr.inspect_recovery("research").unwrap();
-        assert_eq!(report.open_cases.len(), 1);
-        assert_eq!(report.open_cases[0].case.reason_kind, "interrupted");
-        assert_eq!(report.open_cases[0].case.run_id, mapping.last_run_id);
-        mgr.shutdown().unwrap();
-        return;
     }
-    panic!("both batches completed before StopRun could interrupt a transfer");
+    let mut config = ManagerConfig::with_state_dir(&fx.state_dir);
+    config.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
+        None,
+        Arc::new(SlowNormalSync),
+    ));
+    let inspector = Arc::new(StopLockProbe::default());
+    config.process_inspector = inspector.clone();
+    let mgr = SyncManager::open(config).unwrap();
+    mgr.register_local_fixture_account("local-1", "Local Fixture")
+        .unwrap();
+    mgr.add_mapping(fx.add_mapping_cmd()).unwrap();
+    mgr.initialize(InitializeCommand {
+        mapping_id: id.clone(),
+        expected_direction: None,
+    })
+    .unwrap();
+    let initialized = mgr.wait_until_idle(TIMEOUT).unwrap();
+    assert_eq!(initialized.mappings[0].readiness, Readiness::Ready);
+    let baseline = tree_hashes(&fx.remote_dir);
+
+    match point {
+        NormalStopPoint::Listing => {
+            // Give the sync a substantial local listing to enumerate with one checker.
+            for i in 0..4096 {
+                write_rel(
+                    &fx.local_dir,
+                    &format!("batch/dir-{i:04}/note.txt"),
+                    format!("distinct listing fixture {i}").as_bytes(),
+                );
+            }
+        }
+        NormalStopPoint::Transfer => {
+            for i in 0..6 {
+                write_rel(
+                    &fx.local_dir,
+                    &format!("blob-{i}.bin"),
+                    &vec![i; 512 * 1024],
+                );
+            }
+        }
+        NormalStopPoint::ForceAfterTransfer => {
+            write_rel(&fx.local_dir, "blob.bin", &vec![42; 512 * 1024]);
+        }
+    }
+    let mut truth = tree_hashes(&fx.local_dir);
+    let events = mgr.subscribe_events(1024);
+    mgr.run_now(id.clone()).unwrap();
+
+    let start = Instant::now();
+    let phase = match point {
+        NormalStopPoint::Listing => "Building Path1 and Path2 listings",
+        NormalStopPoint::Transfer | NormalStopPoint::ForceAfterTransfer => "Copied (new)",
+    };
+    loop {
+        let event = events
+            .recv_timeout(TIMEOUT.saturating_sub(start.elapsed()))
+            .unwrap();
+        match event {
+            ManagerEvent::RunOutputLine { line, .. } if line.contains(phase) => break,
+            ManagerEvent::RunFinished { .. } => panic!("normal run finished before {phase}"),
+            _ => {}
+        }
+    }
+
+    let run = mgr.list_runs(&id).unwrap().remove(0);
+    let pid = run.child_pid.expect("normal run must record its child PID");
+    let start_time = run
+        .child_start_time
+        .expect("normal run must record child start time");
+    let lock = fs::read_dir(&run.workdir_path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "lck"))
+        .expect("bisync lock must exist while its child is active");
+    assert!(matches!(OsProcessInspector.inspect(pid),
+        ProcessProbeResult::Live(ref child) if child.start_time == Some(start_time)
+    ));
+    if matches!(point, NormalStopPoint::ForceAfterTransfer) {
+        assert!(
+            fx.remote_dir.join("blob.bin").is_file(),
+            "the only transfer must be fully published before forcing exit"
+        );
+        let owner: serde_json::Value = serde_json::from_slice(&fs::read(&lock).unwrap()).unwrap();
+        assert_eq!(owner["PID"], pid.to_string());
+        assert_eq!(owner["Session"], lock.with_extension("").to_str().unwrap());
+        *inspector.expected.lock().unwrap() = Some((pid, lock.clone()));
+        mgr.force_stop(id.clone()).unwrap();
+    } else {
+        mgr.stop_run(id.clone()).unwrap();
+    }
+
+    let stopped = mgr.wait_until_idle(TIMEOUT).unwrap();
+    assert!(matches!(
+        OsProcessInspector.inspect(pid),
+        ProcessProbeResult::NotFound
+    ));
+    let run = mgr.list_runs(&id).unwrap().remove(0);
+    assert_eq!(run.mode, "normal");
+    let log = fs::read_to_string(&run.log_path).unwrap();
+    match point {
+        NormalStopPoint::Listing => {
+            assert!(
+                log.contains("Graceful shutdown completed successfully"),
+                "{log}"
+            );
+            assert!(!log.contains("Applying changes"), "{log}");
+            assert_eq!(tree_hashes(&fx.remote_dir), baseline);
+        }
+        NormalStopPoint::Transfer => {
+            // The interrupt handler can remove the partial before the copy
+            // finishes, which can suppress bisync's shutdown-completed log.
+            assert!(
+                run.exit_code == Some(130)
+                    || (run.exit_code == Some(8)
+                        && log.contains("Graceful shutdown completed successfully")),
+                "{log}"
+            );
+            assert!(
+                log.contains("Signal received: interrupt")
+                    && log.contains("Attempting to gracefully shutdown"),
+                "{log}"
+            );
+            let copied = tree_hashes(&fx.remote_dir);
+            assert!(baseline.len() < copied.len() && copied.len() < truth.len());
+        }
+        NormalStopPoint::ForceAfterTransfer => {
+            assert_eq!(run.exit_signal, Some(2), "{log}");
+            assert!(
+                !log.contains("Graceful shutdown completed successfully"),
+                "{log}"
+            );
+            assert_eq!(tree_hashes(&fx.remote_dir), truth);
+            // New changes must still reconcile after restarting from the
+            // interrupted listing update.
+            let bytes = b"added on the remote side while stopped";
+            write_rel(&fx.remote_dir, "remote-note.txt", bytes);
+            truth.insert("remote-note.txt".into(), sha256_bytes(bytes));
+        }
+    }
+    assert_eq!(run.outcome_kind.as_deref(), Some("stopped"));
+    assert_eq!(stopped.mappings[0].readiness, Readiness::Ready);
+    assert_eq!(stopped.mappings[0].execution, Execution::Idle);
+    assert_eq!(stopped.mappings[0].counters.open_recovery_cases, 0);
+    assert!(!lock.exists(), "stop left a stale lock at {lock:?}");
+    if matches!(point, NormalStopPoint::ForceAfterTransfer) {
+        assert!(*inspector.dead_while_locked.lock().unwrap());
+    }
+
+    mgr.shutdown().unwrap();
+
+    let mgr = fx.open_manager();
+    let snapshot = mgr.snapshot();
+    assert_eq!(snapshot.mappings[0].readiness, Readiness::Ready);
+    assert_eq!(snapshot.mappings[0].last_run_id.as_ref(), Some(&run.id));
+    assert_eq!(snapshot.mappings[0].counters.open_recovery_cases, 0);
+    mgr.run_now(id.clone()).unwrap();
+    let finished = mgr.wait_until_idle(TIMEOUT).unwrap();
+    let resumed = mgr.list_runs(&id).unwrap().remove(0);
+    let retry_log = fs::read_to_string(&resumed.log_path).unwrap();
+    match finished.mappings[0].last_run_outcome {
+        Some(RunOutcome::Success) => {}
+        Some(RunOutcome::SuccessWithConflicts)
+            if matches!(point, NormalStopPoint::ForceAfterTransfer) =>
+        {
+            // The prior baseline may see the already-published blob as new on
+            // both sides. Bisync logs a warning before checking byte equality.
+            assert_eq!(resumed.conflict_paths, ["blob.bin"]);
+            assert!(
+                retry_log.contains("Files are equal! Skipping: blob.bin"),
+                "{retry_log}"
+            );
+        }
+        outcome => panic!("normal continuation was unsuccessful: {outcome:?}\n{retry_log}"),
+    }
+    assert_eq!(resumed.mode, "normal");
+    let argv: serde_json::Value =
+        serde_json::from_slice(&fs::read(resumed.run_dir.join("argv.json")).unwrap()).unwrap();
+    assert!(
+        argv["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--recover")
+    );
+    assert_eq!(tree_hashes(&fx.local_dir), truth);
+    assert_eq!(tree_hashes(&fx.remote_dir), truth);
+    mgr.shutdown().unwrap();
+}
+
+#[test]
+fn normal_stop_during_listing_resumes_to_truth() {
+    if require_pinned_rclone("normal stop during listing") {
+        verify_normal_stop_and_resume(NormalStopPoint::Listing);
+    }
+}
+
+#[test]
+fn normal_stop_during_transfer_resumes_to_truth() {
+    if require_pinned_rclone("normal stop during transfer") {
+        verify_normal_stop_and_resume(NormalStopPoint::Transfer);
+    }
+}
+
+#[test]
+fn normal_stop_forced_after_transfer_clears_lock_and_resumes_to_truth() {
+    if require_pinned_rclone("force stop at the transfer boundary") {
+        verify_normal_stop_and_resume(NormalStopPoint::ForceAfterTransfer);
+    }
 }
 
 #[test]
@@ -1612,7 +1768,7 @@ fn stop_during_catch_up_or_rebaseline_keeps_the_old_generation() {
             mapping.scheduling_enabled,
             original.mappings[0].scheduling_enabled
         );
-        assert_eq!(mapping.last_run_outcome, Some(RunOutcome::Interrupted));
+        assert_eq!(mapping.last_run_outcome, Some(RunOutcome::Stopped));
         assert_eq!(fs::read(&generation.filters_file_path).unwrap(), filters);
         assert_eq!(
             tree_hashes(&fixture.local_dir),
