@@ -405,8 +405,10 @@ test("Suggested exclusions can be reviewed before updating an established mappin
   await app.press("id:change-subfolders-btn");
   await app.type("id:wizard-pattern-input", "build/**");
   await app.press("id:wizard-add-pattern-btn");
+  expect(app.texts()).not.toContain(".git/**");
   await app.press("id:add-suggested-exclusions");
   expect(app.texts().filter((label) => label === "build/**").length).toBe(1);
+  expect(app.texts()).toContain(".git/**");
   expect(app.enabled("id:add-suggested-exclusions")).toBe(false);
   await app.press("id:filter-change-preview");
   expect(app.texts()).toContain("New exclusions");
@@ -429,13 +431,13 @@ test("Custom exclusions can be removed individually from a new mapping", async (
   await pickDemoFolder(app);
   await app.press("id:wizard-step-4");
 
-  await app.type("id:wizard-pattern-input", ".git/");
+  await app.type("id:wizard-pattern-input", ".cache/");
   await app.press("id:wizard-add-pattern-btn");
   await app.type("id:wizard-pattern-input", "*.bak");
   await app.press("id:wizard-add-pattern-btn");
-  expect(app.texts()).toContain(".git/");
-  await app.press("id:remove-pattern-.git/");
-  expect(app.texts()).not.toContain(".git/");
+  expect(app.texts()).toContain(".cache/");
+  await app.press("id:remove-pattern-.cache/");
+  expect(app.texts()).not.toContain(".cache/");
   expect(app.shows("id:remove-pattern-*.bak")).toBe(true);
 
   await app.type("id:wizard-pattern-input", ".DS_Store");
@@ -454,15 +456,21 @@ test("Suggested exclusion checkboxes stay visible and reversible", async () => {
 
   const texts = () => app.texts().join("\n");
   const master = "id:wizard-suggestions-checkbox";
+  const git = "id:wizard-suggestion-.git/**";
   const build = "id:wizard-suggestion-build/**";
   const pods = "id:wizard-suggestion-Pods/**";
 
-  expect(texts()).toContain("Left out of Google Drive: build and cache folders");
+  expect(texts()).toContain("Suggested exclusions");
+  expect(texts()).toContain("1 folder, 24 files, 20.0 MB");
   expect(texts()).toContain("28 folders, 608 files, 2.3 GB");
   expect(texts()).toContain("1 folder, 1 file, 100.0 MB");
   expect(texts()).toContain("15.6 GB");
   expect(app.shows("id:wizard-suggestion-.gradle/**")).toBe(false);
+  expect(texts()).not.toContain("Will upload");
 
+  await app.press(git);
+  expect(texts()).toContain("Will upload");
+  await app.press(git);
   await app.press(build);
   expect(app.shows(build)).toBe(true);
   expect(texts()).toContain("Will upload");
@@ -485,6 +493,7 @@ test("Suggested exclusion checkboxes stay visible and reversible", async () => {
   expect(texts()).toContain("15.6 GB");
 
   await app.press("id:wizard-step-6");
+  expect(texts()).toContain(".git/ · 1 folder, 24 files, 20.0 MB");
   expect(texts()).toContain("build/ · 28 folders, 608 files, 2.3 GB");
 });
 
@@ -562,7 +571,7 @@ test("First-sync demo shows a long transfer with shared progress", async () => {
   await app.press("id:wizard-no-other-sync-checkbox");
   await app.press("id:wizard-start-first-sync-btn");
 
-  const line = "2.8 GB of 15.6 GB · 131 of 1,690 files · about 1 day 14 h left";
+  const line = "2.8 GB of 15.6 GB · 129 of 1,666 files · about 1 day 14 h left";
   expect(app.texts().join("\n")).toContain(line);
   expect(app.texts().join("\n")).toContain("elapsed 189m 58s");
   await app.press("id:nav-activity");

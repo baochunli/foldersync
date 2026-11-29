@@ -336,6 +336,10 @@ pub const DEFAULT_EXCLUSIONS: &[DefaultExclusion] = &[
 /// Optional directory exclusions offered during setup and filter changes.
 pub const SUGGESTED_EXCLUSIONS: &[DefaultExclusion] = &[
     DefaultExclusion {
+        pattern: ".git/**",
+        reason: "Git keeps project history here. Syncing it can add thousands of small files.",
+    },
+    DefaultExclusion {
         pattern: "node_modules/**",
         reason: "Installed JavaScript dependencies can be restored by the package manager.",
     },

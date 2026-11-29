@@ -1,0 +1,32 @@
+# FolderSync app icon
+
+Twin Bridge is original artwork for FolderSync, distributed under the
+repository’s [MIT license](../../LICENSE).
+
+| File | Purpose |
+| --- | --- |
+| `FolderSync.svg` | Full-detail master for 64–1024 px app icon slots. |
+| `FolderSync-small.svg` | Simplified master for the 16 and 32 px slots. |
+| `FolderSync.icns` | Default macOS app icon installed by the packaging script. |
+| `FolderSync-menubar.svg` | 18 pt monochrome menu bar template. Keep the NSH copy at `apps/sync-ui/assets/icons/tray.svg` in sync. |
+
+## Regenerate the ICNS
+
+From the repository root on macOS with the Xcode command-line tools installed,
+render both masters and build the iconset in a temporary directory.
+
+```sh
+scratch=$(mktemp -d)
+icon=packaging/icon
+swiftc "$icon/scripts/render_svg.swift" -o "$scratch/render_svg"
+swiftc "$icon/scripts/build_final.swift" -o "$scratch/build_final"
+"$scratch/render_svg" "$icon/FolderSync.svg" "$scratch/full.png" 1024
+"$scratch/render_svg" "$icon/FolderSync-small.svg" "$scratch/small.png" 1024
+"$scratch/build_final" "$scratch/full.png" "$scratch/small.png" "$scratch/FolderSync.iconset"
+iconutil -c icns -o "$scratch/FolderSync.icns" "$scratch/FolderSync.iconset"
+cp "$scratch/FolderSync.icns" "$icon/FolderSync.icns"
+```
+
+The renderer uses WebKit without opening a window. The iconset builder
+progressively downsamples each master, using the small version for all 16 and
+32 px slots. The intermediate PNGs and iconset are temporary build outputs.
