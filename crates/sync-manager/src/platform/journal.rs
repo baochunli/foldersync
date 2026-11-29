@@ -13,6 +13,16 @@ pub(crate) struct LocalCheckpoint {
 }
 
 impl LocalCheckpoint {
+    #[cfg(test)]
+    pub(crate) fn fixture(tree: uuid::Uuid, revision: u64) -> Self {
+        Self {
+            tree,
+            revision,
+            journal_id: "fake-journal".into(),
+            event_id: Some(revision),
+        }
+    }
+
     pub(crate) fn same_tree(&self, later: &Self) -> bool {
         self.tree == later.tree
             && self.journal_id == later.journal_id
@@ -368,13 +378,15 @@ mod macos {
                     path.components()
                         .all(|part| matches!(part, Component::Normal(_)))
                 });
-            let volume_wide = flag
-                & (kFSEventStreamEventFlagItemRenamed
-                    | kFSEventStreamEventFlagItemIsHardlink
-                    | kFSEventStreamEventFlagItemIsLastHardlink)
-                != 0;
-            state.observe(path, id, volume_wide);
+            state.observe(path, id, event_is_volume_wide(flag));
         }
+    }
+
+    pub(super) fn event_is_volume_wide(flag: FSEventStreamEventFlags) -> bool {
+        // FSEvents delivers the source and destination paths of a rename.
+        // Hardlinks can also change an inode reachable from a different path.
+        flag & (kFSEventStreamEventFlagItemIsHardlink | kFSEventStreamEventFlagItemIsLastHardlink)
+            != 0
     }
 }
 
@@ -409,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_unicode_and_outside_rename_are_conservative() {
+    fn ambiguous_unicode_and_outside_hardlinks_are_conservative() {
         let mut journal = JournalState::new("journal".into());
         let root = Path::new("Data/Café");
         let fence = journal.checkpoint(root, 7).unwrap();
@@ -418,5 +430,45 @@ mod tests {
         assert!(!fence.same_tree(&after_alias));
         journal.observe(Some(Path::new("Unrelated/rename")), 26, true);
         assert!(!after_alias.same_tree(&journal.checkpoint(root, 7).unwrap()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn item_renames_only_dirty_the_affected_tree() {
+        use objc2_core_services::{
+            kFSEventStreamEventFlagItemIsHardlink, kFSEventStreamEventFlagItemRenamed,
+        };
+        let root = Path::new("Users/Person/Mapped");
+        let mut journal = JournalState::new("journal".into());
+        let rename = macos::event_is_volume_wide(kFSEventStreamEventFlagItemRenamed);
+        let fence = journal.checkpoint(root, 7).unwrap();
+        journal.observe(Some(Path::new("Users/Person/Sibling/a")), 25, rename);
+        journal.observe(
+            Some(Path::new(
+                "Users/Person/Library/Application Support/FolderSync/runs/output.ndjson",
+            )),
+            26,
+            rename,
+        );
+        assert!(fence.same_tree(&journal.checkpoint(root, 7).unwrap()));
+
+        for (index, path) in [
+            "Users/Person/Mapped/item",
+            "Users/Person/Mapped",
+            "Users/Person",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let before = journal.checkpoint(root, 7).unwrap();
+            journal.observe(Some(Path::new(path)), 27 + index as u64, rename);
+            assert!(
+                !before.same_tree(&journal.checkpoint(root, 7).unwrap()),
+                "{path}"
+            );
+        }
+        assert!(macos::event_is_volume_wide(
+            kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsHardlink
+        ));
     }
 }

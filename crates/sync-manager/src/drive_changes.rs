@@ -5,9 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rclone_adapter::ProcessControl;
 use serde::{Deserialize, de::DeserializeOwned};
 use sync_core::MappingId;
 use ureq::http::{HeaderValue, header};
+use zeroize::Zeroizing;
 
 const GOOGLE_DRIVE: &str = "https://www.googleapis.com";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
@@ -34,6 +36,7 @@ pub(crate) enum FeedError {
     RateLimited,
     Unsupported,
     Budget,
+    Cancelled,
 }
 
 pub(crate) struct DriveFeed {
@@ -69,17 +72,25 @@ impl DriveFeed {
         path: &str,
         params: &[(&str, &str)],
         is_changes_list: bool,
+        control: &ProcessControl,
     ) -> Result<T, FeedError> {
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| FeedError::Unavailable)?;
+        let remaining = control.remaining().map_err(|_| FeedError::Cancelled)?;
+        let timeout = remaining.unwrap_or(HTTP_TIMEOUT).min(HTTP_TIMEOUT);
+        let header_text = Zeroizing::new(format!("Bearer {token}"));
+        let mut bearer = HeaderValue::from_str(&header_text).map_err(|_| FeedError::Unavailable)?;
+        drop(header_text);
         bearer.set_sensitive(true);
         let mut response = self
             .agent
             .get(format!("{}{path}", self.origin))
             .query_pairs(params.iter().copied())
             .header(header::AUTHORIZATION, bearer)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .call()
             .map_err(|_| FeedError::Unavailable)?;
+        control.check().map_err(|_| FeedError::Cancelled)?;
         match response.status().as_u16() {
             200 => (),
             401 => return Err(FeedError::Unauthorized),
@@ -93,10 +104,16 @@ impl DriveFeed {
             .limit(MAX_PAGE_BYTES)
             .read_to_vec()
             .map_err(|_| FeedError::Unavailable)?;
+        control.check().map_err(|_| FeedError::Cancelled)?;
         serde_json::from_slice(&body).map_err(|_| FeedError::Unavailable)
     }
 
-    pub(crate) fn verify_user_root(&self, token: &str, root_id: &str) -> Result<(), FeedError> {
+    pub(crate) fn verify_user_root(
+        &self,
+        token: &str,
+        root_id: &str,
+        control: &ProcessControl,
+    ) -> Result<(), FeedError> {
         if root_id.is_empty()
             || !root_id
                 .bytes()
@@ -112,6 +129,7 @@ impl DriveFeed {
                 ("fields", "id,mimeType,driveId,trashed"),
             ],
             false,
+            control,
         )?;
         if root.id != root_id
             || root.mime_type != FOLDER_MIME
@@ -123,7 +141,7 @@ impl DriveFeed {
         Ok(())
     }
 
-    pub(crate) fn start(&self, token: &str) -> Result<String, FeedError> {
+    pub(crate) fn start(&self, token: &str, control: &ProcessControl) -> Result<String, FeedError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Start {
@@ -134,15 +152,22 @@ impl DriveFeed {
             "/drive/v3/changes/startPageToken",
             &[("supportsAllDrives", "true"), ("fields", "startPageToken")],
             false,
+            control,
         )?;
         checked_cursor(start.start_page_token)
     }
 
-    pub(crate) fn changes(&self, token: &str, start: &str) -> Result<ChangeBatch, FeedError> {
+    pub(crate) fn changes(
+        &self,
+        token: &str,
+        start: &str,
+        control: &ProcessControl,
+    ) -> Result<ChangeBatch, FeedError> {
         let mut cursor = checked_cursor(start.to_owned())?;
         let mut seen = BTreeSet::from([cursor.clone()]);
         let mut changes = Vec::new();
         let began = Instant::now();
+        let control = control.with_timeout_cap(POLL_BUDGET);
         for _ in 0..MAX_PAGES {
             if began.elapsed() >= POLL_BUDGET {
                 return Err(FeedError::Budget);
@@ -162,6 +187,7 @@ impl DriveFeed {
                     ("fields", CHANGE_FIELDS),
                 ],
                 true,
+                &control,
             )?;
             if page.changes.len() > 100 {
                 return Err(FeedError::Unavailable);
@@ -282,6 +308,7 @@ pub(crate) mod tests {
         responses: &[(u16, &str)],
     ) -> (DriveFeed, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let responses: Vec<_> = responses
             .iter()
@@ -291,7 +318,17 @@ pub(crate) mod tests {
             responses
                 .into_iter()
                 .map(|(status, body)| {
-                    let (mut stream, _) = listener.accept().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(err) => panic!("Missing fake Drive request: {err}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(&mut stream);
                     let mut request = String::new();
@@ -320,7 +357,9 @@ pub(crate) mod tests {
                 r#"{"changes":[{"fileId":"moved","removed":true}],"newStartPageToken":"terminal"}"#,
             ),
         ]);
-        let batch = feed.changes("synthetic-bearer", "start").unwrap();
+        let batch = feed
+            .changes("synthetic-bearer", "start", &ProcessControl::default())
+            .unwrap();
         assert_eq!(batch.cursor, "terminal");
         assert_eq!(batch.changes[0].file_id.as_deref(), Some("moved"));
         assert!(batch.changes[0].removed);
@@ -342,13 +381,13 @@ pub(crate) mod tests {
         let (feed, worker) =
             server(&[(200, r#"{"nextPageToken":"next"}"#), (503, "secret-canary")]);
         assert!(matches!(
-            feed.changes("fake", "old"),
+            feed.changes("fake", "old", &ProcessControl::default()),
             Err(FeedError::Unavailable)
         ));
         worker.join().unwrap();
         let (feed, worker) = server(&[(410, "secret-canary")]);
         assert!(matches!(
-            feed.changes("fake", "old"),
+            feed.changes("fake", "old", &ProcessControl::default()),
             Err(FeedError::InvalidCursor)
         ));
         worker.join().unwrap();
@@ -359,7 +398,7 @@ pub(crate) mod tests {
         for body in [r#"{"nextPageToken":"old"}"#, r#"{"changes":[]}"#] {
             let (feed, worker) = server(&[(200, body)]);
             assert!(matches!(
-                feed.changes("fake", "old"),
+                feed.changes("fake", "old", &ProcessControl::default()),
                 Err(FeedError::Unavailable)
             ));
             worker.join().unwrap();
@@ -401,13 +440,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cancelled_or_expired_checks_send_no_request() {
+        let (feed, worker) = server(&[]);
+        let cancelled = ProcessControl::default();
+        cancelled.cancel();
+        for control in [cancelled, ProcessControl::with_timeout(Duration::ZERO)] {
+            assert!(matches!(
+                feed.changes("fake", "old", &control),
+                Err(FeedError::Cancelled)
+            ));
+        }
+        assert!(worker.join().unwrap().is_empty());
+    }
+
+    #[test]
     fn workspace_root_is_ineligible() {
         let (feed, worker) = server(&[(
             200,
             r#"{"id":"dir","mimeType":"application/vnd.google-apps.folder","driveId":"workspace","trashed":false}"#,
         )]);
         assert!(matches!(
-            feed.verify_user_root("fake", "dir"),
+            feed.verify_user_root("fake", "dir", &ProcessControl::default()),
             Err(FeedError::Unsupported)
         ));
         worker.join().unwrap();

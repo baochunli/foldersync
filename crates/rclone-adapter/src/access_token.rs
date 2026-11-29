@@ -53,6 +53,9 @@ fn extract(
     let mut root = None;
     let mut token = None;
     for line in lines {
+        if line.starts_with('[') {
+            return Err(AccessTokenUnavailable);
+        }
         let (key, value) = line.split_once('=').ok_or(AccessTokenUnavailable)?;
         let value = value.trim();
         let slot = match key.trim() {
@@ -104,6 +107,22 @@ pub fn read_drive_access_token_after_listing(
     expected_root: &str,
     control: &ProcessControl,
 ) -> Result<DriveAccessToken, AccessTokenUnavailable> {
+    read_drive_access_token_with(request, lock, expected_root, control, |command| {
+        crate::verify_binary_integrity(request.engine()).map_err(|_| AccessTokenUnavailable)?;
+        command.spawn().map_err(|_| AccessTokenUnavailable)
+    })
+}
+
+#[cfg(unix)]
+fn read_drive_access_token_with(
+    request: &LsJsonRequest,
+    lock: &AccountConfigLock,
+    expected_root: &str,
+    control: &ProcessControl,
+    spawn: impl FnOnce(
+        &mut std::process::Command,
+    ) -> Result<std::process::Child, AccessTokenUnavailable>,
+) -> Result<DriveAccessToken, AccessTokenUnavailable> {
     use std::{
         fs::OpenOptions,
         io::Read,
@@ -144,10 +163,10 @@ pub fn read_drive_access_token_after_listing(
     }
 
     let helper = request.password_command().ok_or(AccessTokenUnavailable)?;
-    let control = control.with_fresh_timeout(Duration::from_secs(5));
+    let control = control.with_timeout_cap(Duration::from_secs(5));
     control.check().map_err(|_| AccessTokenUnavailable)?;
-    crate::verify_binary_integrity(request.engine()).map_err(|_| AccessTokenUnavailable)?;
-    let mut child = Command::new(request.engine().path())
+    let mut command = Command::new(request.engine().path());
+    command
         .args(["config", "show", request.remote_name(), "--config"])
         .arg(config)
         .arg("--password-command")
@@ -157,9 +176,8 @@ pub fn read_drive_access_token_after_listing(
         .envs(crate::minimal_isolated_env(Some(account_dir)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| AccessTokenUnavailable)?;
+        .stderr(Stdio::null());
+    let mut child = spawn(&mut command)?;
     let bytes = capture_bounded(&mut child, &control, 32 * 1024)?;
     extract(&bytes, request.remote_name(), expected_root)
 }
@@ -256,12 +274,100 @@ mod tests {
             FAKE.replace("bearer-canary", "bearer canary"),
             FAKE.replace("expiry", "unknown-field"),
             format!("{FAKE}\n[other]\ntype = drive\n"),
+            format!("{FAKE}\n[other=canary]\n"),
             format!("{FAKE}\nteam_drive = workspace\n"),
         ] {
             let error = extract(input.as_bytes(), "exact", "parent").err().unwrap();
             let message = format!("{error:?}: {error}");
             assert!(!message.contains("canary"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_reader_validates_the_account_file_before_launching_fake_rclone() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            time::Duration,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        let config = dir.join("rclone.conf");
+        let fake = dir.join("fake-rclone");
+        let make_config = |bytes: &[u8], permissions| {
+            fs::write(&config, bytes).unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(permissions)).unwrap();
+        };
+        let encrypted = b"# config fixture
+RCLONE_ENCRYPT_V0:
+opaque
+";
+        make_config(encrypted, 0o600);
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+[ "$1:$2:$3" = config:show:exact ] || exit 2
+/bin/cat <<'END'
+{FAKE}END
+printf 'stderr-canary' >&2
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = crate::EngineIdentity::for_unit_test("1.76.0", "unused", &fake, "fixture");
+        let request = LsJsonRequest::new(
+            engine,
+            config.clone(),
+            "exact",
+            true,
+            Some(crate::PasswordCommand::new("/usr/bin/false", vec![]).unwrap()),
+        )
+        .unwrap();
+        let lock = AccountConfigLock::acquire(&dir.join("config.lock")).unwrap();
+        let control = ProcessControl::default();
+        let read = |control: &ProcessControl| {
+            read_drive_access_token_with(&request, &lock, "parent", control, |command| {
+                assert_eq!(command.get_program(), fake.as_os_str());
+                let args = command.get_args().collect::<Vec<_>>();
+                assert_eq!(args[4], config.as_os_str());
+                assert!(
+                    args.iter()
+                        .all(|arg| !arg.to_string_lossy().contains("canary"))
+                );
+                command.spawn().map_err(|_| AccessTokenUnavailable)
+            })
+        };
+        let token = read(&control).unwrap();
+        assert_eq!(token.bearer(), "bearer-canary");
+        assert_eq!(fs::read(&config).unwrap(), encrypted);
+
+        let refused = |control: &ProcessControl| {
+            assert!(
+                read_drive_access_token_with(&request, &lock, "parent", control, |_| {
+                    panic!("invalid private read must fail before spawn")
+                })
+                .is_err()
+            );
+        };
+        refused(&ProcessControl::with_timeout(Duration::ZERO));
+        let cancelled = ProcessControl::default();
+        cancelled.cancel();
+        refused(&cancelled);
+        make_config(encrypted, 0o644);
+        refused(&control);
+        make_config(FAKE.as_bytes(), 0o600);
+        refused(&control);
+        fs::remove_file(&config).unwrap();
+        let target = dir.join("target");
+        fs::write(&target, encrypted).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &config).unwrap();
+        refused(&control);
+        assert_eq!(fs::read(target).unwrap(), encrypted);
     }
 
     #[cfg(unix)]

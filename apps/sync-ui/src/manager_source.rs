@@ -1551,11 +1551,14 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             );
             true
         }
-        ManagerEvent::RunSkipped { check } => {
+        ManagerEvent::RunSkipped {
+            check,
+            mapping_name,
+        } => {
             state.recent_runs_dirty = true;
             push_ui_event(
                 state,
-                unchanged_check_label(&check),
+                format!("{mapping_name} · {}", unchanged_check_label(&check)),
                 Some((
                     "Open mapping".to_owned(),
                     ScreenRoute::MappingDetail(check.mapping_id),
@@ -5814,4 +5817,56 @@ fn empty_loading_snapshot() -> UiSnapshot {
         status_notice: None,
         action_error: None,
     }
+}
+
+#[test]
+fn skip_event_names_the_mapping_in_activity_and_opens_its_detail() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = ManagerSource::spawn(
+        ManagerSourceConfig {
+            state_dir: Some(temp.path().join("state")),
+            finder_notifier: None,
+            finder_heartbeat_interval: None,
+            finder_poll_interval: None,
+            ..ManagerSourceConfig::default()
+        },
+        Arc::new(crate::system_actions::RecordingSystemActions::new()),
+    );
+    let mapping_id = MappingId::new("fixture-mapping");
+    let check = sync_manager::SkippedCheck {
+        id: RunId::new("check-fixture"),
+        mapping_id: mapping_id.clone(),
+        checked_at: "2026-01-01T00:05:00Z".into(),
+        last_full_check_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let label = format!("Research · {}", unchanged_check_label(&check));
+    source.inbox.push_event(ManagerEvent::RunSkipped {
+        check,
+        mapping_name: "Research".into(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot = source.snapshot();
+        if let Some(event) = snapshot
+            .recent_events
+            .iter()
+            .find(|event| event.message == label)
+        {
+            assert_eq!(
+                event.link,
+                Some((
+                    "Open mapping".to_owned(),
+                    ScreenRoute::MappingDetail(mapping_id)
+                ))
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "skip Activity event missing: {:?}",
+            snapshot.recent_events
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    source.shutdown();
 }

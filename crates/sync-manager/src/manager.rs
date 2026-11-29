@@ -1320,6 +1320,9 @@ fn restore_size_status(
 }
 
 fn cancel_auxiliary_operations(guard: &SharedState) {
+    if let Some((_, control)) = &guard.active_unchanged_check {
+        control.cancel();
+    }
     if let Some(active) = &guard.active_filter_change {
         active.control.cancel();
     }
@@ -1327,6 +1330,14 @@ fn cancel_auxiliary_operations(guard: &SharedState) {
         control.cancel();
     }
     if let Some((_, control)) = &guard.authorization {
+        control.cancel();
+    }
+}
+
+fn cancel_unchanged_check(guard: &SharedState, mapping: &MappingId) {
+    if let Some((checked, control)) = &guard.active_unchanged_check
+        && checked == mapping
+    {
         control.cancel();
     }
 }
@@ -1377,6 +1388,7 @@ struct SharedState {
     schedules: Schedules,
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
     drive_poll_backoff: BTreeMap<AccountId, Instant>,
+    active_unchanged_check: Option<(MappingId, ProcessControl)>,
     skip_baselines: BTreeMap<MappingId, change_detection::SkipBaseline>,
     change_environment: u64,
     sizing: Option<ProcessControl>,
@@ -1385,6 +1397,20 @@ struct SharedState {
     shutdown: bool,
     last_terminal_error: Option<(String, String)>,
     storage_blocked_mappings: BTreeSet<MappingId>,
+}
+
+struct ChangeCheckSources {
+    drive_feed: crate::drive_changes::DriveFeed,
+    local_journal: Box<dyn LocalJournal>,
+}
+
+impl Default for ChangeCheckSources {
+    fn default() -> Self {
+        Self {
+            drive_feed: crate::drive_changes::DriveFeed::new(),
+            local_journal: Box::new(NativeLocalJournal::default()),
+        }
+    }
 }
 
 struct ManagerInner {
@@ -1441,7 +1467,13 @@ impl SyncManager {
         volume_probe: Arc<dyn VolumeProbe>,
         watcher: Box<dyn LocalChangeWatcher>,
     ) -> Result<Self, ManagerError> {
-        Self::open_inner(config, volume_probe, watcher, None)
+        Self::open_inner(
+            config,
+            volume_probe,
+            watcher,
+            None,
+            ChangeCheckSources::default(),
+        )
     }
 
     /// Opens with injected account dependencies, including the process runner
@@ -1455,6 +1487,7 @@ impl SyncManager {
             Arc::new(OsVolumeProbe),
             Box::new(NativeWatcher::new()),
             Some(accounts),
+            ChangeCheckSources::default(),
         )
     }
 
@@ -1463,6 +1496,7 @@ impl SyncManager {
         volume_probe: Arc<dyn VolumeProbe>,
         watcher: Box<dyn LocalChangeWatcher>,
         accounts: Option<AccountServiceConfig>,
+        change_sources: ChangeCheckSources,
     ) -> Result<Self, ManagerError> {
         let state_dir = resolve_state_dir(config.state_dir.as_deref())?;
 
@@ -1569,10 +1603,10 @@ impl SyncManager {
             clock: config.clock,
             process_inspector: config.process_inspector,
             volume_probe,
-            local_journal: Box::new(NativeLocalJournal::default()),
+            local_journal: change_sources.local_journal,
             launcher: config.launcher,
             event_bus,
-            drive_feed: crate::drive_changes::DriveFeed::new(),
+            drive_feed: change_sources.drive_feed,
             state: Mutex::new(SharedState {
                 store,
                 volumes: BTreeMap::new(),
@@ -1596,6 +1630,7 @@ impl SyncManager {
                 schedules,
                 folder_sizes: BTreeMap::new(),
                 drive_poll_backoff: BTreeMap::new(),
+                active_unchanged_check: None,
                 skip_baselines: BTreeMap::new(),
                 change_environment: 0,
                 sizing: None,
@@ -4392,6 +4427,7 @@ impl SyncManager {
                 && let Some(mut job) = guard.job_queue.remove(pos)
             {
                 job.automatic = false;
+                cancel_unchanged_check(&guard, &mapping.id);
                 guard.job_queue.push_front(job);
             }
             let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
@@ -4623,6 +4659,9 @@ impl SyncManager {
             .store
             .set_scheduling_paused(&guard.device.id, paused)?;
         guard.scheduling_paused = paused;
+        if paused && let Some((_, control)) = &guard.active_unchanged_check {
+            control.cancel();
+        }
         self.inner.worker_cv.notify_all();
         let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
         Ok(CommandAcceptance {
@@ -5200,6 +5239,7 @@ impl SyncManager {
 
     fn handle_pause(&self, mapping_id: MappingId) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        cancel_unchanged_check(&guard, &mapping_id);
         let mut mapping =
             guard
                 .store
@@ -5857,6 +5897,7 @@ fn apply_checked_volume(
     }
 
     if !is_present {
+        cancel_unchanged_check(guard, &mapping.id);
         guard.skip_baselines.remove(&mapping.id);
         guard.cancel_filter_change(&mapping.id);
     }
@@ -6005,6 +6046,48 @@ fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher
     }
 }
 
+fn prioritize_overdue_checks(
+    queue: &mut VecDeque<QueuedJob>,
+    baselines: &BTreeMap<MappingId, change_detection::SkipBaseline>,
+    now: DateTime<Utc>,
+) -> bool {
+    let overdue = |job: &QueuedJob| {
+        if let QueuedJobKind::Prepared {
+            generation_id,
+            mode: RunMode::Normal,
+            first_sync: None,
+        } = &job.kind
+        {
+            baselines.get(&job.mapping_id).is_some_and(|baseline| {
+                &baseline.generation_id == generation_id && baseline.full_due(now)
+            })
+        } else {
+            false
+        }
+    };
+    let mut seen_regular = false;
+    let needs_reorder = queue.iter().filter(|job| job.automatic).any(|job| {
+        if overdue(job) {
+            seen_regular
+        } else {
+            seen_regular = true;
+            false
+        }
+    });
+    if needs_reorder {
+        let mut ranked = queue
+            .iter()
+            .filter(|job| job.automatic)
+            .cloned()
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|job| !overdue(job));
+        for (slot, job) in queue.iter_mut().filter(|job| job.automatic).zip(ranked) {
+            *slot = job;
+        }
+    }
+    needs_reorder
+}
+
 fn schedule_tick(
     inner: &ManagerInner,
     guard: &mut SharedState,
@@ -6078,7 +6161,8 @@ fn schedule_tick(
         // Wake the worker even if persisting a later mapping in this tick fails.
         inner.worker_cv.notify_all();
     }
-    if queued {
+    let reprioritized = prioritize_overdue_checks(&mut guard.job_queue, &guard.skip_baselines, now);
+    if queued || reprioritized {
         publish_updated_snapshot(inner, guard)?;
     }
     Ok(roots)
@@ -8400,7 +8484,7 @@ enum DequeueOutcome {
     Shutdown,
     Skip,
     Prepared(Box<PreparedRun>, bool),
-    CheckUnchanged(QueuedJob),
+    CheckUnchanged(QueuedJob, ProcessControl),
     InitPreflight(Box<InitPreflightClaim>),
     FilterChange(MappingId, FilterJob, ProcessControl),
 }
@@ -8458,8 +8542,11 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     .is_some_and(|baseline| !baseline.full_due(inner.clock.now_utc()))
             {
                 let job = job.clone();
+                let control =
+                    ProcessControl::with_timeout(change_detection::UNCHANGED_CHECK_TIMEOUT);
+                guard.active_unchanged_check = Some((job.mapping_id.clone(), control.clone()));
                 guard.worker_busy = true;
-                DequeueOutcome::CheckUnchanged(job)
+                DequeueOutcome::CheckUnchanged(job, control)
             } else if let Some(job) = guard.job_queue.pop_front() {
                 if job.automatic && guard.scheduling_paused {
                     if let Err(err) = cancel_queued_automatic(&inner, &mut guard, &job.mapping_id) {
@@ -8563,15 +8650,24 @@ fn worker_loop(inner: Arc<ManagerInner>) {
             DequeueOutcome::FilterChange(mapping_id, job, control) => {
                 filter_change::run_job(&inner, mapping_id, job, control);
             }
-            DequeueOutcome::CheckUnchanged(job) => {
+            DequeueOutcome::CheckUnchanged(job, control) => {
                 last_check_ticket = Some(job.ticket);
-                let result = change_detection::try_skip(&inner, &job);
+                let result = change_detection::try_skip(&inner, &job, &control);
                 let mut guard = inner.state.lock().unwrap();
+                guard.active_unchanged_check = None;
                 guard.worker_busy = false;
                 if let Err(err) = result {
-                    guard.job_queue.retain(|queued| queued.ticket != job.ticket);
-                    guard.skip_baselines.remove(&job.mapping_id);
-                    record_prepare_failure_locked(&inner, &mut guard, &job.mapping_id, err);
+                    if let Some(index) = guard
+                        .job_queue
+                        .iter()
+                        .position(|queued| queued.ticket == job.ticket && queued.automatic)
+                    {
+                        guard.job_queue.remove(index);
+                        guard.skip_baselines.remove(&job.mapping_id);
+                        record_prepare_failure_locked(&inner, &mut guard, &job.mapping_id, err);
+                    } else {
+                        eprintln!("Cancelled unchanged check encountered an error: {err}");
+                    }
                 }
                 inner.idle_cv.notify_all();
             }

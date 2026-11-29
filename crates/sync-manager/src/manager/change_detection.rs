@@ -20,10 +20,11 @@ fn poll(
     root_id: &str,
     previous: Option<&str>,
     folders: &FolderOwners,
+    control: &ProcessControl,
 ) -> Result<(String, DirtyMappings), FeedError> {
-    feed.verify_user_root(token, root_id)?;
+    feed.verify_user_root(token, root_id, control)?;
     if let Some(previous) = previous {
-        match feed.changes(token, previous) {
+        match feed.changes(token, previous, control) {
             Ok(batch) => {
                 let dirty = affected_mappings(&batch.changes, folders);
                 // The feed reports current state. The folder index can
@@ -42,7 +43,7 @@ fn poll(
     }
     // A fresh cursor covers nothing before it. Persist dirty marks for all
     // mappings before any later full run can establish a baseline.
-    Ok((feed.start(token)?, DirtyMappings::All))
+    Ok((feed.start(token, control)?, DirtyMappings::All))
 }
 
 fn observe(
@@ -58,6 +59,7 @@ fn observe(
             &drive.account.remote_root_folder_id,
             previous,
             folders,
+            drive.runner.control,
         )
     };
     let prior = drive
@@ -122,6 +124,9 @@ pub(super) fn observe_remote(
         };
         let observation = observe(inner, drive, previous.as_deref(), &folders);
         let mut guard = inner.state.lock().unwrap();
+        if guard.shutdown || drive.runner.control.check().is_err() {
+            return Ok(None);
+        }
         let (next, dirty) = match &observation {
             Ok((next, dirty)) => (Some(next.as_str()), dirty),
             Err(error) => {
@@ -152,6 +157,7 @@ pub(super) fn observe_remote(
     }
 }
 
+pub(super) const UNCHANGED_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 pub(super) const FULL_CHECK_INTERVAL: TimeDelta = TimeDelta::hours(24);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,7 +250,11 @@ impl SkipBaseline {
 
 /// A check leaves the job queued until both sources are verified. Run Now,
 /// pause, removal, changed queue priority and shutdown can still supersede it.
-pub(super) fn try_skip(inner: &ManagerInner, job: &QueuedJob) -> Result<(), ManagerError> {
+pub(super) fn try_skip(
+    inner: &ManagerInner,
+    job: &QueuedJob,
+    control: &ProcessControl,
+) -> Result<(), ManagerError> {
     let (baseline, mapping, generation, epoch, prior_hint) = {
         let guard = inner.state.lock().unwrap();
         let Some(baseline) = guard.skip_baselines.get(&job.mapping_id) else {
@@ -271,7 +281,7 @@ pub(super) fn try_skip(inner: &ManagerInner, job: &QueuedJob) -> Result<(), Mana
             prior_hint,
         )
     };
-    if mapping.remote_endpoint_kind != "drive_remote" {
+    if control.check().is_err() || mapping.remote_endpoint_kind != "drive_remote" {
         return Ok(());
     }
 
@@ -285,17 +295,17 @@ pub(super) fn try_skip(inner: &ManagerInner, job: &QueuedJob) -> Result<(), Mana
         return Ok(());
     };
     let local_clean = || {
-        inner
-            .local_journal
-            .checkpoint(&generation.config.path1, mounted)
-            .is_some_and(|point| baseline.local.same_tree(&point))
+        control.check().is_ok()
+            && inner
+                .local_journal
+                .checkpoint(&generation.config.path1, mounted)
+                .is_some_and(|point| baseline.local.same_tree(&point))
     };
     if !local_clean() {
         return Ok(());
     }
 
-    let control = ProcessControl::with_timeout(Duration::from_secs(8));
-    let Ok(drive) = inner.accounts.locked_drive(&mapping.account_id, &control) else {
+    let Ok(drive) = inner.accounts.locked_drive(&mapping.account_id, control) else {
         return Ok(());
     };
     if drive.request.engine().sha256() != baseline.engine_sha256
@@ -315,7 +325,8 @@ pub(super) fn try_skip(inner: &ManagerInner, job: &QueuedJob) -> Result<(), Mana
 
     let mut guard = inner.state.lock().unwrap();
     let now = inner.clock.now_utc();
-    if guard.shutdown
+    if control.check().is_err()
+        || guard.shutdown
         || guard.scheduling_paused
         || guard.preflight_mapping.is_some()
         || guard.change_environment != epoch
@@ -345,6 +356,7 @@ pub(super) fn try_skip(inner: &ManagerInner, job: &QueuedJob) -> Result<(), Mana
         || current.collection != mapping.collection
         || current.account_id != mapping.account_id
         || workdir_proof(&inner.state_dir, &generation).as_ref() != Some(&baseline.workdir)
+        || control.check().is_err()
     {
         return Ok(());
     }
@@ -371,9 +383,10 @@ pub(super) fn try_skip(inner: &ManagerInner, job: &QueuedJob) -> Result<(), Mana
     if let Err(error) = publish_updated_snapshot(inner, &mut guard) {
         eprintln!("Could not publish the completed unchanged check: {error}");
     }
-    inner
-        .event_bus
-        .publish_event(ManagerEvent::RunSkipped { check });
+    inner.event_bus.publish_event(ManagerEvent::RunSkipped {
+        mapping_name: mapping.collection.display_name().to_owned(),
+        check,
+    });
     Ok(())
 }
 
@@ -392,8 +405,15 @@ mod tests {
             (410, "sanitized failure"),
             (200, r#"{"startPageToken":"new"}"#),
         ]);
-        let (cursor, dirty) =
-            poll(&feed, "fake", "root", Some("invalid"), &FolderOwners::new()).unwrap();
+        let (cursor, dirty) = poll(
+            &feed,
+            "fake",
+            "root",
+            Some("invalid"),
+            &FolderOwners::new(),
+            &ProcessControl::default(),
+        )
+        .unwrap();
         assert_eq!(cursor, "new");
         assert!(matches!(dirty, DirtyMappings::All));
         let requests = recorded.join().unwrap();
@@ -405,7 +425,14 @@ mod tests {
     fn unauthorized_poll_cannot_supply_clean_evidence() {
         let (feed, recorded) = server(&[(200, ROOT), (401, "secret-canary")]);
         assert!(matches!(
-            poll(&feed, "fake", "root", Some("old"), &FolderOwners::new()),
+            poll(
+                &feed,
+                "fake",
+                "root",
+                Some("old"),
+                &FolderOwners::new(),
+                &ProcessControl::default()
+            ),
             Err(FeedError::Unauthorized)
         ));
         recorded.join().unwrap();
@@ -427,3 +454,6 @@ mod tests {
         assert!(full_check_due(now, now - TimeDelta::seconds(1)));
     }
 }
+
+#[cfg(test)]
+mod worker_tests;

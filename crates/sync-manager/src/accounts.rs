@@ -478,7 +478,7 @@ impl LockedDrive<'_> {
         let control = self
             .runner
             .control
-            .with_fresh_timeout(std::time::Duration::from_secs(8));
+            .with_timeout_cap(std::time::Duration::from_secs(8));
         let runner = ControlledProcessRunner {
             runner: self.runner.runner,
             control: &control,

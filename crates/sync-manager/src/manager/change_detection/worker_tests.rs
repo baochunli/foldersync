@@ -1,0 +1,837 @@
+use super::*;
+use crate::{
+    FixedClock,
+    drive_changes::tests::server,
+    platform::{DiskSpaceInfo, FakeProcessInspector},
+    secrets::{InMemorySecretStore, SecretStore, SecretString, scoped_credential_key},
+    store::RunHistoryEntry,
+};
+use rclone_adapter::{
+    FakeProcessRunner, FakeRunScript, ImportRemoteSpec, PasswordCommand, ProcessError,
+    ProcessRunner, ProcessSpec, RunHandle, import_single_remote_into_encrypted_config,
+    pinned_binary_path, qualify_binary,
+};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicU64, AtomicUsize},
+};
+use sync_core::{AccessMarker, VolumeIdentity, VolumeKind};
+
+const ROOT: &str =
+    r#"{"id":"test-root","mimeType":"application/vnd.google-apps.folder","trashed":false}"#;
+const START: &str = r#"{"startPageToken":"frontier"}"#;
+const CLEAN: &str = r#"{"newStartPageToken":"frontier","changes":[]}"#;
+const CHANGED: &str =
+    r#"{"newStartPageToken":"changed","changes":[{"fileId":"moved","removed":true}]}"#;
+const LATER: &str = "2099-01-01T00:00:00Z";
+
+struct ParkedWatcher(mpsc::Receiver<()>);
+
+impl LocalChangeWatcher for ParkedWatcher {
+    fn set_roots(&mut self, _: &BTreeSet<PathBuf>) {}
+
+    fn take_changed_roots(&mut self) -> BTreeSet<PathBuf> {
+        let _ = self.0.recv();
+        BTreeSet::new()
+    }
+}
+
+struct TestVolume {
+    volume: MountedVolume,
+    present: AtomicBool,
+}
+
+impl VolumeProbe for TestVolume {
+    fn probe(&self, _: &Path) -> io::Result<MountedVolume> {
+        self.present
+            .load(Ordering::SeqCst)
+            .then(|| self.volume.clone())
+            .ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    fn find(&self, _: &LocalBinding) -> io::Result<Option<MountedVolume>> {
+        Ok(self
+            .present
+            .load(Ordering::SeqCst)
+            .then(|| self.volume.clone()))
+    }
+}
+
+#[derive(Default)]
+struct TestJournal {
+    tree: Uuid,
+    revision: AtomicU64,
+    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+impl TestJournal {
+    fn hold_next(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, wait) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        *self.gate.lock().unwrap() = Some((started, proceed));
+        (wait, release)
+    }
+}
+
+impl LocalJournal for Arc<TestJournal> {
+    fn checkpoint(&self, _: &Path, _: &MountedVolume) -> Option<LocalCheckpoint> {
+        let pending = self.gate.lock().unwrap().take();
+        if let Some((started, proceed)) = pending {
+            started.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Some(LocalCheckpoint::fixture(
+            self.tree,
+            self.revision.load(Ordering::SeqCst),
+        ))
+    }
+}
+
+struct TestRunner {
+    config: PathBuf,
+    marker: String,
+    runs: AtomicUsize,
+    root_lists: AtomicUsize,
+    next_token_config: Mutex<Option<Vec<u8>>>,
+}
+
+impl ProcessRunner for TestRunner {
+    fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
+        let args = &spec.args;
+        let mut script = FakeRunScript::default();
+        match args[0].to_str().unwrap() {
+            // Qualification uses only the pinned local version probe.
+            "version" => return RealProcessRunner.spawn(spec, options),
+            "lsjson" => {
+                let directory = |name: &str, id: &str| serde_json::json!({"Name":name,"Path":name,"IsDir":true,"ID":id,"Size":0});
+                let remote = args
+                    .iter()
+                    .find_map(|arg| arg.to_str().filter(|text| text.starts_with("household:")))
+                    .unwrap();
+                let entries = match remote {
+                    "household:" => {
+                        self.root_lists.fetch_add(1, Ordering::SeqCst);
+                        if let Some(bytes) = self.next_token_config.lock().unwrap().take() {
+                            fs::write(&self.config, bytes).unwrap();
+                        }
+                        vec![
+                            directory("Data", "data-id"),
+                            directory("Recovery", "recovery-id"),
+                        ]
+                    }
+                    "household:Data" => vec![directory("Research", "research-id")],
+                    "household:Recovery" => {
+                        vec![directory("research-id", "collection-recovery-id")]
+                    }
+                    "household:Recovery/research-id" => {
+                        vec![directory("test-device", "device-recovery-id")]
+                    }
+                    "household:Data/Research" => vec![serde_json::json!({
+                        "Name": ACCESS_MARKER_FILENAME, "Path": ACCESS_MARKER_FILENAME,
+                        "IsDir": false, "ID": "marker-id", "Size": self.marker.len(),
+                    })],
+                    path => panic!("Unexpected fixture listing: {path}"),
+                };
+                script.lines.push(OutputLine {
+                    stream: StreamKind::Stdout,
+                    text: serde_json::to_string(&entries).unwrap(),
+                    truncated: false,
+                });
+            }
+            "copyto" => {
+                let source = args
+                    .iter()
+                    .position(|arg| arg == "household:Data/Research/RCLONE_TEST")
+                    .unwrap();
+                fs::write(&args[source + 1], &self.marker).unwrap();
+            }
+            "bisync" => {
+                let flag_path = |flag: &str| {
+                    PathBuf::from(&args[args.iter().position(|arg| arg == flag).unwrap() + 1])
+                };
+                let workdir = flag_path("--workdir");
+                fs::write(workdir.join("fixture.path1.lst"), "fixture").unwrap();
+                fs::write(workdir.join("fixture.path2.lst"), "fixture").unwrap();
+                fs::write(
+                    flag_path("--filters-file").with_extension("txt.md5"),
+                    "fixture",
+                )
+                .unwrap();
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                script.identity.executable = spec.program.clone();
+            }
+            other => panic!("Unexpected fixture command: {other}"),
+        }
+        let runner = FakeProcessRunner::new();
+        runner.push_run(script);
+        runner.spawn(spec, options)
+    }
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    state: PathBuf,
+    binary: PathBuf,
+    helper: PasswordCommand,
+    clock: Arc<FixedClock>,
+    runner: Arc<TestRunner>,
+    secrets: Arc<InMemorySecretStore>,
+    volume: Arc<TestVolume>,
+    journal: Arc<TestJournal>,
+    mapping: MappingId,
+    account: AccountId,
+    parked_watcher: Option<mpsc::Sender<()>>,
+    manager: Option<SyncManager>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Fixture {
+    fn new() -> Option<Self> {
+        let binary = pinned_binary_path()?;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let state = root.join("state");
+        let store = SqliteStateStore::open(&state.join("state.sqlite")).unwrap();
+        let account = AccountId::new("fixture-account");
+        let mapping_id = MappingId::new("fixture-mapping");
+        let generation_id = GenerationId::new("fixture-generation");
+        let now = "2026-01-01T00:00:00Z";
+        let device = DeviceRecord {
+            id: DeviceId::new("test-device"),
+            name: "Fixture".into(),
+            created_at: now.into(),
+        };
+        store.ensure_device(&device).unwrap();
+        let collection = CloudCollection {
+            display_path: "Data/Research".into(),
+            folder_id: "research-id".into(),
+            ancestor_ids: vec!["test-root".into(), "data-id".into()],
+        };
+        let marker = AccessMarker::from_collection(&collection).format();
+        let identity = VolumeIdentity::new(VolumeKind::Internal, "fixture-volume");
+        let binding = LocalBinding {
+            volume: identity.clone(),
+            mount_path: root.clone(),
+            relative_dir: "local".into(),
+        };
+        let local = binding.resolved_path();
+        let recovery = root.join("recovery");
+        let generation_root = state.join("mappings/fixture-mapping/generation-1");
+        let workdir = generation_root.join("bisync");
+        for dir in [&local, &recovery, &workdir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let config_path = state.join("accounts/fixture-account/rclone.conf");
+        store
+            .upsert_account(&AccountRecord {
+                id: account.clone(),
+                display_name: "Fixture Drive".into(),
+                kind: "drive".into(),
+                remote_name: "household".into(),
+                remote_root_folder_id: "test-root".into(),
+                config_path: config_path.clone(),
+                auth_status: "ready".into(),
+                created_at: now.into(),
+                updated_at: now.into(),
+            })
+            .unwrap();
+        let password_helper = root.join("fixture-helper");
+        fs::write(
+            &password_helper,
+            "#!/bin/sh\nprintf '%s\\n' fixture-passphrase\n",
+        )
+        .unwrap();
+        fs::set_permissions(&password_helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let helper = PasswordCommand::new(password_helper, vec![]).unwrap();
+        fs::write(local.join(ACCESS_MARKER_FILENAME), &marker).unwrap();
+        let config = ConfigGeneration {
+            path1: local,
+            path2: "household:Data/Research".into(),
+            remote_root_folder_id: "test-root".into(),
+            selected_folder_id: collection.folder_id.clone(),
+            local_binding: binding.clone(),
+            effective_filters: BTreeSet::new(),
+            compare_policy: ComparePolicy::SizeModtime,
+            supported_types: SupportedTypesPolicy::default(),
+            conflict_policy: ConflictPolicy::default(),
+            recovery_policy: RecoveryPolicy::default(),
+            engine_compatibility: EngineCompatibility {
+                engine_name: "rclone".into(),
+                engine_version: "1.76.0".into(),
+                profile_version: ENGINE_PROFILE_VERSION.into(),
+            },
+        };
+        let mapping = MappingRecord {
+            id: mapping_id.clone(),
+            device_id: device.id.clone(),
+            account_id: account.clone(),
+            collection,
+            local_binding: binding,
+            remote_endpoint_kind: "drive_remote".into(),
+            remote_endpoint_value: config.path2.clone(),
+            local_recovery_root: recovery,
+            cloud_recovery_path: "household:Recovery/research-id".into(),
+            previous_local_recovery_roots: vec![],
+            schedule_interval_secs: 60,
+            scheduling_enabled: true,
+            state: MappingState::new(Readiness::Ready, Execution::Idle, Intent::Enabled),
+            active_generation_id: Some(generation_id.clone()),
+            exclusions: vec![],
+            archive_folders: ArchiveChoices::new(),
+            archived_originals_root: None,
+            max_delete_percent: 10,
+            last_run_id: None,
+            last_run_outcome: None,
+            last_run_completed_at: None,
+            last_run_summary_text: None,
+            unreviewed_conflict_run_id: None,
+            created_at: now.into(),
+            updated_at: now.into(),
+        };
+        store.insert_mapping(&mapping).unwrap();
+        let generation = GenerationRecord {
+            id: generation_id,
+            mapping_id: mapping_id.clone(),
+            generation_number: 1,
+            fingerprint: config.fingerprint().to_hex(),
+            config,
+            initial_direction: Some("path1".into()),
+            workdir_path: workdir,
+            filters_file_path: generation_root.join("filters.txt"),
+            created_at: now.into(),
+        };
+        store.insert_generation(&generation).unwrap();
+        fs::write(&generation.filters_file_path, "").unwrap();
+        write_binding_marker(&state, &generation).unwrap();
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .create_secret(
+                &scoped_credential_key(device.id.as_str(), account.as_str()).unwrap(),
+                &SecretString::new("fixture-passphrase"),
+            )
+            .unwrap();
+        let fixture = Self {
+            _tmp: tmp,
+            state,
+            root: root.clone(),
+            binary,
+            helper,
+            clock: Arc::new(FixedClock::new(now.parse().unwrap())),
+            runner: Arc::new(TestRunner {
+                config: config_path,
+                marker,
+                runs: AtomicUsize::new(0),
+                root_lists: AtomicUsize::new(0),
+                next_token_config: Mutex::new(None),
+            }),
+            secrets,
+            volume: Arc::new(TestVolume {
+                volume: MountedVolume {
+                    identity,
+                    mount_path: root,
+                    display_name: "Fixture volume".into(),
+                    filesystem: "APFS".into(),
+                    space: DiskSpaceInfo {
+                        total_bytes: 20_000_000_000,
+                        free_bytes: 10_000_000_000,
+                    },
+                },
+                present: AtomicBool::new(true),
+            }),
+            journal: Arc::new(TestJournal::default()),
+            mapping: mapping_id,
+            account,
+            manager: None,
+            parked_watcher: None,
+        };
+        let token_config = fixture.encrypted_bearer("initial-bearer", LATER);
+        fs::create_dir_all(fixture.runner.config.parent().unwrap()).unwrap();
+        fs::write(&fixture.runner.config, token_config).unwrap();
+        fs::set_permissions(&fixture.runner.config, fs::Permissions::from_mode(0o600)).unwrap();
+        Some(fixture)
+    }
+
+    fn encrypted_bearer(&self, bearer: &str, expiry: &str) -> Vec<u8> {
+        // Local config encryption only. The mock handles every Drive operation.
+        let temp = tempfile::tempdir_in(&self.root).unwrap();
+        let source = temp.path().join("source.conf");
+        let encrypted = temp.path().join("private/rclone.conf");
+        fs::write(&source, format!(
+            "[household]\ntype = drive\nroot_folder_id = test-root\ntoken = {{\"access_token\":\"{bearer}\",\"expiry\":\"{expiry}\"}}\n",
+        )).unwrap();
+        import_single_remote_into_encrypted_config(
+            &qualify_binary(&self.binary).unwrap(),
+            &RealProcessRunner,
+            &ImportRemoteSpec {
+                source_config_path: source,
+                source_remote_name: "household".into(),
+                target_remote_name: "household".into(),
+                target_config_path: encrypted.clone(),
+                lock_path: encrypted.with_file_name("config.lock"),
+                password_command: self.helper.clone(),
+                override_root_folder_id: None,
+                allow_global_default_source: false,
+            },
+        )
+        .unwrap();
+        fs::read(encrypted).unwrap()
+    }
+
+    fn open(&mut self, drive_feed: DriveFeed) {
+        let mut cfg = ManagerConfig::with_state_dir(&self.state);
+        cfg.clock = self.clock.clone();
+        cfg.process_inspector = Arc::new(FakeProcessInspector::default());
+        cfg.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
+            Some(self.binary.clone()),
+            self.runner.clone(),
+        ));
+        let mut accounts = AccountServiceConfig::with_state_dir(&self.state);
+        accounts.secret_store = self.secrets.clone();
+        accounts.process_runner = self.runner.clone();
+        accounts.rclone_binary_override = Some(self.binary.clone());
+        let helper = self.helper.clone();
+        accounts.password_command_factory = Some(Arc::new(move |_| Ok(helper.clone())));
+        let (sender, receiver) = mpsc::channel();
+        self.parked_watcher = Some(sender);
+        self.manager = Some(
+            SyncManager::open_inner(
+                cfg,
+                self.volume.clone(),
+                Box::new(ParkedWatcher(receiver)),
+                Some(accounts),
+                ChangeCheckSources {
+                    drive_feed,
+                    local_journal: Box::new(self.journal.clone()),
+                },
+            )
+            .unwrap(),
+        );
+    }
+
+    fn close(&mut self) {
+        self.parked_watcher.take();
+        self.manager.take();
+    }
+
+    fn manager(&self) -> &SyncManager {
+        self.manager.as_ref().unwrap()
+    }
+
+    fn advance(&self, delta: TimeDelta) {
+        self.clock.set(self.clock.now_utc() + delta);
+    }
+
+    fn tick(&self) {
+        let inner = &self.manager().inner;
+        schedule_tick(inner, &mut inner.state.lock().unwrap(), &BTreeSet::new()).unwrap();
+    }
+
+    fn idle(&self) {
+        self.manager()
+            .wait_until_idle(Duration::from_secs(10))
+            .unwrap();
+    }
+
+    fn automatic(&self) {
+        self.advance(TimeDelta::seconds(61));
+        self.tick();
+        self.idle();
+    }
+
+    fn runs(&self) -> usize {
+        self.runner.runs.load(Ordering::SeqCst)
+    }
+
+    fn artifacts(&self) -> BTreeSet<std::ffi::OsString> {
+        fs::read_dir(self.state.join("runs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn skips(&self) -> usize {
+        self.manager()
+            .list_recent_run_history(&self.mapping, 30)
+            .unwrap()
+            .iter()
+            .filter(|entry| matches!(entry, RunHistoryEntry::Skipped(_)))
+            .count()
+    }
+}
+
+#[test]
+fn full_baseline_clean_skip_dirty_sides_and_full_deadline_use_the_normal_worker() {
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, START), // Initial full.
+        (200, ROOT),
+        (200, CLEAN), // Clean skip.
+        (200, ROOT),
+        (200, CLEAN), // Local dirty full.
+        (200, ROOT),
+        (200, CHANGED), // Remote dirty check.
+        (200, ROOT),
+        (200, CLEAN), // Remote dirty full.
+        (200, ROOT),
+        (200, CLEAN), // Deadline full.
+    ]);
+    fx.open(feed);
+    let events = fx.manager().subscribe_events(128);
+    fx.automatic();
+    assert_eq!(
+        fx.runs(),
+        1,
+        "{:?}",
+        fx.manager().list_runs(&fx.mapping).unwrap()
+    );
+    assert!(
+        fx.manager()
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .skip_baselines
+            .contains_key(&fx.mapping)
+    );
+    let initial_artifacts = fx.artifacts();
+    fx.automatic();
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(fx.artifacts(), initial_artifacts);
+    assert_eq!(fx.skips(), 1);
+    assert!(events.try_iter().any(|event| matches!(event,
+        ManagerEvent::RunSkipped { check, mapping_name } if check.mapping_id == fx.mapping && mapping_name == "Research")));
+
+    fx.journal.revision.fetch_add(1, Ordering::SeqCst);
+    fx.automatic();
+    assert_eq!(fx.runs(), 2);
+    fx.automatic();
+    assert_eq!(fx.runs(), 3);
+    assert_eq!(fx.skips(), 1);
+
+    // Keep the ordinary poll recent so only the daily deadline can dispatch.
+    fx.advance(FULL_CHECK_INTERVAL - TimeDelta::seconds(1));
+    fx.manager()
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .schedules
+        .get_mut(&fx.mapping)
+        .unwrap()
+        .last_finished = fx.clock.now_utc();
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 3);
+    fx.advance(TimeDelta::seconds(1));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 4);
+    assert_eq!(fx.skips(), 1);
+    assert_eq!(requests.join().unwrap().len(), 12);
+}
+
+#[test]
+fn in_flight_checks_yield_to_run_now_pause_volume_loss_and_restart() {
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, START), // First full.
+        (200, ROOT),
+        (200, CLEAN), // Full after manual run clears the baseline.
+        (200, ROOT),
+        (200, CLEAN), // Full after volume returns.
+    ]);
+    fx.open(feed);
+    fx.automatic();
+    assert_eq!(fx.runs(), 1);
+    let start_check = |fx: &Fixture| {
+        let (started, release) = fx.journal.hold_next();
+        fx.advance(TimeDelta::seconds(61));
+        fx.tick();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let guard = fx.manager().inner.state.lock().unwrap();
+        let (_, control) = guard.active_unchanged_check.as_ref().unwrap();
+        let remaining = control.remaining().unwrap().unwrap();
+        assert!(remaining > Duration::from_secs(20) && remaining <= UNCHANGED_CHECK_TIMEOUT);
+        (release, control.clone())
+    };
+
+    let (release, control) = start_check(&fx);
+    fx.manager().run_now(fx.mapping.clone()).unwrap();
+    assert!(matches!(control.check(), Err(ProcessError::Canceled)));
+    release.send(()).unwrap();
+    fx.idle();
+    assert_eq!(fx.runs(), 2);
+    assert_eq!(fx.skips(), 0);
+    fx.automatic();
+    assert_eq!(fx.runs(), 3);
+
+    let (release, control) = start_check(&fx);
+    let artifacts = fx.artifacts();
+    fx.manager().pause(fx.mapping.clone()).unwrap();
+    assert!(matches!(control.check(), Err(ProcessError::Canceled)));
+    release.send(()).unwrap();
+    fx.idle();
+    assert_eq!(fx.runs(), 3);
+    assert_eq!(fx.artifacts(), artifacts);
+    assert_eq!(fx.skips(), 0);
+    fx.manager().resume(fx.mapping.clone()).unwrap();
+
+    let (release, control) = start_check(&fx);
+    fx.volume.present.store(false, Ordering::SeqCst);
+    refresh_volumes(&fx.manager().inner).unwrap();
+    assert!(matches!(control.check(), Err(ProcessError::Canceled)));
+    release.send(()).unwrap();
+    fx.idle();
+    assert_eq!(fx.runs(), 3);
+    assert_eq!(fx.skips(), 0);
+    fx.volume.present.store(true, Ordering::SeqCst);
+    refresh_volumes(&fx.manager().inner).unwrap();
+    fx.automatic();
+    assert_eq!(fx.runs(), 4);
+    assert_eq!(requests.join().unwrap().len(), 6);
+
+    fx.close();
+    let (feed, requests) = server(&[(200, ROOT), (200, CLEAN)]);
+    fx.open(feed);
+    assert!(
+        fx.manager()
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .skip_baselines
+            .is_empty()
+    );
+    fx.automatic();
+    assert_eq!(fx.runs(), 5);
+    assert_eq!(fx.skips(), 0);
+    assert_eq!(requests.join().unwrap().len(), 2);
+}
+
+#[test]
+fn observes_only_fresh_bearers_and_backs_off_once_per_account() {
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    fs::write(
+        &fx.runner.config,
+        fx.encrypted_bearer("too-close", "2026-01-01T00:00:20Z"),
+    )
+    .unwrap();
+    let first = fx.encrypted_bearer("fresh-first", LATER);
+    let second = fx.encrypted_bearer("fresh-second", LATER);
+    let invalid = fx.encrypted_bearer("expired-next", "2025-01-01T00:00:00Z");
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, START), // Near-expiry refresh.
+        (200, ROOT),
+        (401, "failure"), // Single 401 refresh.
+        (200, ROOT),
+        (200, CLEAN),
+        (200, ROOT),
+        (401, "failure"), // Reader reopens the same bearer.
+        (200, ROOT),
+        (401, "failure"), // Replacement is already expired.
+        (200, ROOT),
+        (429, "back off"), // Rate limit once, then silence.
+    ]);
+    fx.open(feed);
+    let inner = &fx.manager().inner;
+    let control = ProcessControl::default();
+    let drive = inner.accounts.locked_drive(&fx.account, &control).unwrap();
+    drive
+        .request
+        .list_entries("", false, &drive.runner)
+        .unwrap();
+    let observe_with = |next| {
+        *fx.runner.next_token_config.lock().unwrap() = next;
+        observe_remote(inner, &drive, &fx.mapping)
+    };
+    assert_eq!(observe_with(Some(first)), Some(1));
+    assert_eq!(observe_with(Some(second)), Some(1));
+    assert_eq!(observe_with(None), None);
+    // An expired replacement is rejected before any more HTTP calls.
+    let unchanged = fs::read(&fx.runner.config).unwrap();
+    assert_eq!(observe_with(Some(invalid)), None);
+    fs::write(&fx.runner.config, unchanged).unwrap();
+    assert_eq!(observe_with(None), None);
+    let refreshes = fx.runner.root_lists.load(Ordering::SeqCst);
+    assert_eq!(refreshes, 5); // Preflight plus four refreshes.
+    assert_eq!(observe_with(None), None);
+    assert_eq!(fx.runner.root_lists.load(Ordering::SeqCst), refreshes);
+    let guard = inner.state.lock().unwrap();
+    assert!(
+        guard
+            .drive_poll_backoff
+            .get(&fx.account)
+            .is_some_and(|until| *until > Instant::now())
+    );
+    assert_eq!(
+        guard
+            .store
+            .drive_change_cursor(&fx.account)
+            .unwrap()
+            .as_deref(),
+        Some("frontier")
+    );
+    assert_eq!(guard.store.drive_change_version(&fx.mapping).unwrap(), 4);
+
+    let requests = requests.join().unwrap();
+    for (req, bearer) in requests.iter().zip([
+        "fresh-first",
+        "fresh-first",
+        "fresh-first",
+        "fresh-first",
+        "fresh-second",
+        "fresh-second",
+        "fresh-second",
+        "fresh-second",
+        "fresh-second",
+        "fresh-second",
+        "fresh-second",
+        "fresh-second",
+    ]) {
+        assert!(
+            req.to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {bearer}"))
+        );
+    }
+    assert_eq!(requests.len(), 12);
+}
+
+#[test]
+fn overdue_jobs_take_regular_automatic_slots_in_order() {
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    let (feed, requests) = server(&[(200, ROOT), (200, START)]);
+    fx.open(feed);
+    fx.automatic();
+    let baseline = fx.manager().inner.state.lock().unwrap().skip_baselines[&fx.mapping].clone();
+    assert_eq!(requests.join().unwrap().len(), 2);
+    let job = |mapping: &str, automatic| QueuedJob {
+        ticket: Uuid::new_v4(),
+        mapping_id: MappingId::new(mapping),
+        automatic,
+        kind: QueuedJobKind::Prepared {
+            generation_id: baseline.generation_id.clone(),
+            mode: RunMode::Normal,
+            first_sync: None,
+        },
+    };
+    let mut queue = VecDeque::from([
+        job("manual-first", false),
+        job("regular-first", true),
+        job("manual-later", false),
+        job("regular-later", true),
+        job("due-first", true),
+        job("due-later", true),
+    ]);
+    let at = baseline.finished_at + FULL_CHECK_INTERVAL;
+    let baselines = BTreeMap::from([
+        (MappingId::new("due-first"), baseline.clone()),
+        (MappingId::new("due-later"), baseline),
+    ]);
+    assert!(prioritize_overdue_checks(&mut queue, &baselines, at));
+    assert_eq!(
+        queue
+            .iter()
+            .map(|job| job.mapping_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "manual-first",
+            "due-first",
+            "manual-later",
+            "due-later",
+            "regular-first",
+            "regular-later",
+        ]
+    );
+    assert!(!prioritize_overdue_checks(&mut queue, &baselines, at));
+}
+
+#[test]
+fn workdir_damage_engine_change_and_open_recovery_prevent_skips() {
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, START),
+        (200, ROOT),
+        (200, CLEAN),
+        (200, ROOT),
+        (200, CLEAN),
+        (200, ROOT),
+        (200, CLEAN), // Recovery recheck before full admission.
+        (200, ROOT),
+        (200, CLEAN),
+    ]);
+    fx.open(feed);
+    fx.automatic();
+    assert_eq!(fx.runs(), 1);
+    {
+        let mut guard = fx.manager().inner.state.lock().unwrap();
+        guard
+            .skip_baselines
+            .get_mut(&fx.mapping)
+            .unwrap()
+            .engine_sha256 = "old-engine".into();
+    }
+    fx.automatic();
+    assert_eq!(fx.runs(), 2);
+
+    let generation = {
+        let guard = fx.manager().inner.state.lock().unwrap();
+        guard
+            .store
+            .get_generation(&guard.skip_baselines[&fx.mapping].generation_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(workdir_proof(&fx.state, &generation).is_some());
+    fs::remove_file(generation.workdir_path.join("fixture.path2.lst")).unwrap();
+    assert!(workdir_proof(&fx.state, &generation).is_none());
+    fx.automatic();
+    assert_eq!(fx.runs(), 3);
+
+    {
+        let guard = fx.manager().inner.state.lock().unwrap();
+        guard
+            .store
+            .insert_recovery_case(&RecoveryCaseRecord {
+                id: "test-recovery".into(),
+                mapping_id: fx.mapping.clone(),
+                run_id: None,
+                status: "open".into(),
+                reason_kind: "fixture-recovery".into(),
+                cause: "Fixture evidence needs review.".into(),
+                next_step: "Check the fixture.".into(),
+                workdir_path: None,
+                backup_dir1: None,
+                backup_dir2: None,
+                log_path: None,
+                orphan_pid: None,
+                created_at: fx.clock.now_rfc3339(),
+                resolved_at: None,
+                resolution_note: None,
+            })
+            .unwrap();
+    }
+    fx.automatic();
+    assert_eq!(fx.runs(), 4);
+    assert_eq!(fx.skips(), 0);
+    assert_eq!(requests.join().unwrap().len(), 10);
+}

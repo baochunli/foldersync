@@ -630,19 +630,35 @@ impl SqliteStateStore {
             });
         }
 
+        let mut applied = self.applied_migrations()?;
         // A previous sync-t25 build used versions 6–8 before those numbers
-        // landed on main. Move only these named records, leaving their data
-        // in place. Apply missing main migrations even if a higher one exists.
-        self.conn
-            .execute(
-                "UPDATE schema_migrations SET version = version + 3
-             WHERE (version = 6 AND name = 'drive_change_frontier')
-                OR (version = 7 AND name = 'local_event_checkpoint')
-                OR (version = 8 AND name = 'skipped_unchanged_history')",
-                [],
-            )
-            .map_err(|e| storage_err("Failed to renumber earlier change-tracking migrations", e))?;
-        let applied = self.applied_migrations()?;
+        // landed on main. Move only the known earlier migration records.
+        let legacy = [
+            (6, "drive_change_frontier"),
+            (7, "local_event_checkpoint"),
+            (8, "skipped_unchanged_history"),
+        ];
+        if applied
+            .iter()
+            .any(|(version, name)| legacy.contains(&(*version, name.as_str())))
+        {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| storage_err("Failed to start migration renumbering", e))?;
+            for (version, name) in &mut applied {
+                if legacy.contains(&(*version, name.as_str())) {
+                    tx.execute(
+                        "UPDATE schema_migrations SET version = ?2 WHERE version = ?1 AND name = ?3",
+                        params![*version, *version + 3, name.as_str()],
+                    ).map_err(|e| storage_err("Failed to renumber earlier change-tracking migrations", e))?;
+                    *version += 3;
+                }
+            }
+            tx.commit()
+                .map_err(|e| storage_err("Failed to commit migration renumbering", e))?;
+        }
+
         for migration in MIGRATIONS {
             if applied
                 .iter()

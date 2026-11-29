@@ -982,3 +982,35 @@ fn check_line(icon_kind: IconKind, tint: AdaptiveColor, line: &str) -> View {
         .child(icon(icon_kind, 15.0, tint))
         .child(text(line.to_owned()).flex_1().text_color(p.fg))
 }
+
+#[test]
+fn attention_opens_the_last_engine_run_when_skips_lead_history() {
+    use crate::{contract::DemoPreset, demo::DemoSource};
+
+    let mut snap = DemoSource::new(DemoPreset::AllStates).snapshot();
+    let mapping = snap
+        .mappings
+        .iter_mut()
+        .find(|mapping| mapping.recent_runs.iter().any(|run| run.can_inspect))
+        .unwrap();
+    let id = mapping.id.clone();
+    let engine = mapping
+        .recent_runs
+        .iter()
+        .find(|run| run.can_inspect)
+        .unwrap()
+        .clone();
+    let mut skip = engine.clone();
+    skip.run_id = RunId::new("check-fixture");
+    skip.can_inspect = false;
+    mapping.last_engine_run_id = Some(engine.run_id.clone());
+    mapping.recent_runs = vec![skip, engine.clone()];
+    assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
+    let mapping = snap
+        .mappings
+        .iter_mut()
+        .find(|mapping| mapping.id == id)
+        .unwrap();
+    mapping.recent_runs.truncate(1);
+    assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
+}

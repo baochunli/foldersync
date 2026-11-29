@@ -85,7 +85,9 @@ again before launch.
   extracts only the access token and expiry in memory. Pinned rclone remains
   responsible for refresh and encrypted writes. The bearer goes only to the
   fixed Google Drive HTTPS origin, with verified TLS, no redirects or proxy,
-  and bounded requests. Wire diagnostics are compiled out. Config inspection
+  and bounded requests. Unchanged checks share a 25-second budget across
+  preflight, private token reads, refresh attempts, and feed requests. Wire
+  diagnostics are compiled out. Config inspection
   continues to use `config redacted`.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
