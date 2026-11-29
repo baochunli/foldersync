@@ -55,7 +55,7 @@ suggestions against the count and age rule again in **Review**. **Untick all**
 clears the included folders’ archive selections. Saving a draft keeps those
 choices. **Review** lists the selected archives, marks folders outside the
 suggestions as **your choice**, and shows where the originals will go. The ZIP
-keeps the folder’s date.
+keeps the folder’s date and is readable like your other files.
 
 Leave folders you edit often as ordinary files to keep syncing individual
 changes. Once a folder is archived, make future changes in the ZIP for them to

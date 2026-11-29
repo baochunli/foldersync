@@ -133,7 +133,7 @@ them to Git.
 
    Before a first upload to an empty Drive folder, you can choose **Upload as
    one archive** beside any included top-level subfolder with files. Suggested
-   folders start checked. **Tick all** selects all available archives,
+   folders start checked. **Tick all** selects all available archives.
    **Tick all suggested** adds the suggestions. FolderSync checks their file
    count and age again in **Review**. **Untick all** clears the selection.
    **Review** marks folders you chose outside the suggestions as **your choice**.

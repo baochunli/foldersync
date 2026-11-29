@@ -305,7 +305,7 @@ impl ArchiveJournal {
                 .is_some_and(|item| item.is_file && item.stamp == partial)
             {
                 // A crash occurred after both renames.
-                replay_zip_date(&root, &names.final_name, partial, row.timestamp)?;
+                replay_zip_metadata(&root, &names.final_name, partial, row.timestamp)?;
                 sync_dir(&root)?;
                 sync_dir(&holding)?;
                 row.phase = Phase::Completed;
@@ -314,7 +314,7 @@ impl ArchiveJournal {
                     .is_some_and(|item| item.is_file && item.stamp == partial)
             {
                 // A crash occurred after the original was moved but before publication.
-                replay_zip_date(&root, &names.partial, partial, row.timestamp)?;
+                replay_zip_metadata(&root, &names.partial, partial, row.timestamp)?;
                 sync_dir(&holding)?;
                 rename_exclusive(&root, &names.partial, &root, &names.final_name)?;
                 sync_dir(&root)?;
@@ -392,7 +392,7 @@ impl ArchiveJournal {
             out.sync_all()
                 .map_err(|e| io_error("flush the verified ZIP", e))?;
             let timestamp = ArchiveTimestamp::choose(source_stamp, newest_file)?;
-            set_zip_date(&out, timestamp)?;
+            set_verified_zip_metadata(&out, Some(timestamp))?;
             let partial =
                 Stamp::for_file(&out).map_err(|e| io_error("identify the verified ZIP", e))?;
             sync_dir(&root)?;
@@ -735,15 +735,12 @@ fn entry(dir: &File, name: &str) -> Result<Option<Entry>, ManagerError> {
     }))
 }
 
-fn replay_zip_date(
+fn replay_zip_metadata(
     dir: &File,
     name: &str,
     expected: Stamp,
     timestamp: Option<ArchiveTimestamp>,
 ) -> Result<(), ManagerError> {
-    let Some(timestamp) = timestamp else {
-        return Ok(());
-    };
     let name = cstr(OsStr::new(name))?;
     // SAFETY: Valid directory descriptor and a NUL-terminated single component.
     let fd = unsafe {
@@ -762,10 +759,28 @@ fn replay_zip_date(
             != expected
     {
         return Err(reject(
-            "The verified archive changed before its date could be recovered",
+            "The verified archive changed before its metadata could be recovered",
         ));
     }
-    set_zip_date(&zip, timestamp)
+    set_verified_zip_metadata(&zip, timestamp)
+}
+
+fn set_verified_zip_metadata(
+    file: &File,
+    timestamp: Option<ArchiveTimestamp>,
+) -> Result<(), ManagerError> {
+    if let Some(timestamp) = timestamp {
+        set_zip_date(file, timestamp)?;
+    }
+    // SAFETY: The descriptor is open on the verified ZIP.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o644) } != 0 {
+        return Err(io_error(
+            "set the verified archive permissions",
+            io::Error::last_os_error(),
+        ));
+    }
+    file.sync_all()
+        .map_err(|error| io_error("flush the archive metadata", error))
 }
 
 fn set_zip_date(file: &File, timestamp: ArchiveTimestamp) -> Result<(), ManagerError> {
@@ -803,8 +818,7 @@ fn set_zip_date(file: &File, timestamp: ArchiveTimestamp) -> Result<(), ManagerE
             io::Error::last_os_error(),
         ));
     }
-    file.sync_all()
-        .map_err(|error| io_error("flush the archive dates", error))
+    Ok(())
 }
 
 fn ensure_vacant(dir: &File, name: &str) -> Result<(), ManagerError> {

@@ -428,8 +428,17 @@ fn effective_exclusions(extra: &BTreeSet<String>) -> Result<BTreeSet<String>, Ma
     Ok(patterns)
 }
 
+fn has_selected_archives(archive_folders: &ArchiveChoices) -> bool {
+    archive_folders.values().any(|choice| {
+        matches!(
+            choice.origin,
+            ArchiveChoiceOrigin::Suggested | ArchiveChoiceOrigin::UserChosen
+        )
+    })
+}
+
 fn archive_staging_filter(archive_folders: &ArchiveChoices) -> Option<String> {
-    (!archive_folders.is_empty()).then(|| format!("*{ARCHIVE_PARTIAL_SUFFIX}"))
+    has_selected_archives(archive_folders).then(|| format!("*{ARCHIVE_PARTIAL_SUFFIX}"))
 }
 
 fn configured_exclusions(
@@ -1855,7 +1864,7 @@ impl SyncManager {
 
         let mut archive_errors = Vec::new();
         let mut checked_archives = ArchiveChoices::new();
-        let archive_volume = if archive_folders.is_empty()
+        let archive_volume = if !has_selected_archives(archive_folders)
             && local_inventory
                 .as_ref()
                 .is_ok_and(|inventory| inventory.archive_candidates.is_empty())
@@ -2228,15 +2237,15 @@ impl SyncManager {
         cmd: AddMappingCommand,
         archive_folders: ArchiveChoices,
     ) -> Result<CommandAcceptance, ManagerError> {
-        let archive_folders = if archive_folders.is_empty() {
-            archive_folders
-        } else {
+        let archive_folders = if has_selected_archives(&archive_folders) {
             let preview = self.preflight_mapping_preview_with_archives(
                 &cmd,
                 Some(&cmd.id),
                 &archive_folders,
             )?;
             validate_archive_preview(preview)?
+        } else {
+            ArchiveChoices::new()
         };
         self.handle_add_mapping(cmd, false, archive_folders)
     }
@@ -2249,9 +2258,7 @@ impl SyncManager {
         cancellation: &ProcessControl,
         cache: &mut WizardInventoryCache,
     ) -> Result<PreparedFirstSync, ManagerError> {
-        let archives = if archives.is_empty() {
-            archives
-        } else {
+        let archives = if has_selected_archives(&archives) {
             let preview = self.preflight_mapping_preview_cached(
                 &cmd,
                 Some(&cmd.id),
@@ -2261,6 +2268,8 @@ impl SyncManager {
                 cache,
             )?;
             validate_archive_preview(preview)?
+        } else {
+            ArchiveChoices::new()
         };
         let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self.mapping_drive(&cmd, &control)?;
@@ -3425,7 +3434,7 @@ impl SyncManager {
             ));
         }
         if let Some(existing) = &existing_same
-            && (!existing.archive_folders.is_empty()
+            && (has_selected_archives(&existing.archive_folders)
                 || guard.archive_originals.contains_key(&cmd.id))
         {
             let journal = setup_archive_journal(&self.inner.state_dir, existing);
@@ -3768,7 +3777,7 @@ impl SyncManager {
             .store
             .get_mapping(&cmd.mapping_id)?
             .is_some_and(|mapping| {
-                !mapping.archive_folders.is_empty() && !mapping.scheduling_enabled
+                has_selected_archives(&mapping.archive_folders) && !mapping.scheduling_enabled
             })
         {
             return self.handle_start_initialize(cmd, false);
@@ -9712,6 +9721,27 @@ fn finalize_completed_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_staging_filter_requires_a_selected_archive() {
+        let mut choices = ArchiveChoices::from([(
+            "Finished".to_owned(),
+            ArchiveChoice::new(ArchiveChoiceOrigin::Declined),
+        )]);
+        assert_eq!(archive_staging_filter(&choices), None);
+        assert_eq!(archive_staging_filter(&ArchiveChoices::new()), None);
+
+        for origin in [
+            ArchiveChoiceOrigin::Suggested,
+            ArchiveChoiceOrigin::UserChosen,
+        ] {
+            choices.insert("Selected".to_owned(), ArchiveChoice::new(origin));
+            assert_eq!(
+                archive_staging_filter(&choices),
+                Some(format!("*{ARCHIVE_PARTIAL_SUFFIX}"))
+            );
+        }
+    }
 
     #[test]
     fn remote_endpoint_db_roundtrip() {
