@@ -112,9 +112,10 @@ them. Queued work and transfer size can add time. Watching pauses while your
 Mac sleeps or is offline.
 
 Choose the **Fallback schedule** in Mapping Detail. The default is five minutes.
-Shared drives and network volumes use that schedule. Detail shows change notices
-and recent check times. Overview and Detail show the estimated next check or
-retry. Activity shows the queue and why a change-triggered sync started.
+Shared drives and network volumes use that schedule. Overview and Detail show
+**Change noticed — syncing shortly** when a detected change is waiting to sync.
+Detail shows recent check times. Estimated next checks and retries use minute
+estimates. Activity shows the queue and why a change-triggered sync started.
 A fallback check can skip a full scan when both sides are unchanged. Detail
 and Activity show the skipped check and the last full check.
 

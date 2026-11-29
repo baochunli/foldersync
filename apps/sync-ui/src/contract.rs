@@ -25,6 +25,7 @@ pub(crate) const STOPPED_RUN_MESSAGE: &str =
     "Stopped. Nothing was lost — the next sync picks up where this one stopped.";
 
 pub(crate) const SYNC_ALL_NOW_LABEL: &str = "Sync all now";
+pub(crate) const CHANGE_NOTICED_LABEL: &str = "Change noticed — syncing shortly";
 
 /// Top-level route shown in the main window content area.
 #[derive(Debug, Clone, PartialEq, Eq)]

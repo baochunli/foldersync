@@ -6,8 +6,8 @@ use nsh_core::prelude::*;
 use sync_core::{Execution, Intent, Readiness, VolumeKind};
 
 use crate::contract::{
-    IconKind, MappingSnapshot, SYNC_ALL_NOW_LABEL, ScreenRoute, StatusLink, Tone, UiCommand,
-    UiSnapshot, VolumeSnapshot,
+    CHANGE_NOTICED_LABEL, IconKind, MappingSnapshot, SYNC_ALL_NOW_LABEL, ScreenRoute, StatusLink,
+    Tone, UiCommand, UiSnapshot, VolumeSnapshot,
 };
 use crate::screens::{AppController, welcome::welcome_view};
 use crate::theme::{
@@ -529,16 +529,27 @@ fn mapping_row(
                 && m.state.readiness() == Readiness::Ready
                 && m.state.execution == Execution::Idle
                 && m.state.intent == Intent::Enabled
-                && let Some(check) = m.next_check
             {
-                let clock = ctrl.schedule_clock;
-                col_status = col_status.child(dynamic(move || {
-                    text(check.label(clock.get(), true))
-                        .w_full()
-                        .text_size(px(S_SMALL))
-                        .text_color(p.muted)
-                        .into_element()
-                }));
+                if m.change_watch
+                    .as_ref()
+                    .is_some_and(|watch| watch.pending_at.is_some())
+                {
+                    col_status = col_status.child(
+                        text(CHANGE_NOTICED_LABEL)
+                            .w_full()
+                            .text_size(px(S_SMALL))
+                            .text_color(p.muted),
+                    );
+                } else if let Some(check) = m.next_check {
+                    let clock = ctrl.schedule_clock;
+                    col_status = col_status.child(dynamic(move || {
+                        text(check.label(clock.get(), true))
+                            .w_full()
+                            .text_size(px(S_SMALL))
+                            .text_color(p.muted)
+                            .into_element()
+                    }));
+                }
             }
         }
     }

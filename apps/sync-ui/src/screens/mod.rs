@@ -97,6 +97,8 @@ pub struct AppController {
     pub source: AppDataSource,
     owner: Owner,
     picker_open: Signal<bool>,
+    // The platform can keep a sheet open after its originating route is gone.
+    picker_answer_pending: Signal<bool>,
     navigation_revision: Signal<u64>,
 }
 
@@ -113,6 +115,7 @@ impl AppController {
             source: AppDataSource::Manager(manager),
             owner: Owner::current(),
             picker_open: signal(false),
+            picker_answer_pending: signal(false),
             navigation_revision: signal(0),
         }
     }
@@ -129,6 +132,7 @@ impl AppController {
             source: AppDataSource::Demo(demo),
             owner: Owner::current(),
             picker_open: signal(false),
+            picker_answer_pending: signal(false),
             navigation_revision: signal(0),
         }
     }
@@ -228,7 +232,11 @@ impl AppController {
     }
 
     pub(super) fn pick_path(&self, dialog: OpenDialog, picked: impl FnOnce(PathBuf) + 'static) {
-        if self.picker_open.get_untracked() {
+        // NSH dispatches this request to AppKit on the main thread. A second
+        // click can bring the window and its existing sheet forward.
+        #[cfg(target_os = "macos")]
+        nsh_core::element::desktop::main_window().focus();
+        if self.picker_open.get_untracked() || self.picker_answer_pending.get_untracked() {
             return;
         }
         self.picker_open.set(true);
@@ -240,8 +248,6 @@ impl AppController {
             spawn(async move {
                 // AppKit attaches sheets to the visible window even when the app is inactive.
                 // Process the focus request on the main thread before asking for the sheet.
-                #[cfg(target_os = "macos")]
-                nsh_core::element::desktop::main_window().focus();
                 let focused = run_on_main_thread(|| ()).await.is_ok();
                 let current = || {
                     ctrl.navigation_revision.get_untracked() == revision
@@ -250,8 +256,19 @@ impl AppController {
                                 .with_untracked(|snap| snap.wizard.step == step)
                         })
                 };
-                if focused && current() {
-                    match pick_paths(dialog).await {
+                let result = if focused && current() {
+                    ctrl.picker_answer_pending.set(true);
+                    let result = pick_paths(dialog).await;
+                    ctrl.picker_answer_pending.set(false);
+                    Some(result)
+                } else {
+                    None
+                };
+                if ctrl.navigation_revision.get_untracked() == revision {
+                    ctrl.picker_open.set(false);
+                }
+                if let Some(result) = result {
+                    match result {
                         Ok(Some(paths)) if current() => {
                             if let Some(path) = paths.into_iter().next() {
                                 picked(path);
@@ -263,7 +280,6 @@ impl AppController {
                         _ => {}
                     }
                 }
-                ctrl.picker_open.set(false);
             })
         });
     }
@@ -272,7 +288,7 @@ impl AppController {
     pub fn navigate(&self, route: ScreenRoute) {
         let previous = self.route.get_untracked();
         if route != previous {
-            self.navigation_revision.update(|revision| *revision += 1);
+            self.invalidate_picker_route();
             match previous {
                 ScreenRoute::AddMapping => self.send(UiCommand::WizardLeave),
                 ScreenRoute::MappingDetail(id) => {
@@ -290,10 +306,15 @@ impl AppController {
     /// Opens the Add-mapping wizard (resets to a fresh draft).
     pub fn open_wizard(&self) {
         if self.route.get_untracked() == ScreenRoute::AddMapping {
-            self.navigation_revision.update(|revision| *revision += 1);
+            self.invalidate_picker_route();
         }
         self.send(UiCommand::WizardReset);
         self.navigate(ScreenRoute::AddMapping);
+    }
+
+    fn invalidate_picker_route(&self) {
+        self.navigation_revision.update(|revision| *revision += 1);
+        self.picker_open.set(false);
     }
 
     /// Loads run-specific log and recovery copies and opens the Run Inspection view (§12, #9).
@@ -401,5 +422,173 @@ impl AppController {
                 nsh_core::element::desktop::quit();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "macos")]
+    use nsh_core::desktop::{DesktopCommand, WindowRequest};
+    use nsh_core::{Command, EventKind, EventPayload, ROOT_ID, element::Root};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Screen, start};
+
+    #[component]
+    fn PickerFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(Rc::new(DemoSource::default()));
+        let picker = ctrl.clone();
+        let navigator = ctrl.clone();
+        let picker_open = ctrl.picker_open;
+        let answer_pending = ctrl.picker_answer_pending;
+        let path = ctrl.snapshot;
+        view()
+            .child(dynamic(move || {
+                let refreshed = picker.snapshot.get().status_notice.is_some();
+                let picker = picker.clone();
+                nsh_base::button()
+                    .test_id("choose-folder")
+                    .on_press(move || {
+                        let ctrl = picker.clone();
+                        picker.pick_path(OpenDialog::folders(), move |path| {
+                            ctrl.send(UiCommand::WizardSetLocalPath(path.display().to_string()));
+                        });
+                    })
+                    .child(text(if refreshed {
+                        "Choose after refresh"
+                    } else {
+                        "Choose folder"
+                    }))
+                    .into_element()
+            }))
+            .child(
+                nsh_base::button()
+                    .test_id("refresh")
+                    .on_press(move || {
+                        let mut snap = ctrl.snapshot.get_untracked();
+                        snap.status_notice = Some("Updated snapshot".into());
+                        ctrl.apply_snapshot(snap);
+                    })
+                    .child(text("Refresh snapshot")),
+            )
+            .child(
+                nsh_base::button()
+                    .test_id("navigate")
+                    .on_press(move || {
+                        navigator.navigate(ScreenRoute::Accounts);
+                    })
+                    .child(text("Navigate away")),
+            )
+            .child(text(move || {
+                if picker_open.get() {
+                    "Route owns picker"
+                } else if answer_pending.get() {
+                    "Awaiting abandoned picker"
+                } else {
+                    "Picker available"
+                }
+            }))
+            .child(text(move || path.get().wizard.local_path))
+    }
+
+    #[test]
+    fn picker_second_click_refocuses_and_an_open_picker_survives_snapshot_rebuild() {
+        let mut config = EngineConfig::new(Root::of::<PickerFixture>());
+        config.environment.os = nsh_core::platform::Os::MacOs;
+        config.environment.file_requests = true;
+        // A raw headless host lets the test hold the actual FileRequest open.
+        let (engine, batches) = start(config).unwrap();
+        let mut screen = Screen::default();
+        let pump = |screen: &mut Screen, ready: &dyn Fn(&Screen) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !ready(screen) {
+                let batch = batches
+                    .recv_deadline(deadline)
+                    .expect("expected picker UI update");
+                screen.apply(&batch);
+            }
+        };
+        let press = |screen: &Screen, id: &str| {
+            engine.control().dispatch_event(
+                screen.id(id).unwrap(),
+                EventKind::Press,
+                EventPayload::None,
+            );
+        };
+        pump(&mut screen, &|s| s.matches("id:choose-folder").unwrap());
+        press(&screen, "id:choose-folder");
+        pump(&mut screen, &|s| s.file_requests().len() == 1);
+        let request_id = |screen: &Screen| {
+            screen
+                .commands()
+                .iter()
+                .rev()
+                .find_map(|(_, command)| match command {
+                    Command::FileRequest { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let request = request_id(&screen);
+
+        press(&screen, "id:refresh");
+        pump(&mut screen, &|s| {
+            s.texts().contains(&"Choose after refresh")
+        });
+        #[cfg(target_os = "macos")]
+        {
+            screen.clear_commands();
+            press(&screen, "id:choose-folder");
+            pump(&mut screen, &|s| {
+                s.commands().iter().any(|(id, command)| {
+                    *id == ROOT_ID
+                        && matches!(command, Command::Desktop(cmd)
+                    if matches!(cmd.as_ref(), DesktopCommand::Request(WindowRequest::Focus)))
+                })
+            });
+        }
+
+        let selected = "/Fixture/SelectedWhileOpen";
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            EventPayload::file_answer(request, vec![selected.into()]),
+        );
+        pump(&mut screen, &|s| s.texts().contains(&selected));
+        assert_eq!(screen.file_requests().len(), 1);
+
+        press(&screen, "id:choose-folder");
+        pump(&mut screen, &|s| s.file_requests().len() == 2);
+        let abandoned = request_id(&screen);
+        press(&screen, "id:navigate");
+        pump(&mut screen, &|s| {
+            s.texts().contains(&"Awaiting abandoned picker")
+        });
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            EventPayload::file_answer(abandoned, vec!["/Fixture/Stale".into()]),
+        );
+        pump(&mut screen, &|s| s.texts().contains(&"Picker available"));
+        assert!(screen.texts().contains(&selected));
+
+        press(&screen, "id:choose-folder");
+        pump(&mut screen, &|s| s.file_requests().len() == 3);
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            EventPayload::file_answer(request_id(&screen), Vec::new()),
+        );
+        pump(&mut screen, &|s| s.texts().contains(&"Picker available"));
+
+        press(&screen, "id:choose-folder");
+        pump(&mut screen, &|s| s.file_requests().len() == 4);
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            EventPayload::file_failed(request_id(&screen), "Test panel unavailable"),
+        );
+        pump(&mut screen, &|s| s.texts().contains(&"Picker available"));
+        assert!(screen.texts().contains(&selected));
     }
 }

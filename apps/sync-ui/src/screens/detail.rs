@@ -12,8 +12,8 @@ use nsh_core::{
 use sync_core::{DEFAULT_MAX_DELETE_PERCENT, MappingId, Readiness};
 
 use crate::contract::{
-    IconKind, MappingSnapshot, ScreenRoute, StatusLink, StatusModifier, UiCommand, UiSnapshot,
-    format_bytes,
+    CHANGE_NOTICED_LABEL, IconKind, MappingSnapshot, ScreenRoute, StatusLink, StatusModifier,
+    UiCommand, UiSnapshot, format_bytes,
 };
 use crate::screens::AppController;
 use crate::screens::wizard::{choose_folder, recovery_drive_row};
@@ -648,20 +648,10 @@ fn render_detail(
     };
     let watch_rows = if scheduling == "Automatic sync on" {
         m.change_watch.as_ref().map(|watch| {
-            let status = if let Some(due) = watch.pending_at {
-                let clock = ctrl.schedule_clock;
-                dynamic(move || {
-                    let remaining = (due - clock.get()).num_seconds().max(0);
-                    let label = if remaining == 0 {
-                        "Change noticed — waiting to sync".to_owned()
-                    } else {
-                        format!("Change noticed — syncing in {remaining} s")
-                    };
-                    text(label).text_color(p.fg).into_element()
-                })
-                .into_element()
+            let status = if watch.pending_at.is_some() {
+                CHANGE_NOTICED_LABEL
             } else {
-                text("Watching for changes").text_color(p.fg).into_element()
+                "Watching for changes"
             };
             let check_label = |at: Option<chrono::DateTime<chrono::Utc>>| {
                 at.map(|at| {
@@ -674,7 +664,10 @@ fn render_detail(
             view()
                 .flex_col()
                 .gap(px(KV_ROW_GAP))
-                .child(kv_row("Changes", status))
+                .child(kv_row(
+                    "Changes",
+                    text(status).text_color(p.fg).into_element(),
+                ))
                 .child(kv_row(
                     "Last check on this Mac",
                     text(check_label(watch.local_checked_at))
