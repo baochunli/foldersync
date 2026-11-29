@@ -2386,7 +2386,7 @@ impl SyncManager {
     /// preparation starts only when the mapping's first sync is started.
     pub fn add_mapping_with_archives(
         &self,
-        cmd: AddMappingCommand,
+        mut cmd: AddMappingCommand,
         archive_folders: ArchiveChoices,
     ) -> Result<CommandAcceptance, ManagerError> {
         let archive_folders = if has_selected_archives(&archive_folders) {
@@ -2399,13 +2399,16 @@ impl SyncManager {
         } else {
             ArchiveChoices::new()
         };
+        if archive_folders.is_empty() {
+            cmd.archived_originals_root = None;
+        }
         self.handle_add_mapping(cmd, false, archive_folders)
     }
 
     /// Reuse the wizard's fresh Start inventory when checking the exact archive selection.
     pub fn prepare_first_sync_mapping(
         &self,
-        cmd: AddMappingCommand,
+        mut cmd: AddMappingCommand,
         archives: ArchiveChoices,
         cancellation: &ProcessControl,
         cache: &mut WizardInventoryCache,
@@ -2423,6 +2426,9 @@ impl SyncManager {
         } else {
             ArchiveChoices::new()
         };
+        if archives.is_empty() {
+            cmd.archived_originals_root = None;
+        }
         let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self.mapping_drive(&cmd, &control)?;
         self.prepare_mapping(cmd, drive.as_ref())
@@ -3792,12 +3798,7 @@ impl SyncManager {
             &self.inner.state_dir,
             self.inner.finder_writer.dir(),
         )?;
-        let archived_originals_root = if is_draft || has_selected_archives(&archive_folders) {
-            cmd.archived_originals_root
-        } else {
-            None
-        };
-        if let Some(chosen) = archived_originals_root.as_deref() {
+        if let Some(chosen) = cmd.archived_originals_root.as_deref() {
             let volume = volume.check(&cmd.id, &cmd.local_binding)?;
             let holding = holding_folder(
                 &volume.mount_path,
@@ -3850,7 +3851,7 @@ impl SyncManager {
             active_generation_id: None,
             exclusions: configured_exclusions(effective_exclusions, &archive_folders),
             archive_folders,
-            archived_originals_root,
+            archived_originals_root: cmd.archived_originals_root,
             max_delete_percent: max_delete_percent.value(),
             last_run_id: None,
             last_run_outcome: None,
