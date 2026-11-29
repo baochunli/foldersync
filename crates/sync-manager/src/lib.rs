@@ -7,6 +7,7 @@ mod archive_setup;
 mod archive_transaction;
 mod archive_writer;
 pub mod clock;
+mod drive_changes;
 pub mod error;
 pub mod finder;
 pub mod init;

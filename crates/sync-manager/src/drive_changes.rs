@@ -1,0 +1,413 @@
+//! Bounded, read-only Google Drive change observations.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, de::DeserializeOwned};
+use sync_core::MappingId;
+use ureq::http::{HeaderValue, header};
+
+const GOOGLE_DRIVE: &str = "https://www.googleapis.com";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const MAX_PAGE_BYTES: u64 = 512 * 1024;
+const MAX_PAGES: usize = 12;
+const MAX_CURSOR_BYTES: usize = 4096;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+const POLL_BUDGET: Duration = Duration::from_secs(12);
+const CHANGE_FIELDS: &str = concat!(
+    "nextPageToken,newStartPageToken,",
+    "changes(changeType,driveId,fileId,removed,file(id,name,mimeType,parents,trashed,driveId,",
+    "shortcutDetails(targetId,targetMimeType)))"
+);
+
+// Wire diagnostics can contain credentials or page cursors. Keep raw protocol
+// logging compiled out even if RUST_LOG enables it.
+const _: () = assert!((log::STATIC_MAX_LEVEL as usize) <= (log::LevelFilter::Info as usize));
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FeedError {
+    Unavailable,
+    InvalidCursor,
+    Unauthorized,
+    RateLimited,
+    Unsupported,
+    Budget,
+}
+
+pub(crate) struct DriveFeed {
+    agent: ureq::Agent,
+    origin: String,
+}
+
+impl DriveFeed {
+    pub(crate) fn new() -> Self {
+        Self::with_origin(GOOGLE_DRIVE.to_owned(), true)
+    }
+
+    fn with_origin(origin: String, https_only: bool) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .https_only(https_only)
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .build()
+            .into();
+        Self { agent, origin }
+    }
+
+    #[cfg(test)]
+    fn for_test(origin: String) -> Self {
+        Self::with_origin(origin, false)
+    }
+
+    fn get<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        path: &str,
+        params: &[(&str, &str)],
+        is_changes_list: bool,
+    ) -> Result<T, FeedError> {
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| FeedError::Unavailable)?;
+        bearer.set_sensitive(true);
+        let mut response = self
+            .agent
+            .get(format!("{}{path}", self.origin))
+            .query_pairs(params.iter().copied())
+            .header(header::AUTHORIZATION, bearer)
+            .call()
+            .map_err(|_| FeedError::Unavailable)?;
+        match response.status().as_u16() {
+            200 => (),
+            401 => return Err(FeedError::Unauthorized),
+            403 | 429 => return Err(FeedError::RateLimited),
+            400 | 410 if is_changes_list => return Err(FeedError::InvalidCursor),
+            _ => return Err(FeedError::Unavailable),
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_PAGE_BYTES)
+            .read_to_vec()
+            .map_err(|_| FeedError::Unavailable)?;
+        serde_json::from_slice(&body).map_err(|_| FeedError::Unavailable)
+    }
+
+    pub(crate) fn verify_user_root(&self, token: &str, root_id: &str) -> Result<(), FeedError> {
+        if root_id.is_empty()
+            || !root_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(FeedError::Unsupported);
+        }
+        let root: DriveFile = self.get(
+            token,
+            &format!("/drive/v3/files/{root_id}"),
+            &[
+                ("supportsAllDrives", "true"),
+                ("fields", "id,mimeType,driveId,trashed"),
+            ],
+            false,
+        )?;
+        if root.id != root_id
+            || root.mime_type != FOLDER_MIME
+            || root.trashed != Some(false)
+            || root.drive_id.is_some()
+        {
+            return Err(FeedError::Unsupported);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(&self, token: &str) -> Result<String, FeedError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Start {
+            start_page_token: String,
+        }
+        let start: Start = self.get(
+            token,
+            "/drive/v3/changes/startPageToken",
+            &[("supportsAllDrives", "true"), ("fields", "startPageToken")],
+            false,
+        )?;
+        checked_cursor(start.start_page_token)
+    }
+
+    pub(crate) fn changes(&self, token: &str, start: &str) -> Result<ChangeBatch, FeedError> {
+        let mut cursor = checked_cursor(start.to_owned())?;
+        let mut seen = BTreeSet::from([cursor.clone()]);
+        let mut changes = Vec::new();
+        let began = Instant::now();
+        for _ in 0..MAX_PAGES {
+            if began.elapsed() >= POLL_BUDGET {
+                return Err(FeedError::Budget);
+            }
+            let page: Page = self.get(
+                token,
+                "/drive/v3/changes",
+                &[
+                    ("pageToken", &cursor),
+                    ("spaces", "drive"),
+                    ("includeRemoved", "true"),
+                    ("includeCorpusRemovals", "true"),
+                    ("restrictToMyDrive", "false"),
+                    ("supportsAllDrives", "true"),
+                    ("includeItemsFromAllDrives", "true"),
+                    ("pageSize", "100"),
+                    ("fields", CHANGE_FIELDS),
+                ],
+                true,
+            )?;
+            if page.changes.len() > 100 {
+                return Err(FeedError::Unavailable);
+            }
+            changes.extend(page.changes);
+            match (page.next_page_token, page.new_start_page_token) {
+                (None, Some(terminal)) => {
+                    return Ok(ChangeBatch {
+                        cursor: checked_cursor(terminal)?,
+                        changes,
+                    });
+                }
+                (Some(next), None) => {
+                    cursor = checked_cursor(next)?;
+                    if !seen.insert(cursor.clone()) {
+                        return Err(FeedError::Unavailable);
+                    }
+                }
+                _ => return Err(FeedError::Unavailable),
+            }
+        }
+        Err(FeedError::Budget)
+    }
+}
+
+fn checked_cursor(token: String) -> Result<String, FeedError> {
+    if token.is_empty() || token.len() > MAX_CURSOR_BYTES || token.chars().any(char::is_control) {
+        return Err(FeedError::Unavailable);
+    }
+    Ok(token)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    next_page_token: Option<String>,
+    new_start_page_token: Option<String>,
+    #[serde(default)]
+    changes: Vec<Change>,
+}
+
+pub(crate) struct ChangeBatch {
+    pub cursor: String,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Change {
+    change_type: Option<String>,
+    drive_id: Option<String>,
+    file_id: Option<String>,
+    #[serde(default)]
+    removed: bool,
+    file: Option<DriveFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFile {
+    id: String,
+    mime_type: String,
+    trashed: Option<bool>,
+    drive_id: Option<String>,
+    #[serde(default)]
+    parents: Vec<String>,
+}
+
+pub(crate) enum DirtyMappings {
+    All,
+    Known(BTreeSet<MappingId>),
+}
+
+/// IDs learned from verified folders. Unknown old membership can be a move
+/// out of a mapping. Only narrow a change when both ends are positively known.
+pub(crate) fn affected_mappings(
+    changes: &[Change],
+    folders: &BTreeMap<String, BTreeSet<MappingId>>,
+) -> DirtyMappings {
+    let mut affected = BTreeSet::new();
+    for change in changes {
+        if change.drive_id.is_some() || change.change_type.as_deref() == Some("drive") {
+            return DirtyMappings::All;
+        }
+        let Some(old) = change.file_id.as_ref().and_then(|id| folders.get(id)) else {
+            return DirtyMappings::All;
+        };
+        affected.extend(old.iter().cloned());
+        if change.removed {
+            // Removing a known ancestor affects every mapping under it.
+            continue;
+        }
+        let Some(file) = &change.file else {
+            return DirtyMappings::All;
+        };
+        if file.drive_id.is_some()
+            || file.mime_type != FOLDER_MIME
+            || change.file_id.as_deref() != Some(file.id.as_str())
+            || file.parents.len() != 1
+        {
+            return DirtyMappings::All;
+        }
+        let Some(new) = folders.get(&file.parents[0]) else {
+            return DirtyMappings::All;
+        };
+        affected.extend(new.iter().cloned());
+    }
+    DirtyMappings::Known(affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn server(responses: &[(u16, &str)]) -> (DriveFeed, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let responses: Vec<_> = responses
+            .iter()
+            .map(|(status, body)| (*status, body.to_string()))
+            .collect();
+        let worker = std::thread::spawn(move || {
+            responses
+                .into_iter()
+                .map(|(status, body)| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut request = String::new();
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        request.push_str(&line);
+                    }
+                    write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    request
+                })
+                .collect()
+        });
+        (DriveFeed::for_test(url), worker)
+    }
+
+    #[test]
+    fn drains_empty_intermediate_pages_and_requests_shared_my_drive_changes() {
+        let (feed, worker) = server(&[
+            (200, r#"{"changes":[],"nextPageToken":"next"}"#),
+            (
+                200,
+                r#"{"changes":[{"fileId":"moved","removed":true}],"newStartPageToken":"terminal"}"#,
+            ),
+        ]);
+        let batch = feed.changes("synthetic-bearer", "start").unwrap();
+        assert_eq!(batch.cursor, "terminal");
+        assert_eq!(batch.changes[0].file_id.as_deref(), Some("moved"));
+        assert!(batch.changes[0].removed);
+        let requests = worker.join().unwrap();
+        assert!(requests[0].contains("pageToken=start"));
+        assert!(requests[1].contains("pageToken=next"));
+        for option in [
+            "restrictToMyDrive=false",
+            "includeRemoved=true",
+            "spaces=drive",
+            "supportsAllDrives=true",
+        ] {
+            assert!(requests[0].contains(option), "{option}");
+        }
+    }
+
+    #[test]
+    fn partial_feed_error_and_invalid_cursor_are_distinct() {
+        let (feed, worker) =
+            server(&[(200, r#"{"nextPageToken":"next"}"#), (503, "secret-canary")]);
+        assert!(matches!(
+            feed.changes("fake", "old"),
+            Err(FeedError::Unavailable)
+        ));
+        worker.join().unwrap();
+        let (feed, worker) = server(&[(410, "secret-canary")]);
+        assert!(matches!(
+            feed.changes("fake", "old"),
+            Err(FeedError::InvalidCursor)
+        ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn repeated_cursor_or_missing_terminal_checkpoint_fails_closed() {
+        for body in [r#"{"nextPageToken":"old"}"#, r#"{"changes":[]}"#] {
+            let (feed, worker) = server(&[(200, body)]);
+            assert!(matches!(
+                feed.changes("fake", "old"),
+                Err(FeedError::Unavailable)
+            ));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn moves_mark_both_roots_and_unknown_old_membership_marks_the_account() {
+        let first = MappingId::new("first");
+        let second = MappingId::new("second");
+        let folders = BTreeMap::from([
+            ("folder".into(), BTreeSet::from([first.clone()])),
+            ("destination".into(), BTreeSet::from([second.clone()])),
+        ]);
+        let moved: Change = serde_json::from_str(
+            r#"{"changeType":"file","fileId":"folder","file":{"id":"folder","mimeType":"application/vnd.google-apps.folder","parents":["destination"]}}"#,
+        ).unwrap();
+        assert!(
+            matches!(affected_mappings(&[moved], &folders), DirtyMappings::Known(ids)
+            if ids == BTreeSet::from([first.clone(), second]))
+        );
+        let removed: Change =
+            serde_json::from_str(r#"{"fileId":"folder","removed":true}"#).unwrap();
+        assert!(
+            matches!(affected_mappings(&[removed], &folders), DirtyMappings::Known(ids)
+            if ids == BTreeSet::from([first]))
+        );
+        for body in [
+            r#"{"fileId":"unknown","removed":true}"#,
+            r#"{"fileId":"folder","file":{"id":"folder","mimeType":"application/vnd.google-apps.shortcut","parents":["destination"]}}"#,
+            r#"{"fileId":"folder","file":{"id":"folder","mimeType":"application/vnd.google-apps.folder","parents":["outside"],"trashed":true}}"#,
+        ] {
+            let change = serde_json::from_str(body).unwrap();
+            assert!(matches!(
+                affected_mappings(&[change], &folders),
+                DirtyMappings::All
+            ));
+        }
+    }
+
+    #[test]
+    fn workspace_root_is_ineligible() {
+        let (feed, worker) = server(&[(
+            200,
+            r#"{"id":"dir","mimeType":"application/vnd.google-apps.folder","driveId":"workspace","trashed":false}"#,
+        )]);
+        assert!(matches!(
+            feed.verify_user_root("fake", "dir"),
+            Err(FeedError::Unsupported)
+        ));
+        worker.join().unwrap();
+    }
+}

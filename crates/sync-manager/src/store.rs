@@ -14,12 +14,13 @@ use sync_core::{
 
 use crate::{
     archive_setup::{ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices},
+    drive_changes::DirtyMappings,
     error::ManagerError,
     platform::{ensure_private_dir, reject_symlinks_under_root, set_private_file_permissions},
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 struct Migration {
     version: i64,
@@ -189,6 +190,14 @@ WHERE EXISTS (
         sql: r#"
 ALTER TABLE runs ADD COLUMN first_sync_total_files INTEGER;
 ALTER TABLE runs ADD COLUMN files_already_present INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+    Migration {
+        version: 6,
+        name: "drive_change_frontier",
+        sql: r#"
+ALTER TABLE accounts ADD COLUMN drive_change_cursor TEXT;
+ALTER TABLE mappings ADD COLUMN drive_change_version INTEGER NOT NULL DEFAULT 0;
 "#,
     },
 ];
@@ -653,7 +662,8 @@ impl SqliteStateStore {
                     remote_root_folder_id = excluded.remote_root_folder_id,
                     config_path = excluded.config_path,
                     auth_status = excluded.auth_status,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    drive_change_cursor = NULL",
                 params![
                     account.id.as_str(),
                     account.display_name,
@@ -668,6 +678,85 @@ impl SqliteStateStore {
             )
             .map_err(|e| storage_err("Failed to persist account record", e))?;
         Ok(())
+    }
+
+    pub(crate) fn drive_change_cursor(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<String>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT drive_change_cursor FROM accounts WHERE id = ?1",
+                [account.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_err("Failed to read Drive change checkpoint", e))
+    }
+
+    pub(crate) fn drive_change_version(&self, mapping: &MappingId) -> Result<i64, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT drive_change_version FROM mappings WHERE id = ?1",
+                [mapping.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_err("Failed to read mapping change version", e))
+    }
+
+    /// Advance a complete account feed together with its sticky mapping marks.
+    /// Keeping the same cursor with `All` records a failed observation.
+    pub(crate) fn commit_drive_changes(
+        &mut self,
+        account: &AccountRecord,
+        previous: Option<&str>,
+        next: Option<&str>,
+        dirty: &DirtyMappings,
+    ) -> Result<bool, ManagerError> {
+        let failure = |e| storage_err("Failed to commit Drive change observation", e);
+        let tx = self.conn.transaction().map_err(failure)?;
+        let matched = tx
+            .execute(
+                "UPDATE accounts SET drive_change_cursor = ?2
+             WHERE id = ?1 AND drive_change_cursor IS ?3 AND auth_status = 'ready'
+               AND updated_at = ?4 AND remote_root_folder_id = ?5 AND remote_name = ?6",
+                params![
+                    account.id.as_str(),
+                    next,
+                    previous,
+                    account.updated_at,
+                    account.remote_root_folder_id,
+                    account.remote_name
+                ],
+            )
+            .map_err(failure)?;
+        if matched != 1 {
+            return Ok(false);
+        }
+        match dirty {
+            DirtyMappings::All => {
+                tx.execute(
+                    "UPDATE mappings SET drive_change_version = drive_change_version + 1
+                     WHERE account_id = ?1",
+                    [account.id.as_str()],
+                )
+                .map_err(failure)?;
+            }
+            DirtyMappings::Known(mappings) => {
+                let mut update = tx
+                    .prepare(
+                        "UPDATE mappings SET drive_change_version = drive_change_version + 1
+                     WHERE account_id = ?1 AND id = ?2",
+                    )
+                    .map_err(failure)?;
+                for mapping in mappings {
+                    update
+                        .execute(params![account.id.as_str(), mapping.as_str()])
+                        .map_err(failure)?;
+                }
+            }
+        }
+        tx.commit().map_err(failure)?;
+        Ok(true)
     }
 
     pub fn get_account(&self, id: &AccountId) -> Result<Option<AccountRecord>, ManagerError> {
@@ -1981,11 +2070,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn commit_run_terminal_rolls_back_atomically_on_constraint_error() {
+    fn store_with_mapping() -> (TempDir, SqliteStateStore, MappingRecord) {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("state.sqlite");
-        let mut store = SqliteStateStore::open(&db).unwrap();
+        let store = SqliteStateStore::open(&db).unwrap();
 
         let dev = DeviceRecord {
             id: DeviceId::new("dev-1"),
@@ -2040,6 +2128,69 @@ mod tests {
             updated_at: "2026-11-20T00:00:00Z".to_string(),
         };
         store.insert_mapping(&mapping).unwrap();
+
+        (tmp, store, mapping)
+    }
+
+    #[test]
+    fn drive_checkpoint_and_dirty_marks_commit_together_and_reopen() {
+        let (tmp, mut store, mapping) = store_with_mapping();
+        let account = store.get_account(&mapping.account_id).unwrap().unwrap();
+        let mut paused = mapping.clone();
+        paused.id = MappingId::new("paused");
+        paused.state.intent = Intent::Paused;
+        store.insert_mapping(&paused).unwrap();
+
+        assert!(
+            store
+                .commit_drive_changes(&account, None, Some("start"), &DirtyMappings::All)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .commit_drive_changes(&account, None, Some("stale"), &DirtyMappings::All)
+                .unwrap()
+        );
+        assert_eq!(store.drive_change_version(&paused.id).unwrap(), 1);
+        let known = DirtyMappings::Known([mapping.id.clone()].into());
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_dirty BEFORE UPDATE OF drive_change_version ON mappings
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .commit_drive_changes(&account, Some("start"), Some("next"), &known)
+                .is_err()
+        );
+        assert_eq!(
+            store.drive_change_cursor(&account.id).unwrap().as_deref(),
+            Some("start")
+        );
+        store.conn.execute_batch("DROP TRIGGER fail_dirty").unwrap();
+        assert!(
+            store
+                .commit_drive_changes(&account, Some("start"), Some("next"), &known)
+                .unwrap()
+        );
+        drop(store);
+
+        let store = SqliteStateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        assert_eq!(
+            store.drive_change_cursor(&account.id).unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(store.drive_change_version(&mapping.id).unwrap(), 2);
+        assert_eq!(store.drive_change_version(&paused.id).unwrap(), 1);
+        store.upsert_account(&account).unwrap();
+        assert!(store.drive_change_cursor(&account.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn commit_run_terminal_rolls_back_atomically_on_constraint_error() {
+        let (tmp, mut store, mapping) = store_with_mapping();
         let gen_rec = GenerationRecord {
             id: GenerationId::new("g1"),
             mapping_id: mapping.id.clone(),
