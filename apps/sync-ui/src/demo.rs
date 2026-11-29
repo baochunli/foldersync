@@ -3111,6 +3111,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
 
     let family_runs = vec![
         RunRecordSnapshot {
+            can_inspect: true,
             run_id: RunId::new("run-family-04"),
             started_label: "Today 14:30".to_owned(),
             duration_label: "1m 48s".to_owned(),
@@ -3120,6 +3121,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             changes_label: "14 down · 3 up · 2 conflicts".to_owned(),
         },
         RunRecordSnapshot {
+            can_inspect: true,
             run_id: RunId::new("run-family-03"),
             started_label: "Today 14:00".to_owned(),
             duration_label: "52s".to_owned(),
@@ -3129,6 +3131,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             changes_label: "No changes".to_owned(),
         },
         RunRecordSnapshot {
+            can_inspect: true,
             run_id: RunId::new("run-family-02"),
             started_label: "Today 13:30".to_owned(),
             duration_label: "2m 05s".to_owned(),
@@ -3138,6 +3141,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             changes_label: "None · retried at 13:40".to_owned(),
         },
         RunRecordSnapshot {
+            can_inspect: true,
             run_id: RunId::new("run-family-01"),
             started_label: "Today 13:00".to_owned(),
             duration_label: "49s".to_owned(),
@@ -3150,6 +3154,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
 
     let teaching_runs = vec![
         RunRecordSnapshot {
+            can_inspect: true,
             run_id: RunId::new("run-teaching-interrupted"),
             started_label: "Today 09:14".to_owned(),
             duration_label: "0m 19s".to_owned(),
@@ -3159,6 +3164,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             changes_label: "3 recovery copies kept".to_owned(),
         },
         RunRecordSnapshot {
+            can_inspect: true,
             run_id: RunId::new("run-teaching-01"),
             started_label: "Today 08:02".to_owned(),
             duration_label: "41s".to_owned(),
@@ -3883,6 +3889,7 @@ fn make_mapping(
         volume_name: volume_name.to_owned(),
         state,
         last_run,
+        last_engine_run_id: recent_runs.first().map(|run| run.run_id.clone()),
         last_completed_label: last_completed_label.to_owned(),
         modifier,
         unreviewed_conflicts: None,

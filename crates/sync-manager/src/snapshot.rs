@@ -231,6 +231,10 @@ pub enum ManagerEvent {
         outcome: String,
         timestamp: String,
     },
+    RunSkipped {
+        check: crate::store::SkippedCheck,
+        mapping_name: String,
+    },
     NameRenamesRecorded {
         mapping_id: MappingId,
     },

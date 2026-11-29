@@ -147,6 +147,7 @@ pub(super) fn queue(
         .job_queue
         .retain(|queued| queued.mapping_id != mapping.id);
     guard.job_queue.push_front(QueuedJob {
+        ticket: Uuid::new_v4(),
         automatic: false,
         mapping_id: mapping.id.clone(),
         kind: QueuedJobKind::FilterChange(job),
@@ -381,7 +382,7 @@ impl Migration<'_> {
         drive: Option<&LockedDrive<'_>>,
     ) -> Result<(), ManagerError> {
         let id = prepared.run.id.clone();
-        execute_prepared_job(self.inner, prepared, drive);
+        execute_prepared_job(self.inner, prepared, drive, false);
         self.check_cancelled()?;
         let guard = self.inner.state.lock().unwrap();
         let run = guard

@@ -96,7 +96,7 @@ fn migrations_from_empty_db_create_all_section6_tables_and_reject_downgrade() {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        (1..=8).collect::<Vec<_>>()
+        (1..=11).collect::<Vec<_>>()
     );
 
     let mut tables = store.table_names().unwrap();

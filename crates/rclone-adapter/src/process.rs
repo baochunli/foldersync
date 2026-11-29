@@ -379,6 +379,22 @@ impl ProcessControl {
         }
     }
 
+    /// Cap an operation without extending the parent's deadline.
+    pub fn with_timeout_cap(&self, timeout: Duration) -> Self {
+        let cap = Instant::now() + timeout;
+        Self {
+            canceled: self.canceled.clone(),
+            deadline: Some(self.deadline.map_or(cap, |deadline| deadline.min(cap))),
+        }
+    }
+
+    pub fn remaining(&self) -> Result<Option<Duration>, ProcessError> {
+        self.check()?;
+        Ok(self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now())))
+    }
+
     pub fn cancel(&self) {
         self.canceled.store(true, Ordering::SeqCst);
     }

@@ -98,11 +98,11 @@ class QualificationHarnessTests(unittest.TestCase):
             self.assertIn(".config/rclone", p2.stderr)
 
     def test_drive_harness_dry_run_validates_cleanly_without_touching_drive(self) -> None:
-        script = Path(__file__).resolve().parent / "run_drive_qualification.py"
+        script = Path(__file__).resolve().parent / "run-drive.sh"
         with tempfile.TemporaryDirectory() as tmp:
             p = subprocess.run(
                 [
-                    sys.executable,
+                    "bash",
                     str(script),
                     "--remote",
                     "qualdrive",
@@ -126,6 +126,9 @@ class QualificationHarnessTests(unittest.TestCase):
             self.assertIn("drive_preflight_account_and_folder_ids", plan["scenarios"])
             self.assertIn("drive_three_client_same_file_edit_conflict", plan["scenarios"])
             self.assertIn("drive_two_account_ownership_and_recovery_move", plan["scenarios"])
+            skip_plan = " ".join(plan["owner_skip_unchanged_plan"])
+            for expected in ("skipped_unchanged", "RCLONE_TEST", "bearer expiry", "different volume UUID", "24-hour"):
+                self.assertIn(expected, skip_plan)
             self.assertNotIn("drive_bisync_listing_timing", plan["scenarios"])
             self.assertFalse((Path(tmp) / "state").exists())
 
