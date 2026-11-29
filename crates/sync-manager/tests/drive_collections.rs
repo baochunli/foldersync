@@ -1,6 +1,6 @@
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -13,9 +13,9 @@ use std::{
 
 use chrono::TimeDelta;
 use rclone_adapter::{
-    AccountConfigLock, ExitStatusInfo, FakeProcessRunner, FakeRunScript, OutputLine,
-    PasswordCommand, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, StreamKind, pinned_binary_path,
+    ExitStatusInfo, FakeProcessRunner, FakeRunScript, OutputLine, PasswordCommand, ProcessError,
+    ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle, SpawnOptions, StreamKind,
+    pinned_binary_path,
 };
 use sync_core::{AccountId, CloudCollection, MappingId, Readiness, RunOutcome};
 use sync_manager::{
@@ -686,7 +686,7 @@ fn first_resume_drive_check_preserves_endpoint_and_authentication_failures() {
 }
 
 #[test]
-fn scheduled_drive_run_retries_after_account_lock_contention() {
+fn scheduled_drive_run_retries_after_external_account_lock_contention() {
     let Some(fx) = Fixture::new(true) else { return };
     fs::create_dir(fx.root().join("local")).unwrap();
     fs::write(fx.root().join("local/note"), b"from local").unwrap();
@@ -694,7 +694,9 @@ fn scheduled_drive_run_retries_after_account_lock_contention() {
 
     let poll_at = fx.manager.snapshot().mappings[0].next_poll_at.unwrap();
     let events = fx.manager.subscribe_events(64);
-    let lock = AccountConfigLock::acquire(&fx.state.join("accounts/drive/config.lock")).unwrap();
+    // Bypass the adapter's process mutex to exercise an external flock.
+    let lock = fs::File::open(fx.state.join("accounts/drive/config.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     fx.clock.set(poll_at);
     assert_eq!(wait_for_run_outcome(&events), "retryable");
 
@@ -702,6 +704,10 @@ fn scheduled_drive_run_retries_after_account_lock_contention() {
     let mapping = &snapshot.mappings[0];
     assert_eq!(mapping.readiness, Readiness::Ready);
     assert_eq!(mapping.last_run_outcome, Some(RunOutcome::RetryableFailure));
+    assert_eq!(
+        mapping.last_run_summary.as_deref(),
+        Some("Another process is using this account.")
+    );
     assert_eq!(mapping.next_poll_at, None);
     let retry_at = mapping.retry_at.unwrap();
     assert!((30..=36).contains(&(retry_at - poll_at).num_seconds()));

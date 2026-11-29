@@ -56,6 +56,7 @@ pub type ArchiveChoices = BTreeMap<String, ArchiveChoice>;
 /// One suggested folder and the exact inventory fingerprint its dismissal refers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveSuggestion {
+    pub required_bytes: u64,
     pub candidate: ArchiveCandidate,
     pub fingerprint: String,
 }
@@ -151,6 +152,9 @@ pub(crate) fn list_archive_suggestions(
         {
             result.push(ArchiveSuggestion {
                 candidate,
+                required_bytes: crate::archive_space_required(
+                    crate::archive_writer::estimated_zip_size(&inputs.files),
+                ),
                 fingerprint: archive_input_fingerprint(&inputs.files, bytes),
             });
         }

@@ -15,10 +15,10 @@ use std::{
 };
 
 use rclone_adapter::{
-    AccountConfigLock, AuthUrlCallback, ConfigError, ControlledProcessRunner, DriveAuthError,
-    DriveAuthRequest, DriveRemoteConfigSpec, DuplicateDirFinding, EngineIdentity, ImportRemoteSpec,
-    LsJsonEntry, LsJsonError, LsJsonRequest, PasswordCommand, ProcessControl, ProcessRunner,
-    RealProcessRunner, ResolvedRemotePath, check_config_recovery_state,
+    AccountConfigLock, AccountLockAttempt, AuthUrlCallback, ConfigError, ControlledProcessRunner,
+    DriveAuthError, DriveAuthRequest, DriveRemoteConfigSpec, DuplicateDirFinding, EngineIdentity,
+    ImportRemoteSpec, LsJsonEntry, LsJsonError, LsJsonRequest, PasswordCommand, ProcessControl,
+    ProcessRunner, RealProcessRunner, ResolvedRemotePath, check_config_recovery_state,
     cleanup_account_setup_temp_files, create_drive_remote_config_locked, find_duplicate_dir_names,
     import_single_remote_into_encrypted_config_locked, is_global_default_rclone_config,
     list_dirs_with_runner, pinned_binary_path, qualify_binary, qualify_pinned_binary,
@@ -452,10 +452,24 @@ pub enum DriveAuthorization {
 }
 
 pub(crate) struct LockedDrive<'a> {
-    _lock: AccountConfigLock,
+    lock: DriveLock<'a>,
     pub account: AccountRecord,
     pub request: LsJsonRequest,
     pub runner: ControlledProcessRunner<'a>,
+}
+
+enum DriveLock<'a> {
+    Owned(AccountConfigLock),
+    Borrowed(&'a AccountConfigLock),
+}
+
+impl DriveLock<'_> {
+    fn get(&self) -> &AccountConfigLock {
+        match self {
+            Self::Owned(lock) => lock,
+            Self::Borrowed(lock) => lock,
+        }
+    }
 }
 
 pub(crate) const DRIVE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -466,7 +480,7 @@ impl LockedDrive<'_> {
     ) -> Result<rclone_adapter::DriveAccessToken, rclone_adapter::AccessTokenUnavailable> {
         rclone_adapter::read_drive_access_token_after_listing(
             &self.request,
-            &self._lock,
+            self.lock.get(),
             &self.account.remote_root_folder_id,
             self.runner.control,
         )
@@ -804,9 +818,12 @@ impl AccountService {
             Some(path) => qualify_binary(path).map(Some),
             None => qualify_pinned_binary(),
         }
-        .map_err(|err| AccountError::Engine {
-            cause: err.to_string(),
-            next_step: "Verify the installed FolderSync rclone executable.".to_string(),
+        .map_err(|err| match ManagerError::from(err) {
+            ManagerError::Qualification(err) => AccountError::Engine {
+                cause: err.to_string(),
+                next_step: "Verify the installed FolderSync rclone executable.".to_string(),
+            },
+            plain => plain.into(),
         })?
         .ok_or_else(|| AccountError::Engine {
             cause: "Pinned rclone binary is not installed.".to_string(),
@@ -877,14 +894,29 @@ impl AccountService {
         &self,
         id: &AccountId,
     ) -> Result<AccountConfigLock, AccountError> {
-        let path = self.account_lock_path(id)?;
-        AccountConfigLock::try_acquire(&path)?.ok_or_else(|| {
+        self.try_queued_account_lock(id)?.ok_or_else(|| {
             ManagerError::AccountBusy {
                 cause: "Another operation is using this account.".to_owned(),
                 next_step: "Try again when the account operation finishes.".to_owned(),
             }
             .into()
         })
+    }
+
+    pub(crate) fn try_queued_account_lock(
+        &self,
+        id: &AccountId,
+    ) -> Result<Option<AccountConfigLock>, AccountError> {
+        let path = self.account_lock_path(id)?;
+        match AccountConfigLock::try_acquire_with_owner(&path)? {
+            AccountLockAttempt::Acquired(lock) => Ok(Some(lock)),
+            AccountLockAttempt::InProcess => Ok(None),
+            AccountLockAttempt::External => Err(ManagerError::AccountBusy {
+                cause: "Another process is using this account.".into(),
+                next_step: "Wait for the other process to finish, then try again.".into(),
+            }
+            .into()),
+        }
     }
 
     /// Builds the validated non-secret `--password-command`
@@ -1685,6 +1717,34 @@ impl AccountService {
         let store = self.open_store()?;
         self.load_account_for_op(&store, id)?;
         let lock = self.try_account_lock(id)?;
+        self.locked_drive_with_lock(id, control, lock)
+    }
+
+    pub(crate) fn locked_drive_with_lock<'a>(
+        &'a self,
+        id: &AccountId,
+        control: &'a ProcessControl,
+        lock: AccountConfigLock,
+    ) -> Result<LockedDrive<'a>, AccountError> {
+        self.build_locked_drive(id, control, DriveLock::Owned(lock))
+    }
+
+    pub(crate) fn locked_drive_while_held<'a>(
+        &'a self,
+        id: &AccountId,
+        control: &'a ProcessControl,
+        lock: &'a AccountConfigLock,
+    ) -> Result<LockedDrive<'a>, AccountError> {
+        self.build_locked_drive(id, control, DriveLock::Borrowed(lock))
+    }
+
+    fn build_locked_drive<'a>(
+        &'a self,
+        id: &AccountId,
+        control: &'a ProcessControl,
+        lock: DriveLock<'a>,
+    ) -> Result<LockedDrive<'a>, AccountError> {
+        let store = self.open_store()?;
         let account = self.load_account_for_op(&store, id)?;
         if account.kind != "drive" || account.remote_root_folder_id.is_empty() {
             return Err(AccountError::InvalidInput {
@@ -1717,7 +1777,7 @@ impl AccountService {
             Some(self.password_command_for_key(&cred_key)?),
         )?;
         Ok(LockedDrive {
-            _lock: lock,
+            lock,
             account,
             request,
             runner: ControlledProcessRunner {

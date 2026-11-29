@@ -1265,6 +1265,12 @@ fn render_archive_suggestions(
                 archive_file_summary(item.file_count, item.bytes),
                 archive_time_saved(item.estimated_seconds_saved)
             );
+            let out_of_space = snap
+                .volumes
+                .iter()
+                .find(|volume| volume.identity == mapping.volume_id)
+                .and_then(|volume| volume.free_bytes)
+                .is_some_and(|free| suggestion.required_bytes > free);
             let archive = ctrl.clone();
             let archive_id = id.clone();
             let archive_folder = item.name.clone();
@@ -1280,7 +1286,10 @@ fn render_archive_suggestions(
                             .flex_col()
                             .min_w(px(0.0))
                             .child(text(item.name.clone()))
-                            .child(text(details).text_size(px(S_SMALL)).text_color(p.muted)),
+                            .child(text(details).text_size(px(S_SMALL)).text_color(p.muted))
+                            .when(out_of_space, |row| {
+                                row.child(text("Not enough space").text_color(p.err))
+                            }),
                     )
                     .child(
                         view()
@@ -1339,6 +1348,10 @@ fn render_archive_review(
     if let Some(message) = &view_model.message {
         sheet = sheet.child(text(message.clone()).text_color(p.muted));
     }
+    let shortage = view_model
+        .review
+        .as_ref()
+        .and_then(|review| review.space.shortage());
     if let Some(review) = &view_model.review {
         let item = &review.candidate;
         let last_change = chrono::DateTime::from_timestamp(item.last_changed_unix_secs, 0)
@@ -1352,6 +1365,13 @@ fn render_archive_review(
             );
         sheet = sheet
             .child(text(archive_file_summary(item.file_count, item.bytes)))
+            .child(text(format!(
+                "Needs about {} free · {} free on {}",
+                crate::contract::format_bytes(review.space.required_bytes),
+                crate::contract::format_bytes(review.space.free_bytes),
+                review.space.volume_name,
+            )))
+            .when_some(shortage.clone(), |sheet, reason| sheet.child(text(reason).text_color(p.err)))
             .child(kv_row("Newest change", text(last_change).into_element()))
             .child(kv_row("Estimated time saved", text(archive_time_saved(item.estimated_seconds_saved)).into_element()))
             .child(text("Originals move to Archived Originals"))
@@ -1414,7 +1434,10 @@ fn render_archive_review(
                     "Archive",
                     BtnKind::Primary,
                     false,
-                    !can_archive || view_model.checking || view_model.review.is_none(),
+                    !can_archive
+                        || view_model.checking
+                        || view_model.review.is_none()
+                        || shortage.is_some(),
                     None,
                     None,
                     move || start.send(UiCommand::StartArchive(id.clone())),
@@ -1673,6 +1696,57 @@ mod tests {
                 .enabled("id:archive-review-Finished research")
                 .is_err()
         );
+    }
+
+    #[component]
+    fn LowArchiveSpaceFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        render_archive_review(
+            &ctrl,
+            &crate::contract::ArchiveSuggestions {
+                mapping_id: MappingId::new("documents"),
+                checking: false,
+                suggestions: Vec::new(),
+                message: None,
+                eligible: Vec::new(),
+                reviewing: Some("Finished".into()),
+                review: Some(crate::contract::ArchiveReviewDetails {
+                    candidate: sync_core::archive::archive_candidate(
+                        "Finished".into(),
+                        20,
+                        40_000_000_000,
+                        0,
+                        0,
+                    ),
+                    holding_path: "/Fixture/Archived Originals/Finished".into(),
+                    name_repair_count: 0,
+                    space: sync_manager::ArchiveSpace {
+                        required_bytes: 41_000_000_000,
+                        free_bytes: 12_000_000_000,
+                        volume_name: "Backup".into(),
+                    },
+                }),
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn archive_review_disables_confirmation_when_the_zip_will_not_fit() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<LowArchiveSpaceFixture>())).unwrap();
+        app.first_render().unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"Needs about 41.0 GB free · 12.0 GB free on Backup")
+        );
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"Not enough space on Backup: needs about 41.0 GB, 12.0 GB free.")
+        );
+        assert!(!app.screen().enabled("id:archive-review-confirm").unwrap());
     }
 
     #[component]

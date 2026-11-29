@@ -133,6 +133,8 @@ choose any eligible top-level folder, including one that is too recent or too
 small to be suggested. Review the file count, size, newest change, time saved,
 and **Archived Originals** location. **Change…** lets you choose another
 location on the same disk.
+Review compares the space the ZIP needs with the free space on the sync disk
+and blocks archiving if it won’t fit.
 
 When you choose **Archive**, FolderSync applies eligible name repairs during
 the sync before it creates and verifies the ZIP. It keeps the Mac originals in
@@ -172,7 +174,8 @@ move or delete in Finder. Open a ZIP to retrieve an included file.
   folder is checked and why watching is unavailable. A skipped check stays
   in diagnostic history. Activity and **Last run** show sync runs.
 - Choose **Sync now** for one ready mapping or **Sync all now** in the menu
-  bar or Overview to run every ready mapping.
+  bar or Overview to queue every ready mapping. Overview shows **Queued**
+  for folders waiting their turn and tells you when FolderSync is checking them.
 - Use **Stop** to end the current run. Choose **Force stop** if you need it
   to end sooner. Mapping Detail shows **Stopped** and the next scheduled time
   when one is available. Edits on this Mac or in Drive wait until the mapping

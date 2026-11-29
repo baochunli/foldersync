@@ -239,8 +239,12 @@ fn space_shortage_and_invalid_holding_volume_fail_before_writing() {
             panic!("archive build must wait for sufficient space")
         })
         .unwrap_err();
-    assert!(err.cause().contains("bytes available"));
-    assert!(err.cause().contains("estimated ZIP bytes"));
+    assert!(
+        err.cause()
+            .starts_with("Not enough space on the sync disk: needs about ")
+    );
+    assert!(err.cause().contains(" TB, "));
+    assert!(err.cause().ends_with(" free."));
     let holding = holding_folder(&f.root, None, "collection").unwrap();
     assert!(check_archive_paths(&f.root, &holding, "old").is_err());
     let root = Identity {

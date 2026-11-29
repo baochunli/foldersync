@@ -18,9 +18,10 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rclone_adapter::{
-    AuthUrlCallback, BackupDir2, InitPreference, LogEvent, LsJsonRequest, Outcome, OutputLimits,
-    OutputLine, Path2, ProcessControl, RealProcessRunner, RunMode, SpawnOptions, StreamKind,
-    classify_run_outcome, parse_log_line, request::MAX_BANDWIDTH_LIMIT_MIB_S,
+    AccountConfigLock, AuthUrlCallback, BackupDir2, InitPreference, LogEvent, LsJsonRequest,
+    Outcome, OutputLimits, OutputLine, Path2, ProcessControl, RealProcessRunner, RunMode,
+    SpawnOptions, StreamKind, classify_run_outcome, parse_log_line,
+    request::MAX_BANDWIDTH_LIMIT_MIB_S,
 };
 use serde::{Deserialize, Serialize};
 use sync_core::{
@@ -274,6 +275,7 @@ pub struct PreflightPreview {
     pub archive_errors: Vec<String>,
     pub checked_archives: ArchiveChoices,
     pub archive_holding_folder: Option<PathBuf>,
+    pub archive_required_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1709,6 +1711,7 @@ impl SyncManager {
             sequence: 0,
             generated_at: config.clock.now_rfc3339(),
             active_job_mapping_id: None,
+            checking_folders: false,
             queue_order: Vec::new(),
             scheduling_paused,
             bandwidth_limit_mib_s,
@@ -2179,6 +2182,7 @@ impl SyncManager {
                 None
             }
         };
+        let mut archive_zip_bytes = 0_u64;
         let pending: Vec<_> = archive_folders
             .iter()
             .filter(|(folder, choice)| {
@@ -2241,9 +2245,11 @@ impl SyncManager {
                                 choice,
                                 self.inner.clock.now_utc().timestamp(),
                             )
+                            .map(|fingerprint| (fingerprint, estimated_zip_size(&inputs.files)))
                         });
                         match checked {
-                            Ok(fingerprint) => {
+                            Ok((fingerprint, estimate)) => {
+                                archive_zip_bytes = archive_zip_bytes.saturating_add(estimate);
                                 checked_archives.insert(
                                     folder.clone(),
                                     ArchiveChoice {
@@ -2275,6 +2281,11 @@ impl SyncManager {
             archive_errors,
             checked_archives,
             archive_holding_folder,
+            archive_required_bytes: if archive_zip_bytes == 0 {
+                0
+            } else {
+                crate::archive_space_required(archive_zip_bytes)
+            },
         })
     }
 
@@ -4490,7 +4501,7 @@ impl SyncManager {
         let preflight = run_init_preflight_unlocked(
             &self.inner,
             &mapping_snap,
-            &account,
+            (&account, None),
             &all_mappings,
             gen_num,
             cmd.expected_direction,
@@ -4583,7 +4594,7 @@ impl SyncManager {
             ));
         }
         let _priority = ManualSyncPriority::acquire(&self.inner);
-        let mut checked = read_mapping_check(&self.inner, &mapping_id)?;
+        let mut checked = read_mapping_check(&self.inner, &mapping_id, true)?;
         let mut guard = self.inner.state.lock().unwrap();
         if guard.storage_blocked_mappings.contains(&mapping_id) {
             return Err(ManagerError::Storage {
@@ -4752,17 +4763,6 @@ impl SyncManager {
     }
 
     fn handle_sync_ready_mappings(&self) -> Result<CommandAcceptance, ManagerError> {
-        let _priority = ManualSyncPriority::acquire(&self.inner);
-        let candidates = mapping_check_inputs(&self.inner, true)?;
-        let checks = candidates
-            .into_iter()
-            .filter(|(m, _)| {
-                m.state.readiness() == Readiness::Ready
-                    && m.state.execution == Execution::Idle
-                    && m.state.intent == Intent::Enabled
-            })
-            .map(|(m, g)| check_mapping_volume(&self.inner, m, g, true))
-            .collect::<Vec<_>>();
         let mut guard = self.inner.state.lock().unwrap();
         if let Some(blocking) =
             find_blocking_global_orphan(&guard.store, self.inner.process_inspector.as_ref())?
@@ -4783,14 +4783,7 @@ impl SyncManager {
         let mut queued_ids = Vec::new();
         let now = self.inner.clock.now_rfc3339();
 
-        for checked in checks {
-            let Some(mut mapping) = guard.store.get_mapping(&checked.mapping.id)? else {
-                continue;
-            };
-            if !same_volume_inputs(&checked.mapping, &mapping) {
-                continue;
-            }
-            apply_checked_volume(&self.inner, &mut guard, &mut mapping, &checked)?;
+        for mut mapping in guard.store.list_mappings()? {
             if guard.storage_blocked_mappings.contains(&mapping.id)
                 || guard.filter_change_running(&mapping.id)
                 || filter_change::hold(&guard.store, &mapping.id)?.is_some()
@@ -4803,10 +4796,12 @@ impl SyncManager {
             let Some(gen_id) = mapping.active_generation_id.clone() else {
                 continue;
             };
-            if let Some(Err((event, err))) = checked.endpoints {
-                record_preflight_check_failure(&self.inner, &mut guard, &mut mapping, event, &err)?;
-                continue;
-            }
+            let kind = filter_change::resume_archive_kind(&self.inner.state_dir, &mapping.id)?
+                .unwrap_or(QueuedJobKind::Prepared {
+                    generation_id: gen_id,
+                    mode: RunMode::Normal,
+                    first_sync: None,
+                });
             let transition = apply_user_action(mapping.state, UserAction::RunNow);
             if transition.effect != TransitionEffect::ScheduleRun {
                 continue;
@@ -4819,20 +4814,16 @@ impl SyncManager {
                 automatic: false,
                 change_cause: None,
                 mapping_id: mapping.id.clone(),
-                kind: filter_change::resume_archive_kind(&self.inner.state_dir, &mapping.id)?
-                    .unwrap_or(QueuedJobKind::Prepared {
-                        generation_id: gen_id,
-                        mode: RunMode::Normal,
-                        first_sync: None,
-                    }),
+                kind,
             });
             queued_ids.push(mapping.id);
-        }
-
-        let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
-        if !queued_ids.is_empty() {
             self.inner.worker_cv.notify_all();
         }
+
+        if !queued_ids.is_empty() {
+            cancel_live_poll(&guard);
+        }
+        let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
         Ok(CommandAcceptance {
             outcome: CommandOutcome::ReadyMappingsQueued {
                 mapping_ids: queued_ids,
@@ -4955,7 +4946,7 @@ impl SyncManager {
     }
 
     fn handle_check_again(&self, mapping_id: MappingId) -> Result<CommandAcceptance, ManagerError> {
-        let mut checked = read_mapping_check(&self.inner, &mapping_id)?;
+        let mut checked = read_mapping_check(&self.inner, &mapping_id, false)?;
         let mut guard = self.inner.state.lock().unwrap();
         let mut mapping = reload_checked_mapping(&guard, &checked.mapping)?;
         if apply_checked_volume(&self.inner, &mut guard, &mut mapping, &checked)? {
@@ -5025,7 +5016,7 @@ impl SyncManager {
         mapping_id: MappingId,
         resume_and_run: bool,
     ) -> Result<CommandAcceptance, ManagerError> {
-        let mut checked = read_mapping_check(&self.inner, &mapping_id)?;
+        let mut checked = read_mapping_check(&self.inner, &mapping_id, false)?;
         let mut guard = self.inner.state.lock().unwrap();
         if guard
             .store
@@ -5691,7 +5682,7 @@ impl SyncManager {
         &self,
         mapping_id: MappingId,
     ) -> Result<CommandAcceptance, ManagerError> {
-        let checked = read_mapping_check(&self.inner, &mapping_id)?;
+        let checked = read_mapping_check(&self.inner, &mapping_id, false)?;
         let guard = self.inner.state.lock().unwrap();
         let mapping = reload_checked_mapping(&guard, &checked.mapping)?;
         let raw_cases = guard.store.list_open_recovery_cases(&mapping.id)?;
@@ -5917,6 +5908,7 @@ fn mapping_check_inputs(
 fn read_mapping_check(
     inner: &ManagerInner,
     id: &MappingId,
+    defer_busy_drive: bool,
 ) -> Result<MappingVolumeCheck, ManagerError> {
     let (mapping, generation) = {
         let guard = inner.state.lock().unwrap();
@@ -5924,7 +5916,13 @@ fn read_mapping_check(
         let generation = active_generation(&guard.store, &mapping)?;
         (mapping, generation)
     };
-    Ok(check_mapping_volume(inner, mapping, generation, true))
+    Ok(check_mapping_volume(
+        inner,
+        mapping,
+        generation,
+        true,
+        defer_busy_drive,
+    ))
 }
 
 fn lookup_mapping(store: &SqliteStateStore, id: &MappingId) -> Result<MappingRecord, ManagerError> {
@@ -5967,6 +5965,7 @@ fn check_mapping_volume(
     mapping: MappingRecord,
     generation: Option<GenerationRecord>,
     verify_all: bool,
+    defer_busy_drive: bool,
 ) -> MappingVolumeCheck {
     let observation = observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding);
     let endpoints = generation
@@ -5976,10 +5975,21 @@ fn check_mapping_volume(
             verify_endpoints_for_generation(inner, &mapping, generation, &observation)?;
             if mapping.remote_endpoint_kind == "drive_remote" {
                 let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-                let drive = inner
-                    .accounts
-                    .locked_drive(&mapping.account_id, &control)
-                    .map_err(drive_endpoint_error)?;
+                let drive = if defer_busy_drive {
+                    let Some(lock) = inner
+                        .accounts
+                        .try_queued_account_lock(&mapping.account_id)
+                        .map_err(drive_endpoint_error)?
+                    else {
+                        return Ok(());
+                    };
+                    inner
+                        .accounts
+                        .locked_drive_with_lock(&mapping.account_id, &control, lock)
+                } else {
+                    inner.accounts.locked_drive(&mapping.account_id, &control)
+                }
+                .map_err(drive_endpoint_error)?;
                 verify_drive_generation(&drive, &mapping, generation)?;
             }
             Ok(())
@@ -6632,7 +6642,7 @@ fn same_volume_status(a: &BoundVolume, b: &BoundVolume) -> bool {
 fn refresh_volumes(inner: &ManagerInner) -> Result<(), ManagerError> {
     let mut changed = false;
     for (mapping, generation) in mapping_check_inputs(inner, false)? {
-        let checked = check_mapping_volume(inner, mapping, generation, false);
+        let checked = check_mapping_volume(inner, mapping, generation, false, false);
         let mut guard = inner.state.lock().unwrap();
         if guard.shutdown {
             return Ok(());
@@ -7796,7 +7806,7 @@ fn validate_archive_layout(
 fn prepare_confirmed_archives(
     inner: &ManagerInner,
     mapping: &MappingRecord,
-    account: &AccountRecord,
+    (account, queued_lock): (&AccountRecord, Option<&AccountConfigLock>),
     all_mappings: &[MappingRecord],
     root: &Path,
     remote: &RemoteEndpoint,
@@ -7850,10 +7860,7 @@ fn prepare_confirmed_archives(
     let plans = {
         let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = if matches!(remote, RemoteEndpoint::DriveRemote { .. }) {
-            let drive = inner
-                .accounts
-                .locked_drive(&account.id, &control)
-                .map_err(drive_error)?;
+            let drive = initialization_drive(inner, account, &control, queued_lock)?;
             drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
             drive
                 .verify_collection(&mapping.collection)
@@ -7918,12 +7925,12 @@ fn prepare_confirmed_archives(
         plans
     };
 
+    let mut checked = Vec::with_capacity(plans.len());
+    let mut remaining_zip_bytes = 0_u64;
     for (folder, holding) in plans {
         if cancelled() {
             return Ok(());
         }
-        observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding)
-            .check(&mapping.id, &mapping.local_binding)?;
         let inputs = archive_inputs(root, folder, exclusions, cancelled)?;
         check_archive_inputs(
             folder,
@@ -7931,6 +7938,20 @@ fn prepare_confirmed_archives(
             &mapping.archive_folders[folder],
             inner.clock.now_utc().timestamp(),
         )?;
+        let estimate = estimated_zip_size(&inputs.files);
+        remaining_zip_bytes = remaining_zip_bytes.saturating_add(estimate);
+        checked.push((folder, holding, inputs, estimate));
+    }
+    for (folder, holding, inputs, estimate) in checked {
+        if cancelled() {
+            return Ok(());
+        }
+        observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding)
+            .check(&mapping.id, &mapping.local_binding)?;
+        // Earlier archives remain on the volume. Require room for every
+        // remaining ZIP, plus one shared margin, before starting this one.
+        crate::archive_transaction::check_space(root, remaining_zip_bytes, &volume.display_name)?;
+        remaining_zip_bytes = remaining_zip_bytes.saturating_sub(estimate);
         let total = inputs
             .files
             .iter()
@@ -7948,52 +7969,43 @@ fn prepare_confirmed_archives(
             Ok(())
         };
         set_progress(0)?;
-        let result = journal.archive(
-            root,
-            &holding,
-            folder,
-            estimated_zip_size(&inputs.files),
-            cancelled,
-            |out| {
-                let check_stop = |_: u64| {
-                    if cancelled() {
-                        Err(io::ErrorKind::Interrupted.into())
-                    } else {
-                        Ok(())
-                    }
-                };
-                let mut published = Instant::now();
-                write_zip(root, &inputs.files, &mut *out, |bytes| {
-                    check_stop(bytes)?;
-                    if published.elapsed() >= Duration::from_millis(250) {
-                        set_progress(bytes).map_err(io::Error::other)?;
-                        published = Instant::now();
-                    }
+        let result = journal.archive(root, &holding, folder, estimate, cancelled, |out| {
+            let check_stop = |_: u64| {
+                if cancelled() {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
                     Ok(())
-                })
-                .map_err(|err| {
-                    archive_rejected(format!("Could not write `{folder}.zip`: {err}."))
-                })?;
-                set_progress(total)?;
-                verify_zip(&mut *out, &inputs.files, check_stop).map_err(|err| {
-                    archive_rejected(format!("Could not verify `{folder}.zip`: {err}."))
-                })?;
-                if archive_inputs(root, folder, exclusions, cancelled)? != inputs {
-                    return Err(archive_rejected(format!(
-                        "`{folder}` changed while the ZIP was being prepared."
-                    )));
                 }
-                let newest_file = inputs
-                    .files
-                    .iter()
-                    .max_by_key(|file| (file.modified_secs, file.modified_nanos))
-                    .map(|file| ArchiveTimestamp {
-                        seconds: file.modified_secs,
-                        nanos: file.modified_nanos,
-                    });
-                Ok((inputs.original_bytes, newest_file))
-            },
-        );
+            };
+            let mut published = Instant::now();
+            write_zip(root, &inputs.files, &mut *out, |bytes| {
+                check_stop(bytes)?;
+                if published.elapsed() >= Duration::from_millis(250) {
+                    set_progress(bytes).map_err(io::Error::other)?;
+                    published = Instant::now();
+                }
+                Ok(())
+            })
+            .map_err(|err| archive_rejected(format!("Could not write `{folder}.zip`: {err}.")))?;
+            set_progress(total)?;
+            verify_zip(&mut *out, &inputs.files, check_stop).map_err(|err| {
+                archive_rejected(format!("Could not verify `{folder}.zip`: {err}."))
+            })?;
+            if archive_inputs(root, folder, exclusions, cancelled)? != inputs {
+                return Err(archive_rejected(format!(
+                    "`{folder}` changed while the ZIP was being prepared."
+                )));
+            }
+            let newest_file = inputs
+                .files
+                .iter()
+                .max_by_key(|file| (file.modified_secs, file.modified_nanos))
+                .map(|file| ArchiveTimestamp {
+                    seconds: file.modified_secs,
+                    nanos: file.modified_nanos,
+                });
+            Ok((inputs.original_bytes, newest_file))
+        });
         let was_cancelled = cancelled();
         let mut guard = inner.state.lock().unwrap();
         guard.archive_progress = None;
@@ -8511,6 +8523,11 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                     .as_ref()
                     .map(|archive| archive.mapping_id.clone())
             }),
+        checking_folders: (guard.active_live_poll.is_some() && !guard.job_queue.is_empty())
+            || guard
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.stopper.is_none() && !run.stop_requested),
         queue_order: guard
             .job_queue
             .iter()
@@ -8809,6 +8826,21 @@ fn preflight_drive_inventory(
     ))
 }
 
+fn initialization_drive<'a>(
+    inner: &'a ManagerInner,
+    account: &AccountRecord,
+    control: &'a ProcessControl,
+    queued_lock: Option<&'a AccountConfigLock>,
+) -> Result<LockedDrive<'a>, ManagerError> {
+    match queued_lock {
+        Some(lock) => inner
+            .accounts
+            .locked_drive_while_held(&account.id, control, lock),
+        None => inner.accounts.locked_drive(&account.id, control),
+    }
+    .map_err(drive_error)
+}
+
 /// Runs initialization preflight (layout validation, recursive endpoint inventory,
 /// engine metadata qualification, recovery dir creation, marker setup, and frozen
 /// generation artifacts) strictly WITHOUT holding `inner.state` mutex.
@@ -8818,7 +8850,7 @@ fn preflight_drive_inventory(
 fn run_init_preflight_unlocked(
     inner: &ManagerInner,
     mapping: &MappingRecord,
-    account: &AccountRecord,
+    (account, queued_lock): (&AccountRecord, Option<&AccountConfigLock>),
     all_mappings: &[MappingRecord],
     gen_num: i64,
     expected_direction: Option<InitPreference>,
@@ -8914,10 +8946,7 @@ fn run_init_preflight_unlocked(
             }
             RemoteEndpoint::DriveRemote { .. } => {
                 let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-                let drive = inner
-                    .accounts
-                    .locked_drive(&account.id, &control)
-                    .map_err(drive_error)?;
+                let drive = initialization_drive(inner, account, &control, queued_lock)?;
                 drive_mapping_configuration_matches(
                     &drive,
                     &mapping,
@@ -8941,6 +8970,36 @@ fn run_init_preflight_unlocked(
         if is_cancelled() {
             return Ok(None);
         }
+        if has_selected_archives(&mapping.archive_folders) {
+            let originals = setup_archive_journal(&inner.state_dir, &mapping).originals()?;
+            let mut estimate = 0_u64;
+            for (folder, choice) in &mapping.archive_folders {
+                if choice.origin == ArchiveChoiceOrigin::Declined
+                    || archive_root_will_be_renamed(folder, &renames)
+                    || originals.iter().any(|item| item.subfolder == *folder)
+                {
+                    continue;
+                }
+                let repairs = ArchiveNameRepairs::for_folder(folder, &renames);
+                let inputs = archive_inputs_with_repairs(
+                    &canonical_local,
+                    folder,
+                    &effective_filters,
+                    &repairs,
+                    is_cancelled,
+                )?;
+                estimate = estimate.saturating_add(estimated_zip_size(&inputs.files));
+            }
+            if estimate > 0 {
+                let observed = observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding);
+                let volume = observed.check(&mapping.id, &mapping.local_binding)?;
+                crate::archive_transaction::check_space(
+                    &canonical_local,
+                    estimate,
+                    &volume.display_name,
+                )?;
+            }
+        }
         // Nested repairs were projected into the reviewed archive fingerprint.
         // A renamed top-level source still needs a fresh selection.
         skip_renamed_archive_roots(inner, &mut mapping, &renames)?;
@@ -8963,7 +9022,7 @@ fn run_init_preflight_unlocked(
         prepare_confirmed_archives(
             inner,
             mapping,
-            account,
+            (account, queued_lock),
             all_mappings,
             &canonical_local,
             &remote_ep,
@@ -9035,10 +9094,7 @@ fn run_init_preflight_unlocked(
         }
         RemoteEndpoint::DriveRemote { .. } => {
             let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-            let drive = inner
-                .accounts
-                .locked_drive(&account.id, &control)
-                .map_err(drive_error)?;
+            let drive = initialization_drive(inner, account, &control, queued_lock)?;
             drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
             drive
                 .verify_collection(&mapping.collection)
@@ -9259,13 +9315,27 @@ struct InitPreflightClaim {
     expected_direction: Option<InitPreference>,
 }
 
+type QueuedAccountLock = Result<Option<AccountConfigLock>, AccountError>;
+
+fn open_queued_drive<'a>(
+    inner: &'a ManagerInner,
+    id: &AccountId,
+    control: &'a ProcessControl,
+    lock: QueuedAccountLock,
+) -> Result<LockedDrive<'a>, AccountError> {
+    match lock? {
+        Some(lock) => inner.accounts.locked_drive_with_lock(id, control, lock),
+        None => inner.accounts.locked_drive(id, control),
+    }
+}
+
 enum DequeueOutcome {
     Shutdown,
     Skip,
-    Prepared(Box<PreparedRun>, bool),
+    Prepared(Box<PreparedRun>, bool, QueuedAccountLock),
     CheckUnchanged(QueuedJob, ProcessControl),
-    InitPreflight(Box<InitPreflightClaim>),
-    FilterChange(MappingId, FilterJob, ProcessControl),
+    InitPreflight(Box<InitPreflightClaim>, QueuedAccountLock),
+    FilterChange(MappingId, FilterJob, ProcessControl, QueuedAccountLock),
 }
 
 fn worker_loop(inner: Arc<ManagerInner>) {
@@ -9331,24 +9401,44 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                 guard.active_unchanged_check = Some((job.mapping_id.clone(), control.clone()));
                 guard.worker_busy = true;
                 DequeueOutcome::CheckUnchanged(job, control)
-            } else if let Some(job) = guard.job_queue.pop_front() {
+            } else if let Some(job) = guard.job_queue.front() {
+                let account = guard.store.get_mapping(&job.mapping_id).map(|mapping| {
+                    mapping
+                        .filter(|m| m.remote_endpoint_kind == "drive_remote")
+                        .map(|m| m.account_id)
+                });
                 let offline_drive = !guard.live_online
                     && guard.offline_since.is_some()
-                    && guard
-                        .store
-                        .get_mapping(&job.mapping_id)
-                        .is_ok_and(|mapping| {
-                            mapping.is_some_and(|mapping| {
-                                mapping.remote_endpoint_kind == "drive_remote"
-                            })
-                        });
+                    && account.as_ref().is_ok_and(Option::is_some);
                 if job.automatic && (guard.scheduling_paused || offline_drive) {
+                    let job = guard.job_queue.pop_front().unwrap();
                     if let Err(err) = cancel_queued_automatic(&inner, &mut guard, &job.mapping_id) {
                         record_terminal_db_error_locked(&mut guard, &job.mapping_id, err);
                     }
                     inner.idle_cv.notify_all();
                     continue;
                 }
+                let lock = match account {
+                    Ok(Some(id)) => {
+                        let lock = inner.accounts.try_queued_account_lock(&id);
+                        if matches!(lock, Ok(None)) {
+                            // An in-process operation owns the account. Keep the ticket at
+                            // the front, without creating a run or holding the state mutex.
+                            // Recheck the queue after waking so Stop and priority still work.
+                            drop(
+                                inner
+                                    .worker_cv
+                                    .wait_timeout(guard, Duration::from_millis(100))
+                                    .unwrap(),
+                            );
+                            continue;
+                        }
+                        lock
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error.into()),
+                };
+                let job = guard.job_queue.pop_front().unwrap();
                 match &job.kind {
                     QueuedJobKind::FilterChange(change) => {
                         let control = ProcessControl::default();
@@ -9359,7 +9449,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             archive: matches!(change, FilterJob::Archive { .. }),
                         });
                         guard.worker_busy = true;
-                        DequeueOutcome::FilterChange(job.mapping_id, change.clone(), control)
+                        DequeueOutcome::FilterChange(job.mapping_id, change.clone(), control, lock)
                     }
                     QueuedJobKind::Prepared {
                         generation_id,
@@ -9377,7 +9467,12 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             Ok(Some(mut prepared)) => {
                                 prepared.change_cause = job.change_cause;
                                 guard.worker_busy = true;
-                                DequeueOutcome::Prepared(Box::new(prepared), job.automatic)
+                                if prepared.mapping.remote_endpoint_kind == "drive_remote"
+                                    && let Err(err) = publish_updated_snapshot(&inner, &mut guard)
+                                {
+                                    eprintln!("Could not publish folder checks: {err}");
+                                }
+                                DequeueOutcome::Prepared(Box::new(prepared), job.automatic, lock)
                             }
                             Ok(None) => {
                                 if guard.active_run.is_none() && guard.job_queue.is_empty() {
@@ -9412,7 +9507,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                         ) {
                             Ok(Some(claim)) => {
                                 guard.worker_busy = true;
-                                DequeueOutcome::InitPreflight(Box::new(claim))
+                                DequeueOutcome::InitPreflight(Box::new(claim), lock)
                             }
                             Ok(None) => {
                                 if guard.active_run.is_none() && guard.job_queue.is_empty() {
@@ -9443,8 +9538,8 @@ fn worker_loop(inner: Arc<ManagerInner>) {
         match outcome {
             DequeueOutcome::Shutdown => break,
             DequeueOutcome::Skip => continue,
-            DequeueOutcome::FilterChange(mapping_id, job, control) => {
-                filter_change::run_job(&inner, mapping_id, job, control);
+            DequeueOutcome::FilterChange(mapping_id, job, control, lock) => {
+                filter_change::run_job(&inner, mapping_id, job, control, lock);
             }
             DequeueOutcome::CheckUnchanged(job, control) => {
                 last_check_ticket = Some(job.ticket);
@@ -9467,15 +9562,15 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                 }
                 inner.idle_cv.notify_all();
             }
-            DequeueOutcome::Prepared(prepared, automatic) => {
-                execute_prepared_job(&inner, *prepared, None, automatic);
+            DequeueOutcome::Prepared(prepared, automatic, lock) => {
+                execute_prepared_job(&inner, *prepared, None, automatic, lock);
                 let mut guard = inner.state.lock().unwrap();
                 guard.worker_busy = false;
                 if guard.active_run.is_none() && guard.job_queue.is_empty() {
                     inner.idle_cv.notify_all();
                 }
             }
-            DequeueOutcome::InitPreflight(claim) => {
+            DequeueOutcome::InitPreflight(claim, lock) => {
                 let InitPreflightClaim {
                     attempt_id,
                     mapping,
@@ -9492,15 +9587,21 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                         || g.active_init_attempt.as_ref() != Some(&(mapping_id.clone(), attempt_id))
                 };
                 // Run inventory + engine probe completely OUTSIDE the state mutex!
-                let preflight_res = run_init_preflight_unlocked(
-                    &inner,
-                    &mapping,
-                    &account,
-                    &all_mappings,
-                    gen_num,
-                    expected_direction,
-                    &is_cancelled,
-                );
+                let (lock, preflight_res) = match lock {
+                    Ok(lock) => {
+                        let result = run_init_preflight_unlocked(
+                            &inner,
+                            &mapping,
+                            (&account, lock.as_ref()),
+                            &all_mappings,
+                            gen_num,
+                            expected_direction,
+                            &is_cancelled,
+                        );
+                        (lock, result)
+                    }
+                    Err(error) => (None, Err(drive_error(error))),
+                };
                 let maybe_prepared = {
                     let mut guard = inner.state.lock().unwrap();
                     let still_active_attempt = !guard.shutdown
@@ -9570,7 +9671,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     }
                 };
                 if let Some(prepared) = maybe_prepared {
-                    execute_prepared_job(&inner, prepared, None, false);
+                    execute_prepared_job(&inner, prepared, None, false, Ok(lock));
                 }
                 let mut guard = inner.state.lock().unwrap();
                 guard.worker_busy = false;
@@ -10160,7 +10261,7 @@ fn abort_endpoint_check_failed_locked(
         );
     }
     let _ = publish_updated_snapshot(inner, guard);
-    if outcome_kind == "preflight_failed" && first_sync_direction(&run).is_some() {
+    if outcome_kind == "preflight_failed" {
         inner
             .event_bus
             .publish_event(ManagerEvent::PreflightFailed {
@@ -10653,6 +10754,7 @@ fn execute_prepared_job(
     mut prepared: PreparedRun,
     verified_drive: Option<&LockedDrive<'_>>,
     automatic: bool,
+    lock: QueuedAccountLock,
 ) {
     let volume = observe_binding(inner.volume_probe.as_ref(), &prepared.mapping.local_binding);
     let control = inner
@@ -10669,9 +10771,7 @@ fn execute_prepared_job(
         if verified_drive.is_some() || prepared.mapping.remote_endpoint_kind != "drive_remote" {
             return Ok(None);
         }
-        inner
-            .accounts
-            .locked_drive(&prepared.mapping.account_id, &control)
+        open_queued_drive(inner, &prepared.mapping.account_id, &control, lock)
             .map(Some)
             .map_err(drive_endpoint_error)
     };

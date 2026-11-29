@@ -29,7 +29,9 @@ pub use accounts::{
 pub use archive_setup::{
     ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveFolderListing, ArchiveSuggestion,
 };
-pub use archive_transaction::ArchivedOriginal;
+pub use archive_transaction::{
+    ArchiveSpace, ArchivedOriginal, archive_space_required, format_bytes,
+};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::ManagerError;
 pub use finder::{

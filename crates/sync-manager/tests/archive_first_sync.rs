@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
@@ -25,7 +25,10 @@ use sync_manager::{
 };
 use tempfile::TempDir;
 
-struct ScratchVolume(PathBuf);
+struct ScratchVolume {
+    root: PathBuf,
+    free_override: Arc<AtomicU64>,
+}
 
 struct SlowUpload;
 
@@ -94,8 +97,12 @@ impl ProcessRunner for SlowUpload {
 impl VolumeProbe for ScratchVolume {
     fn probe(&self, path: &Path) -> std::io::Result<MountedVolume> {
         let mut volume = OsVolumeProbe.probe(path)?;
-        volume.mount_path = self.0.clone();
-        if path.starts_with(self.0.join("other-volume")) {
+        volume.mount_path = self.root.clone();
+        volume.space.free_bytes = volume
+            .space
+            .free_bytes
+            .min(self.free_override.load(Ordering::SeqCst));
+        if path.starts_with(self.root.join("other-volume")) {
             volume.identity.stable_id = "different-test-volume".to_owned();
         }
         Ok(volume)
@@ -111,6 +118,7 @@ struct Fixture {
     local: PathBuf,
     cloud: PathBuf,
     id: MappingId,
+    free_override: Arc<AtomicU64>,
 }
 
 impl Fixture {
@@ -125,6 +133,7 @@ impl Fixture {
             local,
             cloud,
             id: MappingId::new("research"),
+            free_override: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 
@@ -139,9 +148,10 @@ impl Fixture {
     }
 
     fn open(&self, config: ManagerConfig) -> SyncManager {
-        let volume = Arc::new(ScratchVolume(
-            fs::canonicalize(self.scratch.path()).unwrap(),
-        ));
+        let volume = Arc::new(ScratchVolume {
+            root: fs::canonicalize(self.scratch.path()).unwrap(),
+            free_override: self.free_override.clone(),
+        });
         let manager = SyncManager::open_with_volume_probe(config, volume).unwrap();
         manager
             .register_local_fixture_account("fixture", "Local fixture")
@@ -537,7 +547,36 @@ fn archive_later_preserves_exact_originals_and_rebaselines_before_normal_sync() 
         .preview_archive_later(&fixture.id, "Finished", Some(&custom))
         .unwrap();
     assert_eq!(review.candidate.file_count, 20);
+    assert!(review.space.required_bytes > review.candidate.bytes);
+    assert_eq!(review.space.volume_name, before.mappings[0].volume_name);
+    assert!(review.space.shortage().is_none());
     let included_bytes = review.candidate.bytes;
+
+    // The disk lost free space since Review, before any ZIP or catch-up run.
+    let before_runs = manager.list_runs(&fixture.id).unwrap().len();
+    fixture.free_override.store(12_000, Ordering::SeqCst);
+    let low_space = manager
+        .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+        .unwrap();
+    assert_eq!(low_space.space.free_bytes, 12_000);
+    assert_eq!(low_space.space.required_bytes, review.space.required_bytes);
+    assert!(low_space.space.shortage().is_some());
+    manager.archive_later(review).unwrap();
+    let failed_preflight = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(failed_preflight.mappings[0].readiness, Readiness::Ready);
+    assert_eq!(failed_preflight.mappings[0].counters.open_recovery_cases, 0);
+    assert_eq!(manager.list_runs(&fixture.id).unwrap().len(), before_runs);
+    assert!(source.is_dir());
+    assert!(!custom.exists());
+    assert!(manager.recent_events().iter().any(|event| matches!(
+        event, ManagerEvent::PreflightFailed { cause, .. }
+            if cause.starts_with("Not enough space") && cause.ends_with("12 KB free.")
+    )));
+
+    fixture.free_override.store(u64::MAX, Ordering::SeqCst);
+    let review = manager
+        .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+        .unwrap();
     manager.archive_later(review).unwrap();
     let after = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
     assert_eq!(after.mappings[0].readiness, Readiness::Ready);
