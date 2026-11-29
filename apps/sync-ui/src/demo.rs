@@ -21,13 +21,13 @@ use sync_manager::{
 };
 
 use crate::contract::{
-    AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveSuggestions,
-    AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate, DemoActivityPhase,
-    DemoPreset, FilterMigrationProgress, FinderExtensionStatus, FolderSize, IconKind,
-    InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot, RecoveryCauseKind,
-    RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario, RunPhase,
-    RunRecordSnapshot, STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute,
-    StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
+    AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveReviewDetails,
+    ArchiveSuggestions, AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate,
+    DemoActivityPhase, DemoPreset, FilterMigrationProgress, FinderExtensionStatus, FolderSize,
+    IconKind, InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
+    RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
+    RunPhase, RunRecordSnapshot, STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck,
+    ScreenRoute, StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
     UnreviewedConflicts, VolumeSnapshot, WizardCheck, WizardDraft, WizardStep, is_low_space,
 };
 use crate::system_actions::{RecordingSystemActions, SystemActions};
@@ -116,23 +116,34 @@ impl DemoSource {
             }
             UiCommand::RefreshArchivedOriginals(_) => {}
             UiCommand::CheckArchiveSuggestions { mapping_id, .. } => {
-                let suggestion = (mapping_id.as_str() == "documents"
-                    && !self.archive_suggestion_dismissed.get())
-                .then(|| ArchiveSuggestion {
-                    candidate: archive_candidate(
+                let eligible = (mapping_id.as_str() == "documents"
+                    && !snap.archives.iter().any(|item| {
+                        item.mapping_id == mapping_id && item.folder == "Finished research"
+                    }))
+                .then(|| {
+                    archive_candidate(
                         "Finished research".into(),
                         120,
                         240_000,
-                        0,
+                        1_500_000_000,
                         1_600_000_000,
-                    ),
-                    fingerprint: "demo-archive-fingerprint".into(),
+                    )
                 });
+                let suggestion = eligible
+                    .as_ref()
+                    .filter(|_| !self.archive_suggestion_dismissed.get())
+                    .map(|candidate| ArchiveSuggestion {
+                        candidate: candidate.clone(),
+                        fingerprint: "demo-archive-fingerprint".into(),
+                    });
                 snap.archive_suggestions = Some(ArchiveSuggestions {
                     mapping_id,
                     checking: false,
                     suggestions: suggestion.into_iter().collect(),
                     message: None,
+                    eligible: eligible.into_iter().collect(),
+                    reviewing: None,
+                    review: None,
                 });
             }
             UiCommand::CancelArchiveSuggestionCheck(id) => {
@@ -160,6 +171,65 @@ impl DemoSource {
                     self.archive_suggestion_dismissed.set(true);
                 }
             }
+            UiCommand::ReviewArchive {
+                mapping_id,
+                folder,
+                originals,
+            } => {
+                if let Some(view) = snap
+                    .archive_suggestions
+                    .as_mut()
+                    .filter(|view| view.mapping_id == mapping_id)
+                    && let Some(candidate) = view
+                        .eligible
+                        .iter()
+                        .find(|item| item.name == folder)
+                        .cloned()
+                {
+                    view.reviewing = Some(folder.clone());
+                    view.review = Some(ArchiveReviewDetails {
+                        candidate,
+                        holding_path: PathBuf::from(
+                            originals
+                                .unwrap_or_else(|| "/Fixture/FolderSync Archived Originals".into()),
+                        )
+                        .join("Documents")
+                        .join(folder),
+                    });
+                }
+            }
+            UiCommand::CancelArchiveReview(id) => {
+                if let Some(view) = snap
+                    .archive_suggestions
+                    .as_mut()
+                    .filter(|view| view.mapping_id == id)
+                {
+                    view.review = None;
+                    view.reviewing = None;
+                }
+            }
+            UiCommand::StartArchive(id) => {
+                if let Some(view) = snap
+                    .archive_suggestions
+                    .as_mut()
+                    .filter(|view| view.mapping_id == id)
+                    && let Some(review) = view.review.take()
+                {
+                    let folder = review.candidate.name;
+                    view.reviewing = None;
+                    view.eligible.retain(|item| item.name != folder);
+                    view.suggestions
+                        .retain(|item| item.candidate.name != folder);
+                    snap.archives.push(ArchiveStatus {
+                        mapping_id: id,
+                        folder,
+                        state: ArchiveState::Complete,
+                        holding_path: Some(review.holding_path),
+                        original_bytes: Some(review.candidate.bytes),
+                    });
+                }
+            }
+            UiCommand::ResolveArchive { .. } => {}
             UiCommand::ChangeLocalRecoveryFolder { mapping_id, path } => {
                 let path = normalize_path(&path);
                 if let Some(index) = snap.mappings.iter().position(|m| m.id == mapping_id) {
@@ -3975,6 +4045,7 @@ fn make_mapping(
         }),
         scheduling_enabled: state.readiness() == Readiness::Ready,
         filter_migration_held: false,
+        archive_move_held: false,
         volume_issue: None,
         included_subfolders,
         total_subfolders,

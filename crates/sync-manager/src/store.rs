@@ -1267,7 +1267,8 @@ impl SqliteStateStore {
                     last_run_summary_text = ?11,
                     unreviewed_conflict_run_id = ?12,
                     updated_at = ?13,
-                    exclusions_json = ?14
+                    exclusions_json = ?14,
+                    archived_originals_root = ?15
                  WHERE id = ?1",
             params![
                 m.id.as_str(),
@@ -1285,6 +1286,7 @@ impl SqliteStateStore {
                 m.updated_at,
                 serde_json::to_string(&m.exclusions)
                     .map_err(|e| storage_err("Failed to serialize exclusions", e))?,
+                m.archived_originals_root.as_deref().and_then(Path::to_str),
             ],
         )
         .map_err(|e| storage_err("Failed to update mapping state", e))?;

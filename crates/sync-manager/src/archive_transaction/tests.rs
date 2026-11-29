@@ -92,6 +92,79 @@ fn verification_failure_keeps_original_and_cleans_partial() {
 }
 
 #[test]
+fn later_archive_replays_staging_and_both_local_renames() {
+    for cut in ["writing", "verified", "moved", "published", "restoring"] {
+        let f = Fixture::new();
+        let folder = "old";
+        let original = ArchivedOriginal {
+            subfolder: folder.into(),
+            path: f.holding.clone(),
+            bytes: 8,
+            present: false,
+        };
+        f.journal
+            .record_later(
+                &f.root,
+                original,
+                GenerationId::new("fixture-gen-1"),
+                None,
+                "reviewed".into(),
+            )
+            .unwrap();
+        let first = f
+            .journal
+            .stage_later(folder, 100, Vec::new(), &|| false, |out| {
+                out.write_all(b"verified bytes").unwrap();
+                if cut == "writing" {
+                    return Err(reject("interrupted while writing"));
+                }
+                Ok("hash".into())
+            });
+        let restarted = ArchiveJournal::new(&f.volume.join("state"), &MappingId::new("fixture"));
+        restarted.recover(&f.root).unwrap();
+        assert!(restarted.originals().unwrap().is_empty());
+        assert!(restarted.has_pending().unwrap());
+        if cut == "writing" {
+            assert!(first.is_err());
+            f.untouched();
+            restarted
+                .stage_later(folder, 100, Vec::new(), &|| false, |out| {
+                    out.write_all(b"verified bytes").unwrap();
+                    Ok("hash".into())
+                })
+                .unwrap();
+        } else {
+            first.unwrap();
+        }
+        restarted
+            .update_later(folder, |data| data.remote_verified = true)
+            .unwrap();
+        if cut == "moved" {
+            fs::rename(f.root.join(folder), &f.holding).unwrap();
+        }
+        if matches!(cut, "published" | "restoring") {
+            restarted.publish_later(folder).unwrap();
+        }
+        if cut == "restoring" {
+            restarted.restore_later_local(folder).unwrap();
+            restarted.finish_later(folder, false).unwrap();
+            f.untouched();
+        } else {
+            restarted.publish_later(folder).unwrap();
+            restarted.finish_later(folder, true).unwrap();
+            assert_eq!(fs::read(f.root.join("old.zip")).unwrap(), b"verified bytes");
+            assert_eq!(
+                fs::read(f.holding.join("proj/.git/objects/object")).unwrap(),
+                b"original"
+            );
+            assert!(!f.root.join(folder).exists());
+            assert_eq!(restarted.originals().unwrap().len(), 1);
+        }
+        assert!(!restarted.has_pending().unwrap());
+    }
+}
+
+#[test]
 fn stop_before_creation_and_after_writing_keeps_original() {
     let f = Fixture::new();
     let result = f

@@ -11,7 +11,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sync_core::{
     CloudCollection,
-    archive::{ArchiveCandidate, ArchiveFile, archive_input_fingerprint, archive_suggestion},
+    archive::{
+        ArchiveCandidate, ArchiveFile, archive_candidate, archive_input_fingerprint,
+        archive_suggestion,
+    },
     validate_names,
     validation::canonical_case_fold,
 };
@@ -54,6 +57,12 @@ pub type ArchiveChoices = BTreeMap<String, ArchiveChoice>;
 pub struct ArchiveSuggestion {
     pub candidate: ArchiveCandidate,
     pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveFolderListing {
+    pub eligible: Vec<ArchiveCandidate>,
+    pub suggestions: Vec<ArchiveSuggestion>,
 }
 
 pub(crate) fn list_archive_suggestions(
@@ -136,9 +145,9 @@ pub(crate) fn list_archive_suggestions(
             .map(|file| file.size)
             .fold(0, u64::saturating_add);
         let latest = inputs.files.iter().map(|file| file.modified_secs).max();
-        if let Some(candidate) = latest.and_then(|latest| {
-            archive_suggestion(folder, inputs.files.len() as u64, bytes, latest, now)
-        }) {
+        if let Some(candidate) = latest
+            .map(|latest| archive_candidate(folder, inputs.files.len() as u64, bytes, latest, now))
+        {
             result.push(ArchiveSuggestion {
                 candidate,
                 fingerprint: archive_input_fingerprint(&inputs.files, bytes),
@@ -258,6 +267,7 @@ pub(crate) fn check_archive_selection(
 pub(crate) struct ArchiveInputs {
     pub(crate) files: Vec<ArchiveFile>,
     pub(crate) original_bytes: u64,
+    pub(crate) original_files: u64,
 }
 
 pub(crate) fn archive_inputs(
@@ -303,6 +313,7 @@ pub(crate) fn archive_inputs(
             if metadata.is_dir() {
                 walk(root, device, &relative, exclusions, cancelled, result)?;
             } else if metadata.is_file() {
+                result.original_files = result.original_files.saturating_add(1);
                 result.original_bytes = result.original_bytes.saturating_add(metadata.len());
                 if !archive_excluded(&relative, exclusions) {
                     result
@@ -322,6 +333,7 @@ pub(crate) fn archive_inputs(
     let mut inputs = ArchiveInputs {
         files: Vec::new(),
         original_bytes: 0,
+        original_files: 0,
     };
     let device = fs::symlink_metadata(root)
         .map_err(|err| archive_rejected(format!("Could not inspect the mapping root: {err}.")))?

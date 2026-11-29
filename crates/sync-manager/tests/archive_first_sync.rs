@@ -429,6 +429,326 @@ fn selected() -> ArchiveChoices {
     archive_choices("Finished", ArchiveChoiceOrigin::Suggested)
 }
 
+#[test]
+fn archive_later_preserves_exact_originals_and_rebaselines_before_normal_sync() {
+    if pinned_binary_path().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let source = fixture.local.join("Finished");
+    fs::create_dir(&source).unwrap();
+    for i in 0..20 {
+        write_old(
+            &source.join(format!("{i}.txt")),
+            format!("archive-{i}").as_bytes(),
+        );
+    }
+    write_old(&fixture.local.join("Keep.txt"), b"unrelated");
+    let manager = fixture.manager("state");
+    manager
+        .add_mapping(fixture.command(&fixture.local, "one"))
+        .unwrap();
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    let before = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    let original_generation = before.mappings[0].active_generation_id.clone().unwrap();
+    let custom = fixture.local.with_file_name("Custom Originals");
+    let review = manager
+        .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+        .unwrap();
+    assert_eq!(review.candidate.file_count, 20);
+    manager.archive_later(review).unwrap();
+    let after = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(after.mappings[0].readiness, Readiness::Ready);
+    assert_ne!(
+        after.mappings[0].active_generation_id.as_ref(),
+        Some(&original_generation),
+        "{:?}",
+        manager
+            .recent_events()
+            .into_iter()
+            .filter(|event| matches!(event, ManagerEvent::PreflightFailed { .. }))
+            .collect::<Vec<_>>()
+    );
+    let holding = custom.join("Research/Finished");
+    let run = manager
+        .list_runs(&fixture.id)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.mode == "archive_move")
+        .unwrap();
+    for i in 0..20 {
+        let name = format!("{i}.txt");
+        let expected = format!("archive-{i}");
+        assert_eq!(fs::read(holding.join(&name)).unwrap(), expected.as_bytes());
+        assert_eq!(
+            fs::read(Path::new(&run.backup_dir2).join("Finished").join(&name)).unwrap(),
+            expected.as_bytes()
+        );
+        assert!(!fixture.cloud.join("Finished").join(&name).exists());
+    }
+    let zip = fs::read(fixture.local.join("Finished.zip")).unwrap();
+    assert_eq!(fs::read(fixture.cloud.join("Finished.zip")).unwrap(), zip);
+    assert_eq!(
+        fs::read(fixture.cloud.join("Keep.txt")).unwrap(),
+        b"unrelated"
+    );
+    assert!(!source.exists());
+    assert!(
+        after
+            .archives
+            .iter()
+            .any(|a| a.folder == "Finished" && a.state == ArchiveState::Complete)
+    );
+    manager.run_now(fixture.id.clone()).unwrap();
+    let after_sync = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(after_sync.mappings[0].readiness, Readiness::Ready);
+    let normal = manager.list_runs(&fixture.id).unwrap().remove(0);
+    assert_eq!(normal.mode, "normal");
+    assert_eq!(normal.outcome_kind.as_deref(), Some("success"));
+    fs::remove_file(fixture.local.join("Keep.txt")).unwrap();
+    manager.run_now(fixture.id.clone()).unwrap();
+    let guarded = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(guarded.mappings[0].readiness, Readiness::RecoveryRequired);
+    assert_eq!(
+        fs::read(fixture.cloud.join("Keep.txt")).unwrap(),
+        b"unrelated"
+    );
+    assert_eq!(
+        manager
+            .inspect_recovery(fixture.id.clone())
+            .unwrap()
+            .open_cases[0]
+            .case
+            .reason_kind,
+        "deletion_guard_aborted"
+    );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn archive_later_refuses_a_newer_cloud_edit_before_moving_any_files() {
+    if pinned_binary_path().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.local.join("Finished")).unwrap();
+    let name = "Finished/old.txt";
+    write_old(&fixture.local.join(name), b"original");
+    let manager = fixture.manager("state");
+    manager
+        .add_mapping(fixture.command(&fixture.local, "one"))
+        .unwrap();
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    let before = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    let custom = fixture.local.with_file_name("Custom Originals");
+    let review = manager
+        .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+        .unwrap();
+    write_old(&fixture.cloud.join(name), b"modified");
+    manager.archive_later(review).unwrap();
+    let after = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        before.mappings[0].active_generation_id,
+        after.mappings[0].active_generation_id
+    );
+    assert_eq!(fs::read(fixture.local.join(name)).unwrap(), b"original");
+    assert_eq!(fs::read(fixture.cloud.join(name)).unwrap(), b"modified");
+    assert!(!fixture.cloud.join("Finished.zip").exists());
+    assert!(!custom.exists());
+    assert!(
+        !manager
+            .list_runs(&fixture.id)
+            .unwrap()
+            .iter()
+            .any(|run| run.mode == "archive_move")
+    );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn archive_later_leaves_unlisted_cloud_files_in_place() {
+    if pinned_binary_path().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.local.join("Finished")).unwrap();
+    write_old(&fixture.local.join("Finished/old.txt"), b"original");
+    let manager = fixture.manager("state");
+    let mut command = fixture.command(&fixture.local, "one");
+    command.extra_exclusions.insert(".git/**".into());
+    manager.add_mapping(command).unwrap();
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    fs::create_dir(fixture.cloud.join("Finished/.git")).unwrap();
+    let ignored = fixture.cloud.join("Finished/.git/history");
+    fs::write(&ignored, b"cloud-only").unwrap();
+    let custom = fixture.local.with_file_name("Custom Originals");
+    manager
+        .archive_later(
+            manager
+                .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+                .unwrap(),
+        )
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(fs::read(ignored).unwrap(), b"cloud-only");
+    assert!(fixture.local.join("Finished/old.txt").exists());
+    assert!(!custom.exists());
+    assert!(!fixture.cloud.join("Finished.zip").exists());
+    assert!(manager.recent_events().iter().any(|event| matches!(event,
+        ManagerEvent::PreflightFailed { cause, .. } if cause.contains("Finished/.git/history"))));
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn archive_later_stop_during_zip_keeps_originals_and_resumes_before_sync() {
+    if pinned_binary_path().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.local.join("Finished")).unwrap();
+    let source = fixture.local.join("Finished/large.txt");
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let manager = fixture.manager("state");
+    manager
+        .add_mapping(fixture.command(&fixture.local, "one"))
+        .unwrap();
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    let custom = fixture.local.with_file_name("Custom Originals");
+    let review = manager
+        .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+        .unwrap();
+    manager.archive_later(review).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !manager
+        .snapshot()
+        .archives
+        .iter()
+        .any(|archive| matches!(archive.state, ArchiveState::Creating { .. }))
+    {
+        assert!(Instant::now() < deadline, "archive creation did not start");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(manager.run_now(fixture.id.clone()).is_err());
+    manager.stop_run(fixture.id.clone()).unwrap();
+    let stopped = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(stopped.mappings[0].readiness, Readiness::Ready);
+    assert!(
+        manager
+            .inspect_recovery(fixture.id.clone())
+            .unwrap()
+            .open_cases
+            .is_empty()
+    );
+    assert_eq!(
+        manager.list_mappings_records().unwrap()[0].last_run_outcome,
+        Some(sync_core::RunOutcome::Stopped)
+    );
+    assert!(source.exists());
+    assert!(!fixture.cloud.join("Finished.zip").exists());
+    manager.shutdown().unwrap();
+    let manager = fixture.manager("state");
+    manager.run_now(fixture.id.clone()).unwrap();
+    let finished = manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert!(
+        finished
+            .archives
+            .iter()
+            .any(|archive| archive.folder == "Finished" && archive.state == ArchiveState::Complete)
+    );
+    assert!(fixture.cloud.join("Finished.zip").is_file());
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn archive_later_aborts_when_a_file_changes_during_zip_creation() {
+    use std::io::Write;
+    if pinned_binary_path().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.local.join("Finished")).unwrap();
+    let source = fixture.local.join("Finished/large.txt");
+    let original_size = 32 * 1024 * 1024;
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(original_size)
+        .unwrap();
+    let manager = fixture.manager("state");
+    manager
+        .add_mapping(fixture.command(&fixture.local, "one"))
+        .unwrap();
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    let custom = fixture.local.with_file_name("Custom Originals");
+    manager
+        .archive_later(
+            manager
+                .preview_archive_later(&fixture.id, "Finished", Some(&custom))
+                .unwrap(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !manager
+        .snapshot()
+        .archives
+        .iter()
+        .any(|archive| matches!(archive.state, ArchiveState::Creating { .. }))
+    {
+        assert!(Instant::now() < deadline, "archive creation did not start");
+        thread::sleep(Duration::from_millis(1));
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(b"!")
+        .unwrap();
+    manager.wait_until_idle(Duration::from_secs(30)).unwrap();
+    assert_eq!(fs::metadata(&source).unwrap().len(), original_size + 1);
+    assert_eq!(
+        fs::metadata(fixture.cloud.join("Finished/large.txt"))
+            .unwrap()
+            .len(),
+        original_size
+    );
+    assert!(!custom.join("Research/Finished").exists());
+    assert!(!fixture.local.join("Finished.zip").exists());
+    assert!(!fixture.cloud.join("Finished.zip").exists());
+    assert!(manager.recent_events().iter().any(|event| matches!(event,
+        ManagerEvent::PreflightFailed { cause, .. } if cause.contains("changed while it was being archived"))));
+    manager.shutdown().unwrap();
+}
+
 fn archive_choices(folder: &str, origin: ArchiveChoiceOrigin) -> ArchiveChoices {
     ArchiveChoices::from([(folder.to_owned(), ArchiveChoice::new(origin))])
 }

@@ -123,6 +123,30 @@ and estimated time saved. Choose **Check for suggestions** to refresh the list
 or **Not now** to hide a suggestion until its included files change. Suggestions
 leave your files untouched.
 
+### Archive a folder after setup
+
+Sync the folder, open its page, and choose **Archive this folder…**. You can
+choose any eligible top-level folder, including one that is too recent or too
+small to be suggested. Review the file count, size, newest change, time saved,
+and **Archived Originals** location. **Change…** lets you choose another
+location on the same disk.
+
+When you choose **Archive**, FolderSync verifies the ZIP, keeps the Mac originals
+in **Archived Originals**, and puts the matching Drive copies in the mapping's
+**Recovery** folder. The ZIP will sync in place of the included files. Google
+Docs, shortcuts, and other files outside the archive stay where they are.
+FolderSync stops before archiving a folder when it finds any of these items
+inside it on Drive.
+
+Empty folders can remain in Google Drive after the files move. The ZIP is the
+synced copy of the archived files.
+
+Keep the folder quiet during the archive. Use **Stop** to stop the operation
+and let FolderSync continue at the next scheduled sync or when you choose
+**Sync now**. If FolderSync cannot verify a moved file, watch for **Archive needs
+review** on the folder's page. **Put the moved files back** returns verified
+copies to their available original names.
+
 Open the mapping’s **Archived originals** section to see their sizes and
 reveal them in Finder. After first sync, the originals are yours to move or
 delete in Finder. Open a ZIP to retrieve an included file.

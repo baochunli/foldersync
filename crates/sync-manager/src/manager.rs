@@ -43,9 +43,9 @@ use crate::{
         validate_drive_folder_id,
     },
     archive_setup::{
-        ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveSuggestion, archive_inputs,
-        archive_rejected, check_archive_inputs, check_archive_selection, collection_name,
-        list_archive_suggestions, remote_names,
+        ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveFolderListing,
+        ArchiveSuggestion, archive_inputs, archive_rejected, check_archive_inputs,
+        check_archive_selection, collection_name, list_archive_suggestions, remote_names,
     },
     archive_transaction::{
         ARCHIVE_PARTIAL_SUFFIX, ArchiveJournal, ArchiveTimestamp, ArchivedOriginal, holding_folder,
@@ -95,6 +95,7 @@ use crate::{
 mod change_detection;
 mod filter_change;
 
+pub use filter_change::ArchiveLaterReview;
 use filter_change::{ActiveFilterChange, FILTER_MIGRATION_HOLD, FilterJob};
 pub use filter_change::{ExclusionMatch, FilterMigrationPhase};
 
@@ -1504,12 +1505,13 @@ fn archive_suggestions_changed() -> ManagerError {
     }
 }
 
-fn visible_archive_suggestions(
+fn archive_folder_listing(
     choices: &ArchiveChoices,
     candidates: &[ArchiveSuggestion],
-) -> Vec<ArchiveSuggestion> {
-    candidates
+) -> ArchiveFolderListing {
+    let suggestions = candidates
         .iter()
+        .filter(|item| item.candidate.suggested)
         .filter(|suggestion| {
             !choices
                 .get(&suggestion.candidate.name)
@@ -1519,7 +1521,14 @@ fn visible_archive_suggestions(
                 })
         })
         .cloned()
-        .collect()
+        .collect();
+    ArchiveFolderListing {
+        eligible: candidates
+            .iter()
+            .map(|item| item.candidate.clone())
+            .collect(),
+        suggestions,
+    }
 }
 
 struct ChangeCheckSources {
@@ -2361,6 +2370,7 @@ impl SyncManager {
         let narrowing = preview.is_narrowing();
         if guard.shutdown
             || guard.filter_change_running(&mapping.id)
+            || filter_change::pending_archive(&self.inner.state_dir, &mapping.id)?
             || guard.storage_blocked_mappings.contains(&mapping.id)
             || mapping.active_generation_id.as_ref() != Some(&preview.previous_generation_id)
             || mapping.state.readiness() != Readiness::Ready
@@ -2891,6 +2901,16 @@ impl SyncManager {
         refresh: bool,
         control: &ProcessControl,
     ) -> Result<Vec<ArchiveSuggestion>, ManagerError> {
+        self.archive_folder_listing(mapping_id, refresh, control)
+            .map(|listing| listing.suggestions)
+    }
+
+    pub fn archive_folder_listing(
+        &self,
+        mapping_id: &MappingId,
+        refresh: bool,
+        control: &ProcessControl,
+    ) -> Result<ArchiveFolderListing, ManagerError> {
         check_preview_cancellation(control)?;
         let (scope, filters, archived) = {
             let guard = self.inner.state.lock().unwrap();
@@ -2936,7 +2956,7 @@ impl SyncManager {
                     _ => false,
                 }
             {
-                return Ok(visible_archive_suggestions(
+                return Ok(archive_folder_listing(
                     &mapping.archive_folders,
                     &cache.suggestions,
                 ));
@@ -2959,7 +2979,7 @@ impl SyncManager {
         if archive_suggestion_scope(&mapping)? != scope {
             return Err(archive_suggestions_changed());
         }
-        let shown = visible_archive_suggestions(&mapping.archive_folders, &suggestions);
+        let shown = archive_folder_listing(&mapping.archive_folders, &suggestions);
         guard.archive_suggestions = Some(CachedArchiveSuggestions {
             scope,
             checked_at: Instant::now(),
@@ -2987,7 +3007,9 @@ impl SyncManager {
         if !guard.archive_suggestions.as_ref().is_some_and(|cache| {
             cache.scope == scope
                 && cache.suggestions.iter().any(|suggestion| {
-                    suggestion.candidate.name == folder && suggestion.fingerprint == fingerprint
+                    suggestion.candidate.suggested
+                        && suggestion.candidate.name == folder
+                        && suggestion.fingerprint == fingerprint
                 })
         }) {
             return Err(archive_suggestions_changed());
@@ -4539,6 +4561,17 @@ impl SyncManager {
     }
 
     fn handle_run_now(&self, mapping_id: MappingId) -> Result<CommandAcceptance, ManagerError> {
+        if self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .filter_change_running(&mapping_id)
+        {
+            return Err(filter_change::rejected(
+                "Wait for the current folder change to finish.",
+            ));
+        }
         let _priority = ManualSyncPriority::acquire(&self.inner);
         let mut checked = read_mapping_check(&self.inner, &mapping_id)?;
         let mut guard = self.inner.state.lock().unwrap();
@@ -4661,6 +4694,12 @@ impl SyncManager {
             });
         };
 
+        if let Some(QueuedJobKind::FilterChange(job)) =
+            filter_change::resume_archive_kind(&self.inner.state_dir, &mapping.id)?
+        {
+            return filter_change::queue(&self.inner, &mut guard, mapping, job);
+        }
+
         if let Some(Err((event, err))) = checked.endpoints.take() {
             record_preflight_check_failure(&self.inner, &mut guard, &mut mapping, event, &err)?;
             publish_updated_snapshot(&self.inner, &mut guard)?;
@@ -4770,11 +4809,12 @@ impl SyncManager {
                 automatic: false,
                 change_cause: None,
                 mapping_id: mapping.id.clone(),
-                kind: QueuedJobKind::Prepared {
-                    generation_id: gen_id,
-                    mode: RunMode::Normal,
-                    first_sync: None,
-                },
+                kind: filter_change::resume_archive_kind(&self.inner.state_dir, &mapping.id)?
+                    .unwrap_or(QueuedJobKind::Prepared {
+                        generation_id: gen_id,
+                        mode: RunMode::Normal,
+                        first_sync: None,
+                    }),
             });
             queued_ids.push(mapping.id);
         }
@@ -4977,6 +5017,16 @@ impl SyncManager {
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut checked = read_mapping_check(&self.inner, &mapping_id)?;
         let mut guard = self.inner.state.lock().unwrap();
+        if guard
+            .store
+            .list_open_recovery_cases(&mapping_id)?
+            .iter()
+            .any(|case| case.reason_kind == filter_change::ARCHIVE_HOLD)
+        {
+            return Err(filter_change::rejected(
+                "Open the folder's page to finish the archive or put the moved files back.",
+            ));
+        }
         if let Some(blocking) =
             find_blocking_global_orphan(&guard.store, self.inner.process_inspector.as_ref())?
         {
@@ -5241,6 +5291,11 @@ impl SyncManager {
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
         let mut mapping = lookup_mapping(&guard.store, &mapping_id)?;
+        if filter_change::pending_archive(&self.inner.state_dir, &mapping_id)? {
+            return Err(filter_change::rejected(
+                "Finish the pending archive before changing the Recovery folder.",
+            ));
+        }
         let open_cases = guard.store.list_open_recovery_cases(&mapping_id)?;
         if let Some(cause) = recovery_change_blocker(&guard, &mapping, !open_cases.is_empty()) {
             return Err(ManagerError::InvalidState {
@@ -5288,7 +5343,6 @@ impl SyncManager {
                     other
                         .archived_originals_root
                         .as_deref()
-                        .filter(|_| other.active_generation_id.is_none())
                         .map(|path| (path, false)),
                 )
                 .chain(
@@ -6462,11 +6516,13 @@ fn schedule_tick(
                 continue;
             }
             (
-                QueuedJobKind::Prepared {
-                    generation_id: generation,
-                    mode: RunMode::Normal,
-                    first_sync: None,
-                },
+                filter_change::resume_archive_kind(&inner.state_dir, &mapping.id)?.unwrap_or(
+                    QueuedJobKind::Prepared {
+                        generation_id: generation,
+                        mode: RunMode::Normal,
+                        first_sync: None,
+                    },
+                ),
                 cause,
             )
         } else if stopped
@@ -7359,15 +7415,23 @@ fn reconcile_startup_state(
                 run.id
             );
         }
-        let stopped = dead
+        let archive_pending = filter_change::pending_archive(state_dir, &run.mapping_id)?;
+        let stopped = (dead
             && (requested
+                || archive_pending
                 || (run.mode == "normal"
                     && usable_bisync_workdir(state_dir, &run.workdir_path, false))
                 || (first_sync_direction(&run).is_some()
                     && mapping
                         .as_ref()
                         .is_some_and(|m| m.active_generation_id.is_none())
-                    && matches!(read_bisync_lock(state_dir, &run.workdir_path), Ok(None))));
+                    && matches!(read_bisync_lock(state_dir, &run.workdir_path), Ok(None)))))
+            || (archive_pending
+                && run.mode == "archive_move"
+                && run.child_pid.is_none()
+                && inspector
+                    .find_processes_referencing_workdir(&run.workdir_path)
+                    .is_some_and(|pids| pids.is_empty()));
         let (outcome, kind, detail) = if stopped {
             (RunOutcome::Stopped, "stopped", STOPPED_DETAIL)
         } else {
@@ -7444,7 +7508,17 @@ fn reconcile_startup_state(
         if reconciled_mappings.contains(&mapping.id) {
             continue;
         }
-        if filter_change::hold(store, &mapping.id)?.is_some() {
+        if filter_change::hold(store, &mapping.id)?.is_some()
+            || filter_change::pending_archive(state_dir, &mapping.id)?
+        {
+            if matches!(
+                mapping.state.execution,
+                Execution::Running | Execution::Stopping
+            ) {
+                mapping.last_run_outcome = Some(RunOutcome::Stopped);
+                mapping.last_run_completed_at = Some(now.clone());
+                mapping.last_run_summary_text = Some(STOPPED_DETAIL.into());
+            }
             mapping.state.execution = Execution::Idle;
             mapping.updated_at = now.clone();
             store.update_mapping_runtime(&mapping)?;
@@ -7560,9 +7634,7 @@ fn recover_setup_archives(
     let mut originals = BTreeMap::new();
     let mut problems = BTreeMap::new();
     for mapping in store.list_mappings()? {
-        if mapping.state.readiness() == Readiness::Unconfigured
-            || mapping.archive_folders.is_empty()
-        {
+        if mapping.state.readiness() == Readiness::Unconfigured {
             continue;
         }
         let journal = setup_archive_journal(state_dir, &mapping);
@@ -8060,11 +8132,21 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .archive_progress
             .as_ref()
             .filter(|job| job.mapping_id == m.id);
-        for folder in m
+        let folders = m
             .archive_folders
             .iter()
             .filter(|(_, choice)| choice.origin != ArchiveChoiceOrigin::Declined)
             .map(|(folder, _)| folder)
+            .chain(
+                original_records
+                    .into_iter()
+                    .flatten()
+                    .map(|item| &item.subfolder),
+            )
+            .chain(underway.into_iter().map(|item| &item.folder))
+            .collect::<BTreeSet<_>>();
+        for folder in folders
+            .into_iter()
             .filter(|_| m.state.readiness() != Readiness::Unconfigured)
         {
             if let Some(active) = underway.filter(|job| &job.folder == folder) {
@@ -8094,7 +8176,7 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                     .map(|record| record.bytes),
             });
         }
-        if underway.is_some() {
+        if underway.is_some() && !guard.filter_change_running(&m.id) {
             m.state.execution = if guard.active_init_attempt.is_some() {
                 Execution::Running
             } else {
@@ -8295,17 +8377,23 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .collect();
 
         views.push(MappingStatusSnapshot {
+            archive_move_held: open_cases
+                .iter()
+                .any(|case| case.reason_kind == filter_change::ARCHIVE_HOLD),
             filter_migration_held: open_cases
                 .iter()
                 .any(|case| case.reason_kind == FILTER_MIGRATION_HOLD),
             filter_migration_phase: guard
                 .active_filter_change
                 .as_ref()
-                .filter(|active| active.mapping_id == m.id)
+                .filter(|active| active.mapping_id == m.id && !active.archive)
                 .map(|active| active.phase)
                 .or_else(|| {
                     guard.job_queue.iter().find_map(|job| match &job.kind {
-                        QueuedJobKind::FilterChange(change) if job.mapping_id == m.id => {
+                        QueuedJobKind::FilterChange(change)
+                            if job.mapping_id == m.id
+                                && !matches!(change, FilterJob::Archive { .. }) =>
+                        {
                             Some(change.phase())
                         }
                         _ => None,
@@ -9215,6 +9303,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             mapping_id: job.mapping_id.clone(),
                             control: control.clone(),
                             phase: change.phase(),
+                            archive: matches!(change, FilterJob::Archive { .. }),
                         });
                         guard.worker_busy = true;
                         DequeueOutcome::FilterChange(job.mapping_id, change.clone(), control)
@@ -9604,6 +9693,8 @@ fn claim_and_prepare_locked(
 enum RunPurpose {
     Bisync(RunMode),
     MoveExcluded,
+    MoveArchive,
+    ArchiveRebaseline,
 }
 
 fn prepare_run_locked(
@@ -9614,10 +9705,21 @@ fn prepare_run_locked(
     purpose: RunPurpose,
     first_sync: Option<&FirstSyncRequest>,
 ) -> Result<PreparedRun, ManagerError> {
+    if filter_change::pending_archive(&inner.state_dir, &mapping.id)?
+        && !guard
+            .active_filter_change
+            .as_ref()
+            .is_some_and(|active| active.archive && active.mapping_id == mapping.id)
+    {
+        return Err(filter_change::rejected(
+            "Finish the pending archive before syncing or changing this folder.",
+        ));
+    }
     guard.skip_baselines.remove(&mapping.id);
     let mode = match purpose {
         RunPurpose::Bisync(mode) => mode,
-        RunPurpose::MoveExcluded => RunMode::Normal,
+        RunPurpose::MoveExcluded | RunPurpose::MoveArchive => RunMode::Normal,
+        RunPurpose::ArchiveRebaseline => RunMode::Initialize(InitPreference::Path1),
     };
     let is_init =
         matches!(mode, RunMode::Initialize(_)) && !guard.filter_change_running(&mapping.id);
@@ -9705,6 +9807,8 @@ fn prepare_run_locked(
 
     let mode_label = match purpose {
         RunPurpose::MoveExcluded => "filter_move",
+        RunPurpose::MoveArchive => "archive_move",
+        RunPurpose::ArchiveRebaseline => "archive_rebaseline",
         RunPurpose::Bisync(RunMode::Normal) => "normal",
         RunPurpose::Bisync(RunMode::Initialize(InitPreference::Path1)) => "init_path1",
         RunPurpose::Bisync(RunMode::Initialize(InitPreference::Path2)) => "init_path2",
@@ -9721,8 +9825,10 @@ fn prepare_run_locked(
         started_at: started_at.clone(),
         finished_at: None,
         workdir_path: match purpose {
-            RunPurpose::MoveExcluded => run_dir.clone(),
-            RunPurpose::Bisync(_) => generation.workdir_path.clone(),
+            RunPurpose::MoveExcluded | RunPurpose::MoveArchive => run_dir.clone(),
+            RunPurpose::Bisync(_) | RunPurpose::ArchiveRebaseline => {
+                generation.workdir_path.clone()
+            }
         },
         backup_dir1: backup_dir1.clone(),
         backup_dir2: backup_dir2_str,
@@ -11799,6 +11905,7 @@ mod tests {
                 mapping_id: id.clone(),
                 control: control.clone(),
                 phase: FilterMigrationPhase::CatchUp,
+                archive: false,
             });
         }
 

@@ -649,6 +649,7 @@ mod tests {
             intent,
             scheduling_enabled: false,
             filter_migration_held: false,
+            archive_move_held: false,
             filter_migration_phase: None,
             schedule_interval_secs: 300,
             next_poll_at: None,

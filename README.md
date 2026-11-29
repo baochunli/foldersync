@@ -180,8 +180,10 @@ receive the same verified ZIPs through ordinary two-way sync.
 
 After setup, open a synced folder's page to see **Archive suggestions** for
 top-level folders that meet the same file count and age rule. **Not now** hides
-a suggestion until its included files change. Suggestions leave your files
-untouched.
+a suggestion until its included files change. Choose **Archive this folder…**
+to review the files, size, and destinations before creating a ZIP. FolderSync
+moves the Mac originals to **Archived Originals** and the Drive copies to the
+mapping's **Recovery** folder.
 [Using FolderSync](docs/household-guide.md)
 
 ## Development

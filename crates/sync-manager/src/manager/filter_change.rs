@@ -9,6 +9,10 @@ use rclone_adapter::{
 use super::*;
 use crate::init::{DRIVE_RENAME_NEXT_STEP, drive_name_finding};
 
+mod archive_later;
+pub use archive_later::ArchiveLaterReview;
+pub(super) use archive_later::{ARCHIVE_HOLD, pending_archive, resume_archive_kind};
+
 pub(super) const FILTER_MIGRATION_HOLD: &str = "filter_migration";
 const MANIFEST: &str = "filter-migration.json";
 
@@ -37,6 +41,9 @@ pub(super) enum FilterJob {
     },
     Finish,
     Restore,
+    Archive {
+        restore: bool,
+    },
 }
 
 impl FilterJob {
@@ -45,6 +52,7 @@ impl FilterJob {
             Self::Apply { .. } => FilterMigrationPhase::CatchUp,
             Self::Finish => FilterMigrationPhase::MovingToRecovery,
             Self::Restore => FilterMigrationPhase::Restoring,
+            Self::Archive { .. } => FilterMigrationPhase::Checking,
         }
     }
 }
@@ -53,6 +61,7 @@ pub(super) struct ActiveFilterChange {
     pub(super) mapping_id: MappingId,
     pub(super) control: ProcessControl,
     pub(super) phase: FilterMigrationPhase,
+    pub(super) archive: bool,
 }
 
 impl SharedState {
@@ -1120,6 +1129,10 @@ pub(super) fn run_job(
         mapping_id: &mapping_id,
         control: &control,
     };
+    if let FilterJob::Archive { restore } = job {
+        archive_later::run(&migration, restore);
+        return;
+    }
     let result = match job {
         FilterJob::Apply {
             generation_id,
@@ -1127,6 +1140,7 @@ pub(super) fn run_job(
         } => migration.apply(generation_id, exclusions),
         FilterJob::Finish => migration.recover(false),
         FilterJob::Restore => migration.recover(true),
+        FilterJob::Archive { .. } => unreachable!(),
     };
     let mut guard = inner.state.lock().unwrap();
     if let Err(err) = result {

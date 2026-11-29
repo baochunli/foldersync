@@ -34,8 +34,8 @@ use sync_core::{
 };
 use sync_manager::{
     AccountError, AccountRecord, AccountService, AccountServiceConfig, AddDriveAccountRequest,
-    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveState, ArchiveSuggestion,
-    BisyncLauncher, CollectionCandidate, CommandOutcome, ControlledShutdownOutcome,
+    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveFolderListing, ArchiveLaterReview,
+    ArchiveState, BisyncLauncher, CollectionCandidate, CommandOutcome, ControlledShutdownOutcome,
     DarwinFinderNotifier, DriveAuthorization, FilterChangePreview, FilterMigrationPhase,
     FinderActionDispatch, FinderNotifier, FolderSizeSnapshot, FolderSizeStatus,
     ImportAccountRequest, InitializeCommand, ManagerConfig, ManagerError, ManagerEvent,
@@ -48,10 +48,10 @@ use sync_manager::{
 
 use crate::{
     contract::{
-        AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveSuggestions,
-        AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate, DemoPreset,
-        FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize, IconKind,
-        InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
+        AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveReviewDetails,
+        ArchiveSuggestions, AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate,
+        DemoPreset, FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize,
+        IconKind, InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
         RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
         RunPhase, RunRecordSnapshot, STOPPED_RUN_MESSAGE, ScheduledCheck, ScreenRoute,
         StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
@@ -212,7 +212,7 @@ enum WorkerCmd {
     WizardProgress(u64, String, usize),
     WizardWaiting(u64, String, Option<MappingId>),
     WizardChecked(u64, Option<Box<WizardCheckResult>>),
-    ArchiveSuggestionsChecked(Result<Vec<ArchiveSuggestion>, String>),
+    ArchiveDetailChecked(Result<ArchiveDetailResult, String>),
     AuthorizationReady(SecretString),
     AccountOperationFinished(Result<AccountRecord, String>),
     SystemActionCompleted {
@@ -224,6 +224,23 @@ enum WorkerCmd {
         timeout: Duration,
     },
     ShutdownNow,
+}
+
+enum ArchiveDetailResult {
+    List(ArchiveFolderListing),
+    Review(ArchiveLaterReview),
+}
+
+enum ArchiveDetailRequest {
+    List {
+        mapping_id: MappingId,
+        refresh: bool,
+    },
+    Review {
+        mapping_id: MappingId,
+        folder: String,
+        originals: Option<PathBuf>,
+    },
 }
 
 struct WorkerWakeState {
@@ -679,8 +696,9 @@ struct WorkerState {
     wizard_inventory: Arc<Mutex<WizardInventoryCache>>,
     running_wizard_check: Option<RunningWizardCheck>,
     archive_suggestions: Option<ArchiveSuggestions>,
-    archive_suggestion_request: Option<(MappingId, bool)>,
+    archive_suggestion_request: Option<ArchiveDetailRequest>,
     archive_suggestion_worker: Option<(ProcessControl, JoinHandle<()>)>,
+    archive_review: Option<ArchiveLaterReview>,
     requested_folder_size: Option<String>,
     inspected_run: Option<InspectedRunSnapshot>,
     recovery_checklist: Option<RecoveryChecklistData>,
@@ -761,6 +779,7 @@ fn manager_worker_main(
         archive_suggestions: None,
         archive_suggestion_request: None,
         archive_suggestion_worker: None,
+        archive_review: None,
         requested_folder_size: None,
         inspected_run: None,
         recovery_checklist: None,
@@ -894,7 +913,7 @@ fn manager_worker_main(
                         need_emit = true;
                     }
                 }
-                WorkerCmd::ArchiveSuggestionsChecked(result) => {
+                WorkerCmd::ArchiveDetailChecked(result) => {
                     if let Some((control, worker)) = state.archive_suggestion_worker.take() {
                         let _ = worker.join();
                         if control.check().is_ok()
@@ -902,7 +921,17 @@ fn manager_worker_main(
                         {
                             view.checking = false;
                             match result {
-                                Ok(suggestions) => view.suggestions = suggestions,
+                                Ok(ArchiveDetailResult::List(listing)) => {
+                                    view.suggestions = listing.suggestions;
+                                    view.eligible = listing.eligible;
+                                }
+                                Ok(ArchiveDetailResult::Review(review)) => {
+                                    view.review = Some(ArchiveReviewDetails {
+                                        candidate: review.candidate.clone(),
+                                        holding_path: review.holding_path.clone(),
+                                    });
+                                    state.archive_review = Some(review);
+                                }
                                 Err(message) => view.message = Some(message),
                             }
                             need_emit = true;
@@ -1313,6 +1342,7 @@ fn activity_run_start_message(mode: &str, mapping_name: &str) -> String {
         "filter_move" => {
             format!("Moving newly excluded items out of Google Drive for {mapping_name}.")
         }
+        "archive_rebaseline" => format!("Checking the synced archive for {mapping_name}."),
         _ => format!("Sync started for {mapping_name}."),
     }
 }
@@ -1641,9 +1671,67 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             state.name_rename_history.remove(&mapping_id);
             true
         }
-        ManagerEvent::RecoveryOpened {
-            mapping_id, cause, ..
+        ManagerEvent::ArchiveStarted {
+            mapping_id, folder, ..
         } => {
+            let name = activity_mapping_name(state, &mapping_id);
+            push_ui_event(
+                state,
+                format!("Preparing to archive {folder} in {name}."),
+                Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+            );
+            true
+        }
+        ManagerEvent::ArchiveStopped { mapping_id, .. } => {
+            state.recent_runs_dirty = true;
+            let name = activity_mapping_name(state, &mapping_id);
+            push_ui_event(
+                state,
+                format!("Archive stopped for {name}. FolderSync will continue at the next sync."),
+                Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+            );
+            true
+        }
+        ManagerEvent::ArchiveCompleted {
+            mapping_id,
+            folder,
+            files,
+            ..
+        } => {
+            state.recent_runs_dirty = true;
+            if let Some(view) = &mut state.archive_suggestions
+                && view.mapping_id == mapping_id
+            {
+                view.eligible.retain(|item| item.name != folder);
+                view.suggestions
+                    .retain(|item| item.candidate.name != folder);
+            }
+            let count = crate::contract::format_count(files);
+            let unit = if files == 1 { "file" } else { "files" };
+            push_ui_event(
+                state,
+                format!(
+                    "Archived {folder} as {folder}.zip — {count} {unit} moved to Archived Originals"
+                ),
+                Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+            );
+            true
+        }
+        ManagerEvent::RecoveryOpened {
+            mapping_id,
+            cause,
+            reason_kind,
+            ..
+        } => {
+            if reason_kind == "archive_later" {
+                let name = activity_mapping_name(state, &mapping_id);
+                push_ui_event(
+                    state,
+                    format!("Archive needs review for {name}. {cause}"),
+                    Some(("Open".into(), ScreenRoute::MappingDetail(mapping_id))),
+                );
+                return true;
+            }
             state.recent_runs_dirty = true;
             if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id)
                 && state.wizard.filter_migration_progress.is_none()
@@ -1781,6 +1869,8 @@ fn handle_ui_command(
             | UiCommand::CheckArchiveSuggestions { .. }
             | UiCommand::CancelArchiveSuggestionCheck(_)
             | UiCommand::DismissArchiveSuggestion { .. }
+            | UiCommand::ReviewArchive { .. }
+            | UiCommand::CancelArchiveReview(_)
     ) {
         state.status_notice = None;
         state.action_error = None;
@@ -1833,12 +1923,19 @@ fn handle_ui_command(
             if let Some((control, _)) = &state.archive_suggestion_worker {
                 control.cancel();
             }
-            state.archive_suggestion_request = Some((mapping_id.clone(), refresh));
+            state.archive_suggestion_request = Some(ArchiveDetailRequest::List {
+                mapping_id: mapping_id.clone(),
+                refresh,
+            });
+            state.archive_review = None;
             state.archive_suggestions = Some(ArchiveSuggestions {
                 mapping_id,
                 checking: true,
                 suggestions: Vec::new(),
                 message: None,
+                eligible: Vec::new(),
+                reviewing: None,
+                review: None,
             });
             (None, None)
         }
@@ -1853,6 +1950,7 @@ fn handle_ui_command(
                 }
                 state.archive_suggestion_request = None;
                 state.archive_suggestions = None;
+                state.archive_review = None;
             }
             (None, None)
         }
@@ -1873,6 +1971,81 @@ fn handle_ui_command(
                     view.suggestions
                         .retain(|item| item.candidate.name != folder);
                 }
+            }
+            (None, None)
+        }
+        UiCommand::ReviewArchive {
+            mapping_id,
+            folder,
+            originals,
+        } => {
+            if let Some(view) = state
+                .archive_suggestions
+                .as_mut()
+                .filter(|view| view.mapping_id == mapping_id)
+            {
+                if let Some((control, _)) = &state.archive_suggestion_worker {
+                    control.cancel();
+                }
+                view.checking = true;
+                view.message = None;
+                view.review = None;
+                state.archive_review = None;
+                view.reviewing = Some(folder.clone());
+                state.archive_suggestion_request = Some(ArchiveDetailRequest::Review {
+                    mapping_id,
+                    folder,
+                    originals: originals.map(PathBuf::from),
+                });
+            }
+            (None, None)
+        }
+        UiCommand::CancelArchiveReview(id) => {
+            if let Some(view) = state
+                .archive_suggestions
+                .as_mut()
+                .filter(|view| view.mapping_id == id)
+                && view.reviewing.is_some()
+            {
+                if let Some((control, _)) = &state.archive_suggestion_worker {
+                    control.cancel();
+                }
+                state.archive_suggestion_request = None;
+                view.checking = false;
+                view.reviewing = None;
+                view.review = None;
+                state.archive_review = None;
+                view.message = None;
+            }
+            (None, None)
+        }
+        UiCommand::StartArchive(id) => {
+            if let (Some(mgr), Some(view)) = (&state.mgr, &mut state.archive_suggestions)
+                && view.mapping_id == id
+                && !view.checking
+                && let Some(review) = state.archive_review.take()
+            {
+                if let Err(error) = mgr.archive_later(review.clone()) {
+                    view.message = Some(error.cause());
+                    state.archive_review = Some(review);
+                } else {
+                    view.reviewing = None;
+                    view.review = None;
+                }
+            }
+            (None, None)
+        }
+        UiCommand::ResolveArchive {
+            mapping_id,
+            restore,
+        } => {
+            if let Some(mgr) = &state.mgr {
+                let result = if restore {
+                    mgr.restore_archive_later(&mapping_id)
+                } else {
+                    mgr.finish_archive_later(&mapping_id)
+                };
+                record_mgr_result(state, result);
             }
             (None, None)
         }
@@ -4064,8 +4237,7 @@ fn start_archive_suggestions(state: &mut WorkerState) {
     if state.archive_suggestion_worker.is_some() {
         return;
     }
-    let (Some(mgr), Some((mapping_id, refresh))) =
-        (state.mgr.clone(), state.archive_suggestion_request.take())
+    let (Some(mgr), Some(request)) = (state.mgr.clone(), state.archive_suggestion_request.take())
     else {
         return;
     };
@@ -4073,10 +4245,29 @@ fn start_archive_suggestions(state: &mut WorkerState) {
     let scan_control = control.clone();
     let inbox = state.inbox.clone();
     let worker = thread::spawn(move || {
-        let result = mgr
-            .archive_suggestions(&mapping_id, refresh, &scan_control)
-            .map_err(|error| error.cause());
-        inbox.push_cmd(WorkerCmd::ArchiveSuggestionsChecked(result));
+        let result = match request {
+            ArchiveDetailRequest::List {
+                mapping_id,
+                refresh,
+            } => mgr
+                .archive_folder_listing(&mapping_id, refresh, &scan_control)
+                .map(ArchiveDetailResult::List),
+            ArchiveDetailRequest::Review {
+                mapping_id,
+                folder,
+                originals,
+            } => mgr
+                .preview_archive_later_controlled(
+                    &mapping_id,
+                    &folder,
+                    originals.as_deref(),
+                    &scan_control,
+                )
+                .map(ArchiveDetailResult::Review),
+        };
+        inbox.push_cmd(WorkerCmd::ArchiveDetailChecked(
+            result.map_err(|error| error.cause()),
+        ));
     });
     state.archive_suggestion_worker = Some((control, worker));
 }
@@ -4084,6 +4275,7 @@ fn start_archive_suggestions(state: &mut WorkerState) {
 fn finish_archive_suggestions(state: &mut WorkerState) {
     state.archive_suggestion_request = None;
     state.archive_suggestions = None;
+    state.archive_review = None;
     if let Some((control, worker)) = state.archive_suggestion_worker.take() {
         control.cancel();
         let _ = worker.join();
@@ -5355,6 +5547,7 @@ fn project_ui_snapshot(
             available_actions: available_actions(&mapping_state),
             scheduling_enabled: m.scheduling_enabled,
             filter_migration_held: m.filter_migration_held,
+            archive_move_held: m.archive_move_held,
             volume_issue: (m.readiness == Readiness::VolumeUnavailable)
                 .then(|| m.status_text.trim_end_matches(" (paused)").to_owned()),
             schedule_minutes: (m.schedule_interval_secs / 60).max(1) as u32,

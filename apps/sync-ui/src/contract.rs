@@ -479,6 +479,7 @@ pub struct MappingSnapshot {
     pub available_actions: Vec<AvailableAction>,
     pub scheduling_enabled: bool,
     pub filter_migration_held: bool,
+    pub archive_move_held: bool,
     pub volume_issue: Option<String>,
     pub schedule_minutes: u32,
     pub next_check_label: String,
@@ -2048,6 +2049,15 @@ pub struct ArchiveSuggestions {
     pub checking: bool,
     pub suggestions: Vec<ArchiveSuggestion>,
     pub message: Option<String>,
+    pub eligible: Vec<ArchiveCandidate>,
+    pub reviewing: Option<String>,
+    pub review: Option<ArchiveReviewDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveReviewDetails {
+    pub candidate: ArchiveCandidate,
+    pub holding_path: PathBuf,
 }
 
 /// Immutable snapshot delivered from the manager (or demo source) to the UI.
@@ -2229,6 +2239,17 @@ pub enum UiCommand {
         mapping_id: MappingId,
         folder: String,
         fingerprint: String,
+    },
+    ReviewArchive {
+        mapping_id: MappingId,
+        folder: String,
+        originals: Option<String>,
+    },
+    CancelArchiveReview(MappingId),
+    StartArchive(MappingId),
+    ResolveArchive {
+        mapping_id: MappingId,
+        restore: bool,
     },
     PreviewFilterChange,
     ApplyFilterChange,

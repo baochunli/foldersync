@@ -1575,7 +1575,7 @@ fn render_step_subfolders(
                 card.child(
                     text(concat!(
                         "Archive options appear only when the Google Drive folder is empty. ",
-                        "Archive suggestions for synced folders appear on the folder's page."
+                        "After the first sync, you can archive folders from the folder's page."
                     ))
                     .text_size(px(S_SMALL))
                     .text_color(p.muted)
@@ -3730,7 +3730,7 @@ mod tests {
         assert!(content(&app).contains(note));
         assert!(
             content(&app)
-                .contains("Archive suggestions for synced folders appear on the folder's page.")
+                .contains("After the first sync, you can archive folders from the folder's page.")
         );
         for choice in ["Empty Drive", "Local fixture", "Edit filters"] {
             let mut app = start();

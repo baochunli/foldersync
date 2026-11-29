@@ -26,7 +26,9 @@ pub use accounts::{
     DriveAuthorization, ImportAccountRequest, PasswordCommandFactory,
     RESERVED_LOCAL_FIXTURE_ACCOUNT_ID, SkippedCollection,
 };
-pub use archive_setup::{ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveSuggestion};
+pub use archive_setup::{
+    ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveFolderListing, ArchiveSuggestion,
+};
 pub use archive_transaction::ArchivedOriginal;
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::ManagerError;
@@ -48,12 +50,12 @@ pub use launcher::{
     RealBisyncLauncher,
 };
 pub use manager::{
-    AddMappingCommand, CommandAcceptance, CommandOutcome, ControlledShutdownOutcome,
-    ExclusionMatch, FilterChangePreview, FilterMigrationPhase, FinderActionDispatch,
-    InitializeCommand, ManagerCommand, ManagerConfig, OperationCanceller, OperationHandle,
-    PreflightPhase, PreflightPreview, PreparedDraft, PreparedFirstSync, RecoveryCaseView,
-    RecoveryCopyEntry, RecoveryCopySide, RecoveryReport, RemoteEndpoint, SyncManager,
-    WizardInventoryCache,
+    AddMappingCommand, ArchiveLaterReview, CommandAcceptance, CommandOutcome,
+    ControlledShutdownOutcome, ExclusionMatch, FilterChangePreview, FilterMigrationPhase,
+    FinderActionDispatch, InitializeCommand, ManagerCommand, ManagerConfig, OperationCanceller,
+    OperationHandle, PreflightPhase, PreflightPreview, PreparedDraft, PreparedFirstSync,
+    RecoveryCaseView, RecoveryCopyEntry, RecoveryCopySide, RecoveryReport, RemoteEndpoint,
+    SyncManager, WizardInventoryCache,
 };
 pub use name_transaction::{NameRename, NameRenameBatch};
 pub use platform::{
