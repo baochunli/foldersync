@@ -127,6 +127,20 @@ independent clients and omits cross-account recovery.
    the skipped scenarios. A successful subset reports `PASS (subset)`.
    The nightly job runs the full suite for the configured accounts.
 
+   For an owner-run before-and-after listing comparison, use this opt-in
+   scenario with the baseline and candidate `sync-cli` builds in separate
+   qualification homes. Use the same disposable parent, OAuth client, and
+   seed. The runner initializes a fresh fixture with 512 files in 144 nested
+   directories and times the listing phase of three successful no-change
+   bisync runs. Compare `outcomes.listing_timing.samples` in each run's
+   `drive-evidence.json`. Each sample records seconds and whether its argv
+   included `--fast-list`. Add `--dry-run` to preview the fixture and sample count.
+
+   ```bash
+   tests/qualification/run-drive.sh --qual-home "$QUAL_HOME" \
+     --only drive_bisync_listing_timing
+   ```
+
    The cleanup row in `drive-evidence.json` lists `recorded_fixture_ids`
    and the `drive_trash` result for each ID. Cleanup requires the sentinel
    and the original `Data` folder ID for each fixture, verifies its direct

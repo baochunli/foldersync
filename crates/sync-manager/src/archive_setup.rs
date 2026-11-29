@@ -110,8 +110,7 @@ fn check_zip_name(zip: &str, names: &[String], folder: &str) -> Result<(), Manag
 
 pub(crate) fn check_archive_selection(
     root: &Path,
-    volume: &Path,
-    collection: &CloudCollection,
+    holding_folder: &Path,
     folder: &str,
     exclusions: &BTreeSet<String>,
     remote_names: &[String],
@@ -128,7 +127,7 @@ pub(crate) fn check_archive_selection(
             "Archive creation cannot verify the exclusion pattern `{pattern}`."
         )));
     }
-    let holding_path = check_archive_paths(root, volume, collection_name(collection), folder)?;
+    let holding_path = check_archive_paths(root, holding_folder, folder)?;
     let zip = format!("{folder}.zip");
     if archive_excluded(&zip, exclusions) {
         return Err(archive_rejected(format!(

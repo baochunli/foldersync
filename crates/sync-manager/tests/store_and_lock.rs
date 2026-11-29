@@ -91,8 +91,13 @@ fn migrations_from_empty_db_create_all_section6_tables_and_reject_downgrade() {
 
     let store = SqliteStateStore::open(&db_path).expect("initial open should run migrations");
     let migrations = store.applied_migrations().unwrap();
-    assert!(!migrations.is_empty());
-    assert_eq!(migrations[0].0, 1);
+    assert_eq!(
+        migrations
+            .iter()
+            .map(|(version, _)| *version)
+            .collect::<Vec<_>>(),
+        (1..=11).collect::<Vec<_>>()
+    );
 
     let mut tables = store.table_names().unwrap();
     tables.sort();
@@ -316,4 +321,106 @@ fn add_mapping_rejects_overlapping_local_roots_and_missing_dirs() {
         "expected validation error for overlapping local root, got {err:?}"
     );
     mgr.shutdown().unwrap();
+}
+
+#[test]
+fn default_recovery_folder_validates_and_suggests_for_new_mappings_only() {
+    let fx = FixtureDirs::new();
+    let manager =
+        SyncManager::open(fx.config_with_fake(Arc::new(FakeBisyncLauncher::new()))).unwrap();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    let root = fs::canonicalize(fx._tmp.path()).unwrap();
+    let preferred = root.join("Backup");
+    fs::create_dir(&preferred).unwrap();
+    let override_path = preferred.join("Chairs");
+    let existing = AddMappingCommand::local_fixture(
+        "existing",
+        "local-1",
+        "Data/Existing",
+        &fx.local_dir,
+        &fx.remote_dir,
+        &fx.local_recovery,
+        &fx.remote_recovery,
+    )
+    .unwrap();
+    manager.add_mapping(existing).unwrap();
+
+    let link = root.join("Link");
+    std::os::unix::fs::symlink(&preferred, &link).unwrap();
+    let nested = fx.local_dir.join("Nested");
+    fs::create_dir(&nested).unwrap();
+    for invalid in [
+        PathBuf::from("relative"),
+        nested,
+        root.clone(),
+        link,
+        root.join("Missing"),
+    ] {
+        assert!(manager.set_default_recovery_folder(Some(invalid)).is_err());
+    }
+    assert_eq!(manager.snapshot().default_recovery_folder, None);
+
+    let selected = root.join("another/Chairs");
+    fs::create_dir_all(&selected).unwrap();
+    assert_eq!(
+        manager.suggest_local_recovery_folder(&selected).unwrap(),
+        None
+    );
+    manager
+        .set_default_recovery_folder(Some(preferred.clone()))
+        .unwrap();
+    assert_eq!(
+        manager.suggest_local_recovery_folder(&selected).unwrap(),
+        Some(override_path.clone())
+    );
+
+    let draft_local = root.join("draft-local");
+    let draft_remote = root.join("draft-remote");
+    let draft_remote_recovery = root.join("draft-remote-recovery");
+    for path in [&draft_local, &draft_remote, &draft_remote_recovery] {
+        fs::create_dir(path).unwrap();
+    }
+    let draft = AddMappingCommand::local_fixture(
+        "draft",
+        "local-1",
+        "Data/Draft",
+        &draft_local,
+        &draft_remote,
+        &override_path,
+        &draft_remote_recovery,
+    )
+    .unwrap();
+    manager.save_draft_mapping(draft).unwrap();
+    assert_eq!(
+        manager.suggest_local_recovery_folder(&selected).unwrap(),
+        Some(preferred.join("Chairs (2)"))
+    );
+
+    fs::rename(&preferred, root.join("Disconnected")).unwrap();
+    assert!(
+        manager
+            .suggest_local_recovery_folder(&selected)
+            .unwrap_err()
+            .cause()
+            .contains("unavailable")
+    );
+    manager.set_default_recovery_folder(None).unwrap();
+    assert_eq!(
+        manager.suggest_local_recovery_folder(&selected).unwrap(),
+        None
+    );
+    let mappings = manager.list_mappings_records().unwrap();
+    assert!(
+        mappings.iter().any(|mapping| mapping.id.as_str() == "draft"
+            && mapping.local_recovery_root == override_path)
+    );
+    assert!(
+        mappings
+            .iter()
+            .any(|mapping| mapping.id.as_str() == "existing"
+                && mapping.local_recovery_root == root.join("local_recovery"))
+    );
+    manager.shutdown().unwrap();
 }

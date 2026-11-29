@@ -11,14 +11,15 @@ use sync_core::{
     archive::ArchiveCandidate, policy::ARCHIVE_MIN_FILES,
 };
 use sync_manager::{
-    ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase, init::SuggestedFolderInventory,
+    ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase, NameRename,
+    init::SuggestedFolderInventory,
 };
 
 use crate::contract::{
     AccountStatus, ArchiveBulkAction, FilterMigrationProgress, FolderSize, IconKind,
-    ReviewScenario, ScreenRoute, Tone, UiCommand, UiSnapshot, WizardDraft, WizardStep,
-    archive_percent, archive_progress_label, format_bytes, format_count, format_duration,
-    parse_wizard_patterns,
+    RecoveryVolume, ReviewScenario, ScreenRoute, Tone, UiCommand, UiSnapshot, WizardDraft,
+    WizardStep, archive_percent, archive_progress_label, format_bytes, format_count,
+    format_duration, parse_wizard_patterns,
 };
 use crate::screens::AppController;
 use crate::theme::{
@@ -32,6 +33,8 @@ use crate::theme::{
 pub fn wizard_view(ctrl: AppController) -> impl IntoElement {
     let pattern_input = signal(String::new());
     let pattern_error = signal(None::<&'static str>);
+    let show_all_name_renames = signal(false);
+    let show_all_filter_name_renames = signal(false);
     let new_folder_open = signal(false);
     let new_folder_name = signal(String::new());
     dynamic(move || {
@@ -49,8 +52,14 @@ pub fn wizard_view(ctrl: AppController) -> impl IntoElement {
         }
 
         if draft.changing_subfolders {
-            return render_filter_change(ctrl.clone(), &snap, pattern_input, pattern_error)
-                .into_element();
+            return render_filter_change(
+                ctrl.clone(),
+                &snap,
+                pattern_input,
+                pattern_error,
+                show_all_filter_name_renames,
+            )
+            .into_element();
         }
 
         let (title, subtitle) = match draft.step {
@@ -111,11 +120,20 @@ pub fn wizard_view(ctrl: AppController) -> impl IntoElement {
                 WizardStep::Location => {
                     render_step_location(ctrl.clone(), draft, snap.is_demo_mode)
                 }
-                WizardStep::Subfolders => {
-                    render_step_subfolders(ctrl.clone(), draft, pattern_input, pattern_error)
-                }
+                WizardStep::Subfolders => render_step_subfolders(
+                    ctrl.clone(),
+                    draft,
+                    pattern_input,
+                    pattern_error,
+                    show_all_name_renames,
+                ),
                 WizardStep::Recovery => render_step_recovery(ctrl.clone(), draft),
-                WizardStep::Review => render_step_review(ctrl.clone(), draft, snap.is_demo_mode),
+                WizardStep::Review => render_step_review(
+                    ctrl.clone(),
+                    draft,
+                    snap.is_demo_mode,
+                    show_all_name_renames,
+                ),
                 WizardStep::FirstSync => render_first_sync(ctrl.clone(), &snap),
             });
         }
@@ -202,6 +220,7 @@ fn render_filter_change(
     snap: &UiSnapshot,
     pattern_input: Signal<String>,
     pattern_error: Signal<Option<&'static str>>,
+    show_all_name_renames: Signal<bool>,
 ) -> View {
     let draft = &snap.wizard;
     let Some(mapping_id) = draft.editing_mapping_id.clone() else {
@@ -323,6 +342,12 @@ fn render_filter_change(
                 &check.message,
             ));
         }
+        if !review.name_renames.is_empty() {
+            checks = checks.child(render_name_rename_preview(
+                review.name_renames.clone(),
+                show_all_name_renames,
+            ));
+        }
         let can_apply = review.can_apply();
         let c_consent = ctrl.clone();
         if can_apply {
@@ -399,6 +424,7 @@ fn render_filter_change(
             draft,
             pattern_input,
             pattern_error,
+            show_all_name_renames,
         ));
         footer = footer.child(
             app_button(
@@ -1385,6 +1411,7 @@ fn render_step_subfolders(
     draft: &WizardDraft,
     pattern_input: Signal<String>,
     pattern_error: Signal<Option<&'static str>>,
+    show_all_name_renames: Signal<bool>,
 ) -> View {
     let p = Palette::current();
     // Fallback table of checkboxes with indentation per §5.4 (reliable keyboard focus & accessibility)
@@ -1633,7 +1660,14 @@ fn render_step_subfolders(
                         .text_size(px(S_SMALL))
                         .text_color(p.muted),
                 )
-                .child(controls),
+                .child(controls)
+                .when(count > 0, |summary| {
+                    summary.child(archive_destination_row(
+                        ctrl.clone(),
+                        draft,
+                        "wizard-subfolders-change-archived-originals",
+                    ))
+                }),
         );
     }
 
@@ -1848,19 +1882,6 @@ fn render_step_subfolders(
         side_card = side_card.child(render_suggestions(ctrl.clone(), draft));
     }
 
-    let name_check = if draft.found_name_issues.is_empty() {
-        check_row(IconKind::Check, p.ok, "No duplicate or clashing names.")
-    } else {
-        check_row(
-            IconKind::Octagon,
-            p.err,
-            &format!(
-                "{} duplicate or clashing names found: {}",
-                draft.found_name_issues.len(),
-                draft.found_name_issues.join(", ")
-            ),
-        )
-    };
     let symlink_check = if draft.found_symlinks.is_empty() {
         check_row(IconKind::Check, p.ok, "No symbolic links found.")
     } else {
@@ -1889,7 +1910,7 @@ fn render_step_subfolders(
         card()
         .flex_1()
         .child(card_title("What was found"))
-        .child(name_check)
+        .child(render_name_checks(draft, show_all_name_renames))
         .child(symlink_check)
         .child(check_row(
             IconKind::Alert,
@@ -2048,6 +2069,13 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
     let p = Palette::current();
     let c_change = ctrl.clone();
     let mut rec_checks = view().pt(px(8.0)).flex_col().gap(px(6.0));
+    if let Some(notice) = &draft.local_recovery_default_notice {
+        rec_checks = rec_checks.child(
+            text(notice.clone())
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+        );
+    }
     for chk in &draft.recovery_checks {
         rec_checks = rec_checks.child(check_row(
             if chk.ok {
@@ -2059,14 +2087,15 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
             &chk.message,
         ));
     }
-    rec_checks = rec_checks.child(check_row(
-        IconKind::Alert,
-        p.attn,
-        &format!(
-            "The local recovery folder is on {}. If that drive fails, its recovery copies are lost too. Keep a separate backup of files you can't replace.",
-            draft.volume_name
-        ),
-    ));
+    if let (Some(synced_volume), Some(recovery_volume)) =
+        (&draft.volume_identity, &draft.local_recovery_volume)
+    {
+        rec_checks = rec_checks.child(recovery_drive_row(
+            synced_volume,
+            &draft.volume_name,
+            recovery_volume,
+        ));
+    }
 
     card()
         .child(
@@ -2089,21 +2118,11 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
                     None,
                     None,
                     move || {
-                        let c = c_change.clone();
-                        let answer = pick_paths(
-                            OpenDialog::folders()
-                                .title("Choose local recovery folder")
-                                .button_label("Choose"),
+                        choose_folder(
+                            c_change.clone(),
+                            "Choose local recovery folder",
+                            UiCommand::WizardSetLocalRecoveryPath,
                         );
-                        spawn(async move {
-                            if let Ok(Some(paths)) = answer.await
-                                && let Some(first) = paths.first()
-                            {
-                                c.send(UiCommand::WizardSetLocalRecoveryPath(
-                                    first.to_string_lossy().into_owned(),
-                                ));
-                            }
-                        });
                     },
                 )),
         )
@@ -2121,6 +2140,93 @@ fn render_step_recovery(ctrl: AppController, draft: &WizardDraft) -> View {
                 .child(mono_text(draft.cloud_recovery_path.clone(), S_SMALL, p.fg)),
         )
         .child(rec_checks)
+}
+
+pub(super) fn choose_folder(
+    ctrl: AppController,
+    title: &'static str,
+    command: impl FnOnce(String) -> UiCommand + 'static,
+) {
+    let answer = pick_paths(OpenDialog::folders().title(title).button_label("Choose"));
+    spawn(async move {
+        if let Ok(Some(paths)) = answer.await
+            && let Some(first) = paths.first()
+        {
+            ctrl.send(command(first.to_string_lossy().into_owned()));
+        }
+    });
+}
+
+fn archive_destination_row(ctrl: AppController, draft: &WizardDraft, id: &'static str) -> View {
+    let p = Palette::current();
+    let mut row = view().flex_col().gap(px(4.0));
+    if let Some(path) = &draft.archive_holding_folder {
+        row = row.child(
+            text(format!("Originals move to: {}", path.display()))
+                .text_size(px(S_SMALL))
+                .text_color(p.fg),
+        );
+    }
+    for error in &draft.archive_errors {
+        row = row.child(check_row(IconKind::Octagon, p.err, error));
+    }
+    if draft.archive_holding_folder.is_none()
+        && draft.archive_errors.is_empty()
+        && draft.transition_check.is_none()
+    {
+        row = row.child(check_row(
+            IconKind::Octagon,
+            p.err,
+            "Could not check where the original folders will be kept.",
+        ));
+    }
+    row.child(
+        view().items_start().child(
+            app_button(
+                "Change…",
+                BtnKind::Default,
+                true,
+                draft.transition_check.is_some(),
+                None,
+                None,
+                move || {
+                    choose_folder(
+                        ctrl.clone(),
+                        "Choose archived originals folder",
+                        UiCommand::WizardSetArchivedOriginalsRoot,
+                    )
+                },
+            )
+            .test_id(id)
+            .accessibility_label("Change archived originals folder"),
+        ),
+    )
+}
+
+pub(super) fn recovery_drive_row(
+    synced_volume: &sync_core::VolumeIdentity,
+    synced_name: &str,
+    recovery: &RecoveryVolume,
+) -> View {
+    let p = Palette::current();
+    let recovery_name = &recovery.display_name;
+    if recovery.identity == *synced_volume {
+        check_row(
+            IconKind::Alert,
+            p.attn,
+            &format!(
+                "The local recovery folder is on {recovery_name}. If that drive fails, its recovery copies are lost too. Keep a separate backup of files you can't replace."
+            ),
+        )
+    } else {
+        check_row(
+            IconKind::Check,
+            p.ok,
+            &format!(
+                "The local recovery folder is on {recovery_name}, a different drive from {synced_name}."
+            ),
+        )
+    }
 }
 
 fn format_bytes_short(bytes: u64) -> String {
@@ -2157,7 +2263,12 @@ fn review_files_line(contains: &'static str, details: impl Into<SharedString>) -
         .tabular_nums()
 }
 
-fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -> View {
+fn render_step_review(
+    ctrl: AppController,
+    draft: &WizardDraft,
+    is_demo: bool,
+    show_all_name_renames: Signal<bool>,
+) -> View {
     let p = Palette::current();
     let cloud_path = draft
         .remote_folder_path
@@ -2288,7 +2399,7 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
             .child(
                 text("")
                     .child(mono_text(format!("Data/{}", draft.selected_folder), S_CAPTION, p.fg))
-                    .child(text(" is filled from the local folder. Local files are not changed by the first sync.")),
+                    .child(text(" is filled from the local folder.")),
             )
             .child(
                 text("A marker file is added to both sides so other computers can join. This is an estimate; files can change before the sync starts.")
@@ -2497,6 +2608,9 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
         root = root.child(scenario_bar);
     }
     root = root.child(sides).child(direction_card);
+    if !draft.name_renames.is_empty() || !draft.found_name_issues.is_empty() {
+        root = root.child(card().child(render_name_checks(draft, show_all_name_renames)));
+    }
     if draft.selected_archives().next().is_some() {
         let mut archives = card().child(card_title("Upload as archives"));
         let (files, bytes) = draft.selected_archives().fold((0_u64, 0_u64), |acc, item| {
@@ -2514,22 +2628,10 @@ fn render_step_review(ctrl: AppController, draft: &WizardDraft, is_demo: bool) -
             archives = archives.child(text(format!("{}.zip{choice}", item.name)).text_color(p.fg));
         }
         archives = archives.child(text(archive_file_summary(files, bytes)).text_color(p.fg));
-        if let Some(holding) = &draft.archive_holding_folder {
-            archives = archives.child(text(format!(
-                "Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip. The original folder is moved to {}; delete it there when you no longer need it.",
-                holding.display()
-            )).text_color(p.muted));
-        }
-        for error in &draft.archive_errors {
-            archives = archives.child(check_row(IconKind::Octagon, p.err, error));
-        }
-        if draft.archive_holding_folder.is_none() && draft.archive_errors.is_empty() {
-            archives = archives.child(check_row(
-                IconKind::Octagon,
-                p.err,
-                "Could not check where the original folders will be kept.",
-            ));
-        }
+        archives = archives.child(text(
+            "Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip. After first sync, you can move or delete the originals in Finder."
+        ).text_color(p.muted))
+            .child(archive_destination_row(ctrl.clone(), draft, "wizard-review-change-archived-originals"));
         root = root.child(archives);
     }
     root = root.child(details);
@@ -3184,6 +3286,83 @@ fn check_row(icon_kind: IconKind, tint: AdaptiveColor, message: &str) -> View {
         )
 }
 
+fn render_name_checks(draft: &WizardDraft, show_all_name_renames: Signal<bool>) -> View {
+    let p = Palette::current();
+    if draft.found_name_issues.is_empty() && draft.name_renames.is_empty() {
+        return check_row(IconKind::Check, p.ok, "No duplicate or clashing names.");
+    }
+
+    let mut checks = view().flex_col().w_full().min_w(px(0.0)).gap(px(4.0));
+    if !draft.name_renames.is_empty() {
+        checks = checks.child(render_name_rename_preview(
+            draft.name_renames.clone(),
+            show_all_name_renames,
+        ));
+    }
+    for problem in &draft.found_name_issues {
+        checks = checks.child(check_row(IconKind::Octagon, p.err, problem));
+    }
+    checks
+}
+
+fn render_name_rename_preview(
+    changes: Vec<NameRename>,
+    show_all: Signal<bool>,
+) -> impl IntoElement {
+    const PREVIEW_COUNT: usize = 3;
+    dynamic(move || {
+        let p = Palette::current();
+        let expanded = show_all.get();
+        let count = changes.len();
+        let subject = if count == 1 {
+            "1 name contains".to_owned()
+        } else {
+            format!("{count} names contain")
+        };
+        let mut preview = view()
+            .test_id("wizard-name-renames")
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .items_start()
+            .gap(px(3.0))
+            .child(check_row(
+                IconKind::Swap,
+                p.muted,
+                &format!("{subject} characters Google Drive or other computers can't use. FolderSync will replace them with “-”."),
+            ));
+        for change in changes
+            .iter()
+            .take(if expanded { count } else { PREVIEW_COUNT })
+        {
+            preview = preview.child(
+                mono_text(change.label(), S_SMALL, p.muted)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .pl(px(23.0)),
+            );
+        }
+        if count > PREVIEW_COUNT {
+            preview = preview.child(
+                link_button(
+                    if expanded {
+                        "Show fewer names"
+                    } else {
+                        "Show all names"
+                    },
+                    S_SMALL,
+                    move || {
+                        show_all.set(!expanded);
+                    },
+                )
+                .role(AccessibilityRole::Button)
+                .test_id("wizard-name-renames-toggle"),
+            );
+        }
+        preview
+    })
+}
+
 fn bullet(line: &str) -> View {
     let p = Palette::current();
     view()
@@ -3203,6 +3382,64 @@ fn bullet(line: &str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn RecoveryDriveFixture() -> impl IntoElement {
+        let demo = std::rc::Rc::new(crate::demo::DemoSource::default());
+        demo.dispatch(UiCommand::WizardSetLocalPath(
+            "/Volumes/WorkSSD/Projects".to_owned(),
+        ));
+        demo.dispatch(UiCommand::WizardSetStep(WizardStep::Recovery));
+        let ctrl = AppController::new_demo(demo);
+        let change_recovery = |label, path: &str| {
+            let ctrl = ctrl.clone();
+            let path = path.to_owned();
+            button()
+                .on_press(move || {
+                    ctrl.send(UiCommand::WizardSetLocalRecoveryPath(path.clone()));
+                })
+                .child(text(label))
+        };
+        view()
+            .child(change_recovery(
+                "Choose internal test folder",
+                "/Fixture/Recovery",
+            ))
+            .child(change_recovery(
+                "Choose disconnected test folder",
+                "/Volumes/PhotoSSD/Recovery",
+            ))
+            .child(wizard_view(ctrl))
+    }
+
+    #[test]
+    fn wizard_recovery_drive_updates_after_change_and_recheck() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<RecoveryDriveFixture>())).unwrap();
+        app.first_render().unwrap();
+        let warning = "If that drive fails, its recovery copies are lost too.";
+        let success =
+            "The local recovery folder is on Internal SSD, a different drive from WorkSSD.";
+        let content = |app: &Headless| app.screen().texts().join("\n");
+
+        assert!(content(&app).contains(&format!(
+            "The local recovery folder is on WorkSSD. {warning}"
+        )));
+        app.press("text:Choose internal test folder").unwrap();
+        assert!(content(&app).contains(success));
+        app.press("id:wizard-check-again").unwrap();
+        assert!(content(&app).contains(success));
+        assert!(!content(&app).contains(warning));
+
+        app.press("text:Choose disconnected test folder").unwrap();
+        app.press("id:wizard-check-again").unwrap();
+        assert!(content(&app).contains("Local recovery folder must be on a connected volume."));
+        assert!(!content(&app).contains("The local recovery folder is on"));
+    }
 
     #[component]
     fn SubfolderLayoutFixture() -> impl IntoElement {
@@ -3245,6 +3482,7 @@ mod tests {
         filter_snapshot.wizard.changing_subfolders = true;
         filter_snapshot.wizard.editing_mapping_id = Some(sync_core::MappingId::new("fixture"));
         filter_snapshot.wizard.filter_review = Some(crate::contract::FilterReview {
+            name_renames: Vec::new(),
             added: vec!["cache/**".into()],
             removed: Vec::new(),
             checks: Vec::new(),
@@ -3261,13 +3499,20 @@ mod tests {
                 &draft,
                 signal(String::new()),
                 signal(None),
+                signal(false),
             ))
-            .child(render_step_review(ctrl.clone(), &draft, false))
+            .child(render_step_review(
+                ctrl.clone(),
+                &draft,
+                false,
+                signal(false),
+            ))
             .child(render_filter_change(
                 ctrl,
                 &filter_snapshot,
                 signal(String::new()),
                 signal(None),
+                signal(false),
             ))
     }
 

@@ -634,7 +634,8 @@ pub struct NameFinding {
     pub next_step: String,
 }
 
-fn canonical_case_fold(s: &str) -> String {
+/// Returns the canonical caseless name key used by the collision validator.
+pub fn canonical_case_fold(s: &str) -> String {
     let nfd: String = s.nfd().collect();
     default_case_fold_str(&nfd).nfc().collect()
 }
@@ -695,9 +696,7 @@ pub fn validate_names<S: AsRef<str>>(relative_paths: &[S]) -> Vec<NameFinding> {
 
             let mut seen_bad_chars = BTreeSet::new();
             for ch in component.chars() {
-                if (ch == '\0' || ch.is_control() || RESERVED_FILENAME_CHARS.contains(&ch))
-                    && seen_bad_chars.insert(ch)
-                {
+                if is_reserved_filename_character(ch) && seen_bad_chars.insert(ch) {
                     findings.push(NameFinding {
                         kind: NameFindingKind::ReservedOrUnsupportedCharacter {
                             component: (*component).to_owned(),
@@ -797,4 +796,9 @@ pub fn validate_names<S: AsRef<str>>(relative_paths: &[S]) -> Vec<NameFinding> {
     }
 
     findings
+}
+
+/// Whether this character is rejected anywhere inside a file or folder name.
+pub fn is_reserved_filename_character(ch: char) -> bool {
+    ch.is_control() || RESERVED_FILENAME_CHARS.contains(&ch)
 }

@@ -25,6 +25,7 @@ import uuid
 from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -51,6 +52,10 @@ CLI_TIMEOUT = 750  # Manager allows up to 600 s for a sync plus Drive preflight.
 DRIVE_TIMEOUT = 180
 COLLECTION_VISIBILITY_TIMEOUT = 60
 BATCH_COUNT = 24
+LISTING_TIMING_BRANCHES = 16
+LISTING_TIMING_LEAVES_PER_BRANCH = 8
+LISTING_TIMING_FILES_PER_LEAF = 4
+LISTING_TIMING_RUNS = 3
 SENTINEL = "FOLDERSYNC-QUALIFICATION-DISPOSABLE"
 DRIVE_FOLDER = "application/vnd.google-apps.folder"
 DRIVE_SHORTCUT = "application/vnd.google-apps.shortcut"
@@ -75,6 +80,7 @@ SCENARIOS = {
     "native": "drive_native_document_and_shortcut",
     "replacement": "drive_folder_identity_hold",
     "two-account": "drive_two_account_ownership_and_recovery_move",
+    "listing-timing": "drive_bisync_listing_timing",
     "cleanup": "drive_cleanup",
 }
 REQUIRED_SCENARIOS = {"preflight", "cleanup"}
@@ -94,7 +100,8 @@ def select_scenarios(account_b: str | bool | None, only: set[str] | None) -> dic
         raise ValueError(f"{SCENARIOS['two-account']} requires a second account.")
     return {
         key: name for key, name in SCENARIOS.items()
-        if (key != "two-account" or account_b) and (only is None or key in REQUIRED_SCENARIOS or key in only)
+        if (key != "two-account" or account_b)
+        and (key in REQUIRED_SCENARIOS or (key != "listing-timing" if only is None else key in only))
     }
 
 
@@ -102,6 +109,15 @@ def skipped_scenarios(selected: dict[str, str], only: set[str] | None) -> list[s
     if only is None:
         return None
     return [name for key, name in SCENARIOS.items() if key not in selected]
+
+
+def listing_timing_plan() -> dict[str, int]:
+    leaves = LISTING_TIMING_BRANCHES * LISTING_TIMING_LEAVES_PER_BRANCH
+    return {
+        "files": leaves * LISTING_TIMING_FILES_PER_LEAF,
+        "directories": LISTING_TIMING_BRANCHES + leaves,
+        "runs": LISTING_TIMING_RUNS,
+    }
 
 
 def _normalize_os_root_alias(abs_path: str) -> str:
@@ -442,6 +458,12 @@ def transfer_progress(log_path: Path, expected_batch: set[str]) -> int:
             if isinstance(event, dict) and event.get("object") in expected_batch and event.get("msg", "").startswith("Copied ("):
                 completed.add(event["object"])
     return len(completed)
+
+
+def rclone_log_time(timestamp: str) -> datetime:
+    # Go emits up to nine fractional digits. Older Python versions require six.
+    timestamp = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"), timestamp)
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
 
 
 class DriveRunner:
@@ -1121,6 +1143,42 @@ class DriveQualification:
                 self.sync(client, key)
             self.checkpoint(key, f"cycle-{cycle}", clients, live, recovered, conflicts, reader)
 
+    def listing_timing(self) -> None:
+        key = "listing-timing"
+        client = self.clients[0]
+        files = [
+            f"branch-{branch:02d}/leaf-{leaf:02d}/file-{file:02d}.txt"
+            for branch in range(LISTING_TIMING_BRANCHES)
+            for leaf in range(LISTING_TIMING_LEAVES_PER_BRANCH)
+            for file in range(LISTING_TIMING_FILES_PER_LEAF)
+        ]
+        self.start(key, [client], files, filler=0)
+
+        samples = []
+        self.evidence.outcomes["listing_timing"] = {**listing_timing_plan(), "samples": samples}
+        start, end, unchanged = "Building Path1 and Path2 listings", "Path1 checking for diffs", "No changes found"
+        for _ in range(LISTING_TIMING_RUNS):
+            run_id = self.sync(client, key)["last_run_id"]
+            row, = run_rows(client, "SELECT log_path FROM runs WHERE id = ?", (run_id,))
+            log_path = Path(row["log_path"])
+            if not log_path.is_relative_to(client.state):
+                raise RuntimeError("The timed run log is outside qualification state.")
+            with os.fdopen(open_private_file(log_path, os.O_RDONLY), encoding="utf-8") as log:
+                markers = {
+                    event["msg"]: event.get("time") for event in map(json.loads, log)
+                    if event.get("msg") in (start, end, unchanged)
+                }
+            if not all(markers.get(marker) for marker in (start, end, unchanged)):
+                raise RuntimeError("The successful run did not record a complete no-change listing phase.")
+            started = rclone_log_time(markers[start])
+            finished = rclone_log_time(markers[end])
+            seconds = (finished - started).total_seconds()
+            if seconds < 0:
+                raise RuntimeError("The listing phase timestamps are out of order.")
+            with os.fdopen(open_private_file(log_path.with_name("argv.json"), os.O_RDONLY), encoding="utf-8") as argv:
+                fast_list = "--fast-list" in json.load(argv)["argv"]
+            samples.append({"run_id": run_id, "listing_seconds": round(seconds, 3), "fast_list": fast_list})
+
     def distinct(self) -> None:
         key = "distinct"
         a, b, _ = self.clients
@@ -1519,6 +1577,8 @@ class DriveQualification:
              "Move the original aside and create a same-name folder", self.replacement_hold),
             ("two-account", "Download A's original bytes from B's Drive recovery directory.",
              "B overwrites and deletes files uploaded by A", self.two_account),
+            ("listing-timing", "Time the listing phase for three no-change runs on the same nested fixture.",
+             "none", self.listing_timing),
             ("cleanup", "Remove this run's mappings and verify recoverable trash for its collection IDs.",
              "none", self.cleanup),
         ]
@@ -1665,6 +1725,7 @@ def show_plan(
             "Verify manual Run Now, recovery and the 24-hour deadline take the full path. "
             "Record no-change latency, API calls and independently measured full listing time.",
         ],
+        **({"listing_timing": listing_timing_plan()} if "listing-timing" in selected else {}),
         **paths,
     }, indent=2))
 
@@ -1761,7 +1822,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", help="Import-mode evidence directory")
     parser.add_argument("--seed", type=int, default=20261120)
     parser.add_argument("--sync-cli", type=Path, help="Import-mode executable sync-cli")
-    parser.add_argument("--only", metavar="SCENARIO[,SCENARIO...]", help="Run only the named scenarios plus preflight and cleanup")
+    parser.add_argument("--only", metavar="SCENARIO[,SCENARIO...]",
+                        help="Run only named scenarios plus preflight and cleanup (including opt-in drive_bisync_listing_timing)")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without launching any tools")
     args = parser.parse_args(argv)
     os.umask(0o077)

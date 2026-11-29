@@ -12,7 +12,8 @@ use std::{
 use chrono::{DateTime, Utc};
 use rclone_adapter::{InitPreference, LsJsonEntry, ProcessRunner};
 use sync_core::{
-    ACCESS_MARKER_FILENAME, AccessMarker, CloudCollection, MappingId, VolumeIdentity,
+    ACCESS_MARKER_FILENAME, AccessMarker, CloudCollection, MappingId, NameFinding, NameFindingKind,
+    VolumeIdentity,
     archive::{ArchiveCandidate, archive_candidate},
     validate_names,
 };
@@ -22,6 +23,7 @@ use crate::{
     archive_transaction::ARCHIVE_PARTIAL_SUFFIX,
     error::ManagerError,
     manager::drive_error,
+    name_transaction::{self, NameRename},
     platform::reject_symlinks_under_root,
 };
 
@@ -45,7 +47,7 @@ pub struct SubfolderInventory {
 }
 
 pub use crate::platform::{DiskSpaceInfo, disk_space_for_path};
-use crate::platform::{OsVolumeProbe, VolumeProbe};
+use crate::platform::{MountedVolume, OsVolumeProbe, VolumeProbe};
 
 /// Volume information and mount-relative location of an existing mapping folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +96,7 @@ pub(crate) fn detect_volume_with(
             next_step: "Choose a directory without symbolic links.".to_owned(),
         });
     }
-    let canonical = fs::canonicalize(path).map_err(inspect_error)?;
-    let volume = probe.probe(&canonical).map_err(inspect_error)?;
+    let (canonical, volume) = probe_volume_directory(probe, path).map_err(inspect_error)?;
     let mount_path = volume.binding_mount(&canonical).to_path_buf();
     let relative_dir = canonical
         .strip_prefix(&mount_path)
@@ -111,6 +112,72 @@ pub(crate) fn detect_volume_with(
         filesystem: volume.filesystem,
         space: volume.space,
     })
+}
+
+/// Identifies the volume where a recovery directory exists or can be created.
+pub fn detect_recovery_volume_identity(path: &Path) -> Result<MountedVolume, ManagerError> {
+    detect_recovery_volume_with(&OsVolumeProbe, path)
+}
+
+pub(crate) fn detect_recovery_volume_with(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+) -> Result<MountedVolume, ManagerError> {
+    detect_directory_volume_with(probe, path, "local recovery folder")
+}
+
+pub(crate) fn detect_directory_volume_with(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+    description: &str,
+) -> Result<MountedVolume, ManagerError> {
+    let unavailable = |reason: &str| ManagerError::PreflightRejected {
+        cause: format!("Can't check {description} `{}`: {reason}", path.display()),
+        next_step: "Choose a folder on a connected, accessible volume.".to_owned(),
+    };
+    if path.as_os_str().is_empty() {
+        return Err(unavailable("choose a folder."));
+    }
+    let absolute = std::path::absolute(path).map_err(|err| unavailable(&err.to_string()))?;
+    let volumes = Path::new("/Volumes");
+    let expected_mount = absolute
+        .strip_prefix(volumes)
+        .ok()
+        .and_then(|tail| tail.components().next())
+        .map(|name| volumes.join(name));
+
+    for ancestor in absolute
+        .ancestors()
+        .take_while(|ancestor| *ancestor != volumes)
+    {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() => {
+                let (_, volume) = probe_volume_directory(probe, ancestor)
+                    .map_err(|err| unavailable(&err.to_string()))?;
+                if expected_mount.is_some_and(|mount| !volume.mount_path.starts_with(mount)) {
+                    break;
+                }
+                return Ok(volume);
+            }
+            Ok(_) => {
+                return Err(unavailable(
+                    "choose an ordinary directory without symbolic links.",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(unavailable(&err.to_string())),
+        }
+    }
+    Err(unavailable("the volume is not connected."))
+}
+
+fn probe_volume_directory(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+) -> std::io::Result<(PathBuf, MountedVolume)> {
+    let canonical = fs::canonicalize(path)?;
+    let volume = probe.probe(&canonical)?;
+    Ok((canonical, volume))
 }
 
 /// Detailed preflight inventory for UI wizard review and selective sync (§9, §18).
@@ -138,6 +205,8 @@ pub struct DetailedEndpointInventory {
     pub special_files: Vec<String>,
     pub name_findings: Vec<String>,
     pub first_name_finding_next_step: Option<String>,
+    /// Advisory local name changes, in the order they will be applied.
+    pub name_renames: Vec<NameRename>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,16 +284,36 @@ struct ListedEntry {
     kind: EntryKind,
     size: Option<u64>,
     modified: i64,
+    can_rename: bool,
 }
 
 /// Raw endpoint entries and summaries that do not depend on the selection.
 pub(crate) struct EndpointListing {
     entries: Vec<ListedEntry>,
+    name_findings: Vec<NameFinding>,
     base: DetailedEndpointInventory,
     pub(crate) root_names: Vec<String>,
     drive_marker: Option<Vec<u8>>,
     archives: bool,
     masks: BTreeMap<String, Vec<u8>>,
+}
+
+pub(crate) const DRIVE_RENAME_NEXT_STEP: &str =
+    "Rename it in Google Drive (FolderSync can only fix names on this Mac).";
+
+pub(crate) fn drive_name_finding(mut finding: NameFinding) -> NameFinding {
+    if matches!(
+        finding.kind,
+        NameFindingKind::ReservedOrUnsupportedCharacter { .. }
+    ) {
+        finding.next_step = DRIVE_RENAME_NEXT_STEP.to_owned();
+        if finding.cause.chars().any(char::is_control) {
+            finding.cause = finding.cause.chars().flat_map(char::escape_debug).collect();
+        }
+        finding.cause.push(' ');
+        finding.cause.push_str(DRIVE_RENAME_NEXT_STEP);
+    }
+    finding
 }
 
 impl EndpointListing {
@@ -279,7 +368,10 @@ impl EndpointListing {
                 }
             }
         }
-        let findings = validate_names(&paths);
+        let mut name_findings = validate_names(&paths);
+        if !archives {
+            name_findings = name_findings.into_iter().map(drive_name_finding).collect();
+        }
         let base = DetailedEndpointInventory {
             root,
             classification: if paths.is_empty() {
@@ -298,17 +390,96 @@ impl EndpointListing {
             archive_candidates: Vec::new(),
             symlinks: Vec::new(),
             special_files,
-            first_name_finding_next_step: findings.first().map(|finding| finding.next_step.clone()),
-            name_findings: findings.into_iter().map(|finding| finding.cause).collect(),
+            first_name_finding_next_step: name_findings
+                .first()
+                .map(|finding| finding.next_step.clone()),
+            name_findings: name_findings
+                .iter()
+                .map(|finding| finding.cause.clone())
+                .collect(),
+            name_renames: Vec::new(),
         };
         Self {
             entries,
+            name_findings,
             base,
             root_names,
             drive_marker,
             archives,
             masks: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn local_rename_inventory(
+        &mut self,
+        collection: &CloudCollection,
+        exclusions: &BTreeSet<String>,
+        preview_renames: bool,
+        other_filters: Option<&BTreeSet<String>>,
+    ) -> Result<DetailedEndpointInventory, ManagerError> {
+        let mut result = self.inventory(collection, exclusions)?;
+        if self.name_findings.is_empty() {
+            return Ok(result);
+        }
+        if preview_renames {
+            result.name_renames = name_transaction::preview_with_filters(
+                self.entries.iter().map(|entry| {
+                    (
+                        entry.path.as_str(),
+                        entry.kind == EntryKind::Directory,
+                        entry.can_rename,
+                    )
+                }),
+                exclusions,
+                other_filters,
+            );
+        }
+        let planned: BTreeSet<_> = result
+            .name_renames
+            .iter()
+            .map(|rename| rename.from.as_str())
+            .collect();
+        let directories: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Directory)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let findings = self.name_findings.iter().filter(|finding| {
+            let NameFindingKind::ReservedOrUnsupportedCharacter { component, .. } = &finding.kind
+            else {
+                return true;
+            };
+            finding.paths.iter().any(|path| {
+                if name_transaction::is_excluded(
+                    path,
+                    directories.contains(path.as_str()),
+                    exclusions,
+                ) {
+                    return false;
+                }
+                path.match_indices('/')
+                    .map(|(index, _)| &path[..index])
+                    .chain(std::iter::once(path.as_str()))
+                    .any(|prefix| {
+                        prefix.rsplit('/').next() == Some(component.as_str())
+                            && !planned.contains(prefix)
+                    })
+            })
+        });
+        result.first_name_finding_next_step = findings
+            .clone()
+            .next()
+            .map(|finding| finding.next_step.clone());
+        result.name_findings = findings.map(|finding| finding.cause.clone()).collect();
+        let renamed_folders: BTreeSet<_> = planned
+            .iter()
+            .filter_map(|path| path.split('/').next())
+            .collect();
+        result
+            .archive_candidates
+            .retain(|candidate| !renamed_folders.contains(candidate.name.as_str()));
+        Ok(result)
     }
 
     pub(crate) fn inventory(
@@ -508,6 +679,8 @@ fn walk_local_entries(
             kind,
             size: Some(meta.len()),
             modified,
+            can_rename: matches!(kind, EntryKind::Directory | EntryKind::File)
+                && path.to_str().is_some(),
         });
         if kind == EntryKind::Directory {
             walk_local_entries(&path, &relative, entries, file_count, progress)?;
@@ -683,7 +856,27 @@ pub fn inspect_local_endpoint(
     exclusions: &BTreeSet<String>,
 ) -> Result<EndpointInventory, ManagerError> {
     let inv = inspect_local_endpoint_detailed(root, collection, exclusions)?;
+    checked_local_inventory(inv)
+}
 
+pub(crate) fn inspect_mapping_local_inventory(
+    root: &Path,
+    collection: &CloudCollection,
+    exclusions: &BTreeSet<String>,
+    preview_renames: bool,
+) -> Result<DetailedEndpointInventory, ManagerError> {
+    list_local_endpoint(root, &mut |_| Ok(()))?.local_rename_inventory(
+        collection,
+        exclusions,
+        preview_renames,
+        None,
+    )
+}
+
+pub(crate) fn checked_local_inventory(
+    inv: DetailedEndpointInventory,
+) -> Result<EndpointInventory, ManagerError> {
+    let root = &inv.root;
     if let Some(cause) = inv.marker_conflict {
         return Err(ManagerError::AccessMarkerConflict {
             path: inv
@@ -1124,6 +1317,7 @@ pub(crate) fn list_drive_endpoint(
                 size: u64::try_from(entry.size).ok(),
                 // Archive eligibility is evaluated only on the Mac.
                 modified: i64::MAX,
+                can_rename: false,
             }
         })
         .collect();
@@ -1564,6 +1758,7 @@ mod wizard_inventory_tests {
                 kind: EntryKind::File,
                 size: Some(1),
                 modified: 1_600_000_000,
+                can_rename: true,
             })
             .collect();
         let mut listing = EndpointListing::new(root.path().into(), entries, None, true);

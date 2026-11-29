@@ -27,9 +27,9 @@ const DEFAULT_MAX_DELETE_PERCENT: u8 = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Path2 {
     /// A Google Drive remote collection (e.g. `household:Data/Research`).
-    /// Emits `--drive-skip-gdocs` and `--drive-skip-shortcuts`.
+    /// Enables batched recursive listing and skips native documents and shortcuts.
     DriveRemote { remote: String, path: String },
-    /// A non-Drive rclone remote path (omits Drive-specific skip flags).
+    /// A non-Drive rclone remote path.
     OtherRemote { remote: String, path: String },
     /// An absolute local directory, used for local-to-local qualification tests.
     LocalDir(PathBuf),
@@ -140,6 +140,24 @@ pub struct PasswordCommand {
     args: Vec<String>,
 }
 
+/// Largest supported device-wide transfer cap, in mebibytes per second.
+pub const MAX_BANDWIDTH_LIMIT_MIB_S: u32 = 1000;
+
+pub(crate) fn validate_bandwidth_limit(limit: Option<u32>) -> Result<(), RequestError> {
+    if let Some(value) = limit
+        && !(1..=MAX_BANDWIDTH_LIMIT_MIB_S).contains(&value)
+    {
+        return Err(RequestError::InvalidBandwidthLimit(value));
+    }
+    Ok(())
+}
+
+pub(crate) fn bandwidth_limit_args(limit: Option<u32>) -> impl Iterator<Item = OsString> {
+    limit
+        .into_iter()
+        .flat_map(|value| ["--bwlimit".into(), format!("{value}M").into()])
+}
+
 /// Validation errors returned when constructing a [`BisyncRequest`] or [`PasswordCommand`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RequestError {
@@ -190,6 +208,10 @@ pub enum RequestError {
     BackupDir2Mismatch { reason: &'static str },
     #[error("max_delete_percent must be within 1..=100, got {0}")]
     InvalidMaxDeletePercent(u8),
+    #[error(
+        "Bandwidth limit must be a whole number from 1 to {MAX_BANDWIDTH_LIMIT_MIB_S} MiB/s, got {0}."
+    )]
+    InvalidBandwidthLimit(u32),
     #[error(
         "check_filename must be a single non-empty filename without path separators, got `{0}`"
     )]
@@ -314,6 +336,7 @@ pub struct BisyncRequest {
     max_delete_percent: u8,
     backup_dir1: PathBuf,
     backup_dir2: BackupDir2,
+    bandwidth_limit_mib_s: Option<u32>,
 }
 
 /// Validating builder for [`BisyncRequest`].
@@ -331,6 +354,7 @@ pub struct BisyncRequestBuilder {
     max_delete_percent: Option<u8>,
     backup_dir1: Option<PathBuf>,
     backup_dir2: Option<BackupDir2>,
+    bandwidth_limit_mib_s: Option<u32>,
 }
 
 impl BisyncRequest {
@@ -390,7 +414,7 @@ impl BisyncRequest {
     /// Converts this validated request into an argument vector (`Vec<OsString>`)
     /// starting with `"bisync"`. Never constructs a shell command string.
     pub fn to_args(&self) -> Vec<OsString> {
-        let mut args = Vec::with_capacity(38);
+        let mut args = Vec::with_capacity(41);
         args.push(OsString::from("bisync"));
         args.push(self.path1.as_os_str().to_os_string());
         args.push(self.path2.to_os_string());
@@ -456,8 +480,10 @@ impl BisyncRequest {
         args.push(OsString::from("INFO"));
         args.push(OsString::from("--stats"));
         args.push(OsString::from("2s"));
+        args.extend(bandwidth_limit_args(self.bandwidth_limit_mib_s));
 
         if self.path2.is_drive_remote() {
+            args.push(OsString::from("--fast-list"));
             args.push(OsString::from("--drive-skip-gdocs"));
             args.push(OsString::from("--drive-skip-shortcuts"));
         }
@@ -756,6 +782,12 @@ impl BisyncRequestBuilder {
         self
     }
 
+    /// Optional transfer cap in MiB/s. An absent cap leaves rclone unlimited.
+    pub fn bandwidth_limit_mib_s(mut self, limit: Option<u32>) -> Self {
+        self.bandwidth_limit_mib_s = limit;
+        self
+    }
+
     /// Validates all fields against the embedded qualification manifest and
     /// constructs a [`BisyncRequest`].
     pub fn build(self) -> Result<BisyncRequest, RequestError> {
@@ -800,6 +832,8 @@ impl BisyncRequestBuilder {
         let max_delete_percent = self
             .max_delete_percent
             .unwrap_or(DEFAULT_MAX_DELETE_PERCENT);
+
+        validate_bandwidth_limit(self.bandwidth_limit_mib_s)?;
 
         // Enforce host-platform pinned engine qualification.
         let (host_platform, host_pin) = manifest
@@ -904,6 +938,7 @@ impl BisyncRequestBuilder {
             max_delete_percent,
             backup_dir1,
             backup_dir2,
+            bandwidth_limit_mib_s: self.bandwidth_limit_mib_s,
         })
     }
 }
@@ -993,6 +1028,49 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_limit_is_optional_for_normal_and_initial_bisync() {
+        let root = TestFixtureDir::new("bandwidth");
+        for mode in [RunMode::Normal, RunMode::Initialize(InitPreference::Path1)] {
+            let builder = base_drive_builder(&root).mode(mode);
+            let unlimited = args_as_strings(&builder.clone().build().unwrap());
+            assert!(!unlimited.iter().any(|arg| arg == "--bwlimit"));
+            let limited =
+                args_as_strings(&builder.bandwidth_limit_mib_s(Some(25)).build().unwrap());
+            assert!(limited.windows(2).any(|pair| pair == ["--bwlimit", "25M"]));
+        }
+    }
+
+    #[test]
+    fn bandwidth_limit_coexists_with_drive_only_fast_list() {
+        let root = TestFixtureDir::new("capped-listing");
+        let drive = base_drive_builder(&root)
+            .bandwidth_limit_mib_s(Some(25))
+            .build()
+            .unwrap();
+        let local = BisyncRequest::builder()
+            .engine(test_engine(&root))
+            .mode(RunMode::Normal)
+            .path1(root.path("sync-a"))
+            .path2(Path2::LocalDir(root.path("sync-b")))
+            .config_path(root.path("rclone.conf"))
+            .workdir(root.path("workdir"))
+            .filters_file(root.path("filters.txt"))
+            .backup_dir1(root.path("b1"))
+            .backup_dir2(BackupDir2::LocalDir(root.path("b2")))
+            .bandwidth_limit_mib_s(Some(25))
+            .build()
+            .unwrap();
+
+        let drive_args = args_as_strings(&drive);
+        let local_args = args_as_strings(&local);
+        for args in [&drive_args, &local_args] {
+            assert!(args.windows(2).any(|pair| pair == ["--bwlimit", "25M"]));
+        }
+        assert!(drive_args.iter().any(|arg| arg == "--fast-list"));
+        assert!(!local_args.iter().any(|arg| arg == "--fast-list"));
+    }
+
+    #[test]
     fn builds_exact_normal_drive_argv_without_forbidden_or_resync_flags() {
         let root = TestFixtureDir::new("normal-drive");
         let req = base_drive_builder(&root).build().unwrap();
@@ -1048,6 +1126,7 @@ mod tests {
         assert!(args.contains(&"--use-json-log".to_string()));
         assert!(args.windows(2).any(|w| w == ["--log-level", "INFO"]));
         assert!(args.windows(2).any(|w| w == ["--stats", "2s"]));
+        assert!(args.iter().any(|arg| arg == "--fast-list"));
         assert!(args.contains(&"--drive-skip-gdocs".to_string()));
         assert!(args.contains(&"--drive-skip-shortcuts".to_string()));
 
@@ -1060,6 +1139,9 @@ mod tests {
             "--copy-links",
             "--download-hash",
             "--track-renames",
+            "--checkers",
+            "--drive-pacer-min-sleep",
+            "--drive-pacer-burst",
         ] {
             assert!(
                 !args.iter().any(|a| a == forbidden),
@@ -1087,11 +1169,12 @@ mod tests {
             assert!(!args.contains(&"--resync".to_string()));
             assert!(!args.contains(&"--resilient".to_string()));
             assert!(!args.contains(&"--recover".to_string()));
+            assert!(args.iter().any(|arg| arg == "--fast-list"));
         }
     }
 
     #[test]
-    fn omits_drive_skip_options_for_local_and_non_drive_remotes() {
+    fn omits_drive_listing_options_for_local_and_non_drive_remotes() {
         let root = TestFixtureDir::new("non-drive");
         let local_req = BisyncRequest::builder()
             .engine(test_engine(&root))
@@ -1106,6 +1189,7 @@ mod tests {
             .build()
             .unwrap();
         let args = args_as_strings(&local_req);
+        assert!(!args.iter().any(|arg| arg == "--fast-list"));
         assert!(!args.contains(&"--drive-skip-gdocs".to_string()));
         assert!(!args.contains(&"--drive-skip-shortcuts".to_string()));
         assert!(!args.contains(&"--password-command".to_string()));
@@ -1119,8 +1203,35 @@ mod tests {
             .build()
             .unwrap();
         let other_args = args_as_strings(&other_remote_req);
+        assert!(!other_args.iter().any(|arg| arg == "--fast-list"));
         assert!(!other_args.contains(&"--drive-skip-gdocs".to_string()));
         assert!(!other_args.contains(&"--drive-skip-shortcuts".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_fast_list_to_the_drive_bisync_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestFixtureDir::new("launch-fast-list");
+        let req = base_drive_builder(&root).build().unwrap();
+        let bin = req.engine.path();
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(bin, b"fake rclone").unwrap();
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = FakeProcessRunner::new();
+        runner.push_run(FakeRunScript::default());
+        req.spawn(&runner, SpawnOptions::default())
+            .unwrap()
+            .wait()
+            .unwrap();
+        let specs = runner.spawned_specs();
+        assert_eq!(specs.len(), 1);
+        let args = &specs[0].args;
+        assert_eq!(args[0], "bisync");
+        assert_eq!(args[2], "household:Data/Research");
+        assert_eq!(args.iter().filter(|arg| *arg == "--fast-list").count(), 1);
     }
 
     #[test]

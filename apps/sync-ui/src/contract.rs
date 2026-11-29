@@ -5,7 +5,8 @@
 //! command lines.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sync_core::archive::ArchiveCandidate;
 use sync_core::{
@@ -15,7 +16,7 @@ use sync_core::{
 };
 use sync_manager::{
     ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveStatus, ExclusionMatch,
-    FilterMigrationPhase, init::SuggestedFolderInventory,
+    FilterMigrationPhase, NameRename, NameRenameBatch, init::SuggestedFolderInventory,
 };
 
 use sync_manager::StoppedFirstSync;
@@ -484,16 +485,28 @@ pub struct MappingSnapshot {
     pub total_size_label: String,
     pub excluded_subfolders: Vec<(String, String)>,
     pub custom_exclusions: Vec<String>,
+    pub archived_originals_root: Option<PathBuf>,
     pub local_recovery_path: String,
+    pub local_recovery_volume: Option<RecoveryVolume>,
+    pub recovery_change_blocker: Option<String>,
+    pub recovery_change_error: Option<String>,
+    pub previous_local_recovery_paths: Vec<String>,
     pub local_recovery_size_label: String,
     pub cloud_recovery_path: String,
     pub found_symlinks: Vec<String>,
     pub recent_runs: Vec<RunRecordSnapshot>,
+    pub name_rename_history: Result<Arc<[NameRenameBatch]>, String>,
     pub generation: u32,
     pub fingerprint: String,
     pub engine_options: Vec<String>,
     /// True for extra demo rows in the §6 state showcase section (keeps §2 volume counts intact).
     pub is_variant_showcase: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryVolume {
+    pub identity: VolumeIdentity,
+    pub display_name: String,
 }
 
 /// Presented status triad derived from `MappingSnapshot` per spec §6 precedence.
@@ -536,6 +549,21 @@ impl StatusLink {
 }
 
 impl MappingSnapshot {
+    pub(crate) fn recovery_change_blocker(&self) -> Option<&str> {
+        self.recovery_change_blocker.as_deref().or(
+            match (self.state.execution, self.state.readiness()) {
+                (Execution::Idle, Readiness::RecoveryRequired) => {
+                    Some("Resolve the recovery hold before changing the recovery folder.")
+                }
+                (Execution::Idle, Readiness::Unconfigured | Readiness::NeedsInitialization) => {
+                    Some("Finish first sync before changing the recovery folder.")
+                }
+                (Execution::Idle, _) => None,
+                _ => Some("Wait for the current sync to finish."),
+            },
+        )
+    }
+
     fn volume_hold(&self) -> (String, VolumeHold) {
         match self.volume_issue.as_deref() {
             Some(issue) if issue.starts_with("A different disk named ") => {
@@ -1405,6 +1433,7 @@ pub enum ReviewScenario {
 /// Advisory exclusion changes and the checks performed before initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterReview {
+    pub name_renames: Vec<NameRename>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub checks: Vec<LocationCheck>,
@@ -1470,6 +1499,7 @@ pub struct WizardDraft {
     pub location_check_pending: bool,
     pub(crate) transition_check: Option<WizardCheck>,
     pub volume_name: String,
+    pub volume_identity: Option<VolumeIdentity>,
     pub volume_kind: VolumeKind,
     pub volume_fs: String,
     pub volume_free_gb: u64,
@@ -1480,6 +1510,7 @@ pub struct WizardDraft {
     pub archive_choices: ArchiveChoices,
     pub checked_archives: ArchiveChoices,
     pub archive_holding_folder: Option<PathBuf>,
+    pub archived_originals_root: Option<PathBuf>,
     pub archive_errors: Vec<String>,
     pub custom_patterns: Vec<String>,
     pub(crate) suggest_exclusions: bool,
@@ -1487,6 +1518,9 @@ pub struct WizardDraft {
     pub(crate) suggested_folders: BTreeMap<&'static str, SuggestedFolderInventory>,
     pub show_default_exclusions: bool,
     pub local_recovery_path: String,
+    pub local_recovery_volume: Option<RecoveryVolume>,
+    pub(crate) local_recovery_overridden: bool,
+    pub local_recovery_default_notice: Option<String>,
     pub cloud_recovery_path: String,
     pub recovery_checks: Vec<LocationCheck>,
     pub review_scenario: ReviewScenario,
@@ -1500,6 +1534,7 @@ pub struct WizardDraft {
     /// Unsupported items observed during inventory (§18).
     pub found_symlinks: Vec<String>,
     pub found_name_issues: Vec<String>,
+    pub name_renames: Vec<NameRename>,
     /// When `BothPopulated` is triggered in the demo, remembers the `(folder, normalized_local_path)`
     /// pair that was blocked so Start stays blocked for that pair while a different valid destination
     /// re-derives the scenario from demo data.
@@ -1517,6 +1552,15 @@ pub struct WizardDraft {
     pub first_sync_elapsed_secs: u64,
     pub first_sync_completed: bool,
     pub first_sync_error: Option<String>,
+}
+
+pub(crate) fn default_local_recovery_path(local: &Path) -> Option<PathBuf> {
+    Some(
+        local
+            .parent()?
+            .join("FolderSyncRecovery")
+            .join(local.file_name()?),
+    )
 }
 
 impl WizardDraft {
@@ -1576,6 +1620,11 @@ impl WizardDraft {
     pub(crate) fn selected_archives(&self) -> impl Iterator<Item = &ArchiveCandidate> {
         self.available_archives()
             .filter(|item| self.archive_origin(item) != ArchiveChoiceOrigin::Declined)
+    }
+
+    pub(crate) fn selected_archived_originals_root(&self) -> Option<PathBuf> {
+        self.selected_archives().next()?;
+        self.archived_originals_root.clone()
     }
 
     pub(crate) fn selected_archive_choices(&self) -> ArchiveChoices {
@@ -1646,6 +1695,7 @@ impl WizardDraft {
         self.archive_choices.clear();
         self.checked_archives.clear();
         self.archive_holding_folder = None;
+        self.archived_originals_root = None;
         self.archive_errors.clear();
     }
 
@@ -1917,7 +1967,8 @@ pub struct PreferencesSnapshot {
     pub open_at_login_pending: bool,
     pub notifications_enabled: bool,
     pub finder_extension: FinderExtensionStatus,
-    pub bandwidth_limit_mb_s: Option<u32>,
+    pub bandwidth_limit_mib_s: Option<u32>,
+    pub default_recovery_folder: Option<PathBuf>,
     pub app_version: String,
     pub engine_version: String,
     pub engine_checksum: String,
@@ -1949,6 +2000,7 @@ pub struct UiSnapshot {
     pub volumes: Vec<VolumeSnapshot>,
     pub mappings: Vec<MappingSnapshot>,
     pub active_run: Option<ActiveRunSnapshot>,
+    pub active_bandwidth_limit_mib_s: Option<u32>,
     pub archives: Vec<ArchiveStatus>,
     /// Actual ordered queue of waiting mapping IDs (front first, #6).
     pub queue_order: Vec<MappingId>,
@@ -2100,6 +2152,12 @@ pub enum UiCommand {
     ResumeDraft(MappingId),
     FinishSetup(MappingId),
     ChangeSubfolders(MappingId),
+    ChangeLocalRecoveryFolder {
+        mapping_id: MappingId,
+        path: String,
+    },
+    DismissRecoveryChangeError(MappingId),
+    RefreshArchivedOriginals(MappingId),
     PreviewFilterChange,
     ApplyFilterChange,
     AddSuggestedExclusions,
@@ -2135,6 +2193,7 @@ pub enum UiCommand {
     SetOpenAtLogin(bool),
     SetNotifications(bool),
     SetBandwidthLimit(Option<u32>),
+    SetDefaultRecoveryFolder(Option<PathBuf>),
     WizardSetStep(WizardStep),
     WizardSelectAccount(AccountId),
     WizardSelectFolder(String),
@@ -2158,6 +2217,7 @@ pub enum UiCommand {
     },
     WizardSetAllSuggestions(bool),
     WizardSetLocalRecoveryPath(String),
+    WizardSetArchivedOriginalsRoot(String),
     WizardSetReviewScenario(ReviewScenario),
     WizardSetNoOtherSyncConfirmed(bool),
     WizardSaveDraft,

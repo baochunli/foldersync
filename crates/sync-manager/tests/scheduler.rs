@@ -148,6 +148,97 @@ impl Fixture {
 }
 
 #[test]
+fn first_sync_renames_unsupported_local_characters() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fs::write(root.join("Meeting 10:30.txt"), b"meeting").unwrap();
+    fx.initialize("notes");
+
+    assert!(!root.join("Meeting 10:30.txt").exists());
+    assert_eq!(
+        fs::read(root.join("Meeting 10-30.txt")).unwrap(),
+        b"meeting"
+    );
+    let history = fx
+        .manager
+        .name_rename_history(&MappingId::new("notes"))
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].renamed[0].label(),
+        "Meeting 10:30.txt → Meeting 10-30.txt"
+    );
+}
+
+#[test]
+fn scheduled_sync_renames_unsupported_local_characters_before_launch() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fx.tick(0, &[]);
+    fx.initialize("notes");
+    fx.tick(1, &[]);
+
+    fs::write(root.join("Meeting 10:30.txt"), b"meeting").unwrap();
+    let (running, release) = fx.hold_next_run();
+    fx.tick(601, &[]);
+    running.recv_timeout(DEADLINE).unwrap();
+    let still_present = root.join("Meeting 10:30.txt").exists();
+    let renamed = fs::read(root.join("Meeting 10-30.txt"));
+    release.send(()).unwrap();
+    fx.idle();
+
+    assert!(!still_present);
+    assert_eq!(renamed.unwrap(), b"meeting");
+    let history = fx
+        .manager
+        .name_rename_history(&MappingId::new("notes"))
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].renamed[0].label(),
+        "Meeting 10:30.txt → Meeting 10-30.txt"
+    );
+}
+
+#[test]
+fn failed_name_change_does_not_stop_a_scheduled_sync_and_can_be_retried() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fx.tick(0, &[]);
+    fx.initialize("notes");
+    fx.tick(1, &[]);
+    let stem = "a".repeat(250);
+    let original = root.join(format!("{stem}:.txt"));
+    let target = root.join(format!("{stem}-.txt"));
+    fs::write(&original, b"original").unwrap();
+    fs::write(&target, b"existing").unwrap();
+
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(601, &[]);
+    assert_eq!(
+        fx.idle().mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    let id = MappingId::new("notes");
+    let history = fx.manager.name_rename_history(&id).unwrap();
+    assert_eq!(history[0].failures.len(), 1);
+    assert!(history[0].failures[0].contains("too long"));
+
+    fs::remove_file(&target).unwrap();
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.manager.run_now(id).unwrap();
+    fx.idle();
+    assert!(!original.exists());
+    assert_eq!(fs::read(target).unwrap(), b"original");
+}
+
+#[test]
 fn hints_coalesce_and_one_dirty_follow_up_respects_cooldown() {
     let fx = Fixture::new();
     fx.add("notes");
@@ -366,4 +457,44 @@ fn retry_backoff_is_bounded_and_wake_revalidates_roots() {
     fx.tick(400, &[]);
     assert_eq!(fx.launcher.launched_plans().len(), 3);
     assert_eq!(fx.launcher.launched_plans()[2].mode, RunMode::Normal);
+}
+
+#[test]
+fn bandwidth_preference_is_captured_when_a_queued_run_starts() {
+    let fx = Fixture::new();
+    fx.add("first");
+    fx.initialize("first");
+    fx.add("second");
+    fx.initialize("second");
+
+    let manager = &fx.manager;
+    assert_eq!(manager.snapshot().bandwidth_limit_mib_s, None);
+    manager.set_bandwidth_limit(Some(25)).unwrap();
+    for invalid in [0, 1001, u32::MAX] {
+        let error = manager.set_bandwidth_limit(Some(invalid)).unwrap_err();
+        assert!(error.cause().contains("1 to 1000 MiB/s"));
+        assert_eq!(manager.snapshot().bandwidth_limit_mib_s, Some(25));
+    }
+    let (running, release) = fx.hold_next_run();
+    manager.run_now("first").unwrap();
+    running.recv_timeout(DEADLINE).unwrap();
+    fx.launcher.push_script(FakeLaunchScript::default());
+    let queued = manager.run_now("second").unwrap().snapshot;
+    assert_eq!(queued.queue_order, vec![MappingId::new("second")]);
+    let updated = manager.set_bandwidth_limit(Some(80)).unwrap().snapshot;
+    assert_eq!(updated.bandwidth_limit_mib_s, Some(80));
+    assert_eq!(updated.active_bandwidth_limit_mib_s, Some(25));
+    release.send(()).unwrap();
+    fx.idle();
+    let launched = fx.launcher.launched_plans();
+    assert_eq!(launched[2].bandwidth_limit_mib_s, Some(25));
+    assert_eq!(launched[3].bandwidth_limit_mib_s, Some(80));
+    assert_eq!(
+        manager
+            .set_bandwidth_limit(None)
+            .unwrap()
+            .snapshot
+            .bandwidth_limit_mib_s,
+        None
+    );
 }

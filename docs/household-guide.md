@@ -25,8 +25,11 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    or new lines. Choose **Add** or press Return. Use **Remove** beside a
    custom pattern to include matching files again.
    When a step needs a check, FolderSync shows its progress before you continue.
-   Choose a local location for **Recovery copies**. Leave room for both synced
-   files and earlier versions.
+   Review the suggested local location for **Recovery copies** and change it
+   if needed. To use the same parent folder for future mappings, set
+   **Default recovery folder** in **Preferences**. Leave room for both synced
+   files and earlier versions. FolderSync warns when a single drive failure
+   could take both folders. A green drive check names the two different drives.
 4. Review the direction of the first sync. Use an empty destination for an
    upload or download. If both folders contain files, ask the owner to compare
    and preserve both sets before proceeding. Choose **Start first sync** once
@@ -40,6 +43,34 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    the source and that the folder selection still matches the original setup.
    If a check fails, preserve both folders and review the paths shown.
 
+## File and folder name changes
+
+FolderSync replaces each `:`, `\`, `<`, `>`, `"`, `|`, `?`, `*`, and control
+character with `-` in included names inside the mapping on this Mac. The
+rest of the name keeps its original spelling, case, and spacing. A name
+already in use, including a case or Unicode equivalent, gets a numbered
+suffix. For example, `Meeting 10:30.docx` becomes `Meeting 10-30.docx`, or
+`Meeting 10-30 (2).docx` if the first name is taken. Existing clashing names
+or names that exceed the length limit still need your attention.
+
+During setup, **Show all names** expands the preview. The changes happen when
+you choose **Start first sync**. FolderSync also checks names before changing
+subfolder selections and before each scheduled or manual sync of an enabled
+mapping. A folder rename that would change which items your exclusions cover
+is skipped. If a custom pattern uses advanced syntax such as character
+classes, review it and change affected names by hand. If a rename fails
+during a regular sync, the run continues and FolderSync can retry the item
+on the next run. A changed name that has already
+synced counts as a deletion of the old name and creation of the new name.
+The usual deletion limit still applies.
+
+Open Mapping Detail and look under **Name changes on this Mac**. **Show
+details** lists the original and new names and any skipped changes. `sync-cli
+init` and `sync-cli run-once` print their new name changes as well. To undo a
+rename, change the name by hand. FolderSync can change it again the next time
+it checks that folder. If FolderSync flags a name on Drive, rename the item
+directly in Google Drive.
+
 ## Archive folders during setup
 
 Before a first upload to an empty Drive folder, use **Upload as one archive**
@@ -47,15 +78,19 @@ beside any included top-level subfolder with files. FolderSync checks the box
 by default for folders with at least 100 included files and no included file
 modified in the past 12 months. Other folders start unchecked. The count
 applies your exclusions, including build and cache folders. Folders with no
-included files have a disabled checkbox.
+included files have a disabled checkbox. Folders that contain pending name
+changes sync as ordinary files in this setup.
 
 **Tick all** checks every available archive. **Tick all suggested** checks
 the suggested archives and keeps your other choices. FolderSync checks those
 suggestions against the count and age rule again in **Review**. **Untick all**
-clears the included folders’ archive selections. Saving a draft keeps those
-choices. **Review** lists the selected archives, marks folders outside the
-suggestions as **your choice**, and shows where the originals will go. The ZIP
-keeps the folder’s date and is readable like your other files.
+clears the included folders’ archive selections. With an archive selected,
+choose **Change…** beside **Originals move to** to pick a folder on the same
+drive outside all synced folders and recovery locations. Saving a draft keeps
+the selection and location. **Review** lists the selected archives, marks
+folders outside the suggestions as **your choice**, and shows where the
+originals will go. The ZIP keeps the folder’s date and is readable like your
+other files.
 
 Leave folders you edit often as ordinary files to keep syncing individual
 changes. Once a folder is archived, make future changes in the ZIP for them to
@@ -64,10 +99,11 @@ sync. The original kept on the disk is a separate copy.
 When you start first sync, FolderSync checks that the disk has room to make
 and verify each ZIP while the original is still present. ZIPs contain the
 included files, including Git repository data within included folders. The
-complete original moves to **FolderSync Archived Originals** on the same
-disk, outside the mapping. The ZIP takes its place in the mapping and syncs
-as an ordinary file. First-sync progress shows ZIP creation before upload
-and then counts each ZIP as one file at its on-disk size. Resuming a stopped
+complete original moves to the selected location. The default is
+**FolderSync Archived Originals** on the same disk. The ZIP takes the
+original's place in the mapping and syncs as an ordinary file. First-sync
+progress shows ZIP creation before upload and then counts each ZIP as one file
+at its on-disk size. Resuming a stopped
 transfer reuses the finished ZIPs. Keep the source folders quiet while the
 ZIPs are made.
 
@@ -77,8 +113,8 @@ FolderSync with the same disk connected so it can recover the archive before
 you resume first sync.
 
 Open the mapping’s **Archived originals** section to see their sizes and
-reveal them in Finder. FolderSync keeps the originals until you remove them
-yourself. Open a ZIP to retrieve an included file.
+reveal them in Finder. After first sync, the originals are yours to move or
+delete in Finder. Open a ZIP to retrieve an included file.
 
 ## Everyday use
 
@@ -141,6 +177,18 @@ on the card for your folder.
   separate folder while you compare them. Agree on which content to keep, save
   it under the intended name, then choose **Mark as reviewed**. This clears the
   notice. Ask the owner if you cannot account for both versions.
+
+## Change where recovery copies are kept
+
+After first sync, open the mapping and go to **Recovery locations**. When the
+mapping is idle, choose **Change…** next to **On this Mac** and pick a folder on
+a connected drive, outside all synced folders. If FolderSync reports a problem
+with the new location, it keeps using the existing folder.
+
+The next run uses the new local folder. Earlier copies stay in their original
+folder. Choose **Reveal** beside an earlier location to open it in Finder when
+the folder is available and contains copies. Recovery copies preserve some
+earlier versions, so keep a separate backup of files you can't replace.
 
 ## Restore an earlier version
 
