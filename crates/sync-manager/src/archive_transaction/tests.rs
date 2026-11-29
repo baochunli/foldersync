@@ -25,7 +25,12 @@ impl Fixture {
         fs::create_dir_all(root.join("old/proj/.git/objects")).unwrap();
         fs::write(root.join("old/proj/.git/objects/object"), b"original").unwrap();
         fs::create_dir(&state).unwrap();
-        let holding = check_archive_paths(&root, &volume, "collection", "old").unwrap();
+        let holding = check_archive_paths(
+            &root,
+            &holding_folder(&volume, None, "collection").unwrap(),
+            "old",
+        )
+        .unwrap();
         assert_eq!(
             holding,
             volume.join("FolderSync Archived Originals/collection/old")
@@ -136,17 +141,18 @@ fn stop_before_creation_and_after_writing_keeps_original() {
 #[test]
 fn occupied_paths_and_holding_symlinks_fail_closed() {
     let f = Fixture::new();
+    let holding_folder = f.holding.parent().unwrap();
     let final_path = f.root.join("old.zip");
     fs::write(&final_path, b"owner data").unwrap();
-    assert!(check_archive_paths(&f.root, &f.volume, "collection", "old").is_err());
+    assert!(check_archive_paths(&f.root, holding_folder, "old").is_err());
     fs::remove_file(final_path).unwrap();
     fs::create_dir_all(&f.holding).unwrap();
-    assert!(check_archive_paths(&f.root, &f.volume, "collection", "old").is_err());
+    assert!(check_archive_paths(&f.root, holding_folder, "old").is_err());
     fs::remove_dir(&f.holding).unwrap();
     let parent = f.holding.parent().unwrap();
     fs::remove_dir(parent).unwrap();
     std::os::unix::fs::symlink(&f.root, parent).unwrap();
-    assert!(check_archive_paths(&f.root, &f.volume, "collection", "old").is_err());
+    assert!(check_archive_paths(&f.root, holding_folder, "old").is_err());
     fs::remove_file(parent).unwrap();
     f.untouched();
 }
@@ -162,7 +168,8 @@ fn space_shortage_and_invalid_holding_volume_fail_before_writing() {
         .unwrap_err();
     assert!(err.cause().contains("bytes available"));
     assert!(err.cause().contains("estimated ZIP bytes"));
-    assert!(check_archive_paths(&f.root, &f.root, "collection", "old").is_err());
+    let holding = holding_folder(&f.root, None, "collection").unwrap();
+    assert!(check_archive_paths(&f.root, &holding, "old").is_err());
     let root = Identity {
         device: 1,
         inode: 10,
@@ -200,9 +207,9 @@ fn a_collision_after_review_leaves_foreign_files_untouched() {
 
 fn interrupted(f: &Fixture, moved: bool, published: bool) {
     let (root_path, root) = checked_root(&f.root).unwrap();
-    let holding = checked_holding(&root_path, &root, &f.holding, "old", true)
-        .unwrap()
-        .unwrap();
+    let holding_parent = f.holding.parent().unwrap();
+    fs::create_dir_all(holding_parent).unwrap();
+    let holding = open_absolute_dir(holding_parent).unwrap();
     let names = Names::new("old").unwrap();
     let mut partial = create_partial(&root, &names.partial).unwrap();
     partial.write_all(b"verified archive bytes").unwrap();
@@ -244,6 +251,33 @@ fn interrupted(f: &Fixture, moved: bool, published: bool) {
     if published {
         rename_exclusive(&root, &names.partial, &root, &names.final_name).unwrap();
     }
+}
+
+#[test]
+fn restart_uses_the_recorded_holding_folder_after_the_choice_changes() {
+    let mut f = Fixture::new();
+    let recorded = f.volume.join("first-choice/collection/old");
+    f.holding.clone_from(&recorded);
+    interrupted(&f, true, false);
+
+    f.holding = f.volume.join("new-choice/collection/old");
+    fs::create_dir_all(&f.holding).unwrap();
+    fs::write(f.holding.join("unrelated"), b"leave this alone").unwrap();
+    f.journal.recover(&f.root).unwrap();
+
+    assert_eq!(f.journal.originals().unwrap()[0].path, recorded);
+    assert_eq!(
+        fs::read(recorded.join("proj/.git/objects/object")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(f.holding.join("unrelated")).unwrap(),
+        b"leave this alone"
+    );
+    assert_eq!(
+        fs::read(f.root.join("old.zip")).unwrap(),
+        b"verified archive bytes"
+    );
 }
 
 #[test]

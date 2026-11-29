@@ -198,6 +198,9 @@ impl AppController {
         {
             self.send(UiCommand::WizardLeave);
         }
+        if let ScreenRoute::MappingDetail(id) = &route {
+            self.send(UiCommand::RefreshArchivedOriginals(id.clone()));
+        }
         self.route.set(route);
     }
 

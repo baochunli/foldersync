@@ -4,6 +4,36 @@ import { expect, open, test } from "nsh/test";
 
 const DESKTOP = { width: 1120, height: 760, platform: "macos" as const };
 
+test("Detail allows recovery folder changes when the mapping is idle", async () => {
+  const app = await open(".", DESKTOP);
+  const change = "id:detail-change-local-recovery";
+
+  await app.press("id:open-detail-documents");
+  expect(app.enabled(change)).toBe(true);
+  await app.press("id:nav-overview");
+  await app.press("id:open-detail-research");
+  expect(app.enabled(change)).toBe(false);
+  await app.press("id:nav-overview");
+  await app.press("id:open-detail-teaching");
+  expect(app.enabled(change)).toBe(false);
+});
+
+test("Wizard shows archive originals destination on Subfolders and Review", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:add-mapping-btn");
+  await pickDemoFolder(app);
+  await app.press("id:wizard-step-6");
+  await app.press("id:review-variant-upload");
+  await app.press("id:wizard-step-4");
+
+  const path = "/Volumes/WorkSSD/FolderSync Archived Originals/Projects";
+  expect(app.texts()).toContain(`Originals move to: ${path}`);
+  expect(app.enabled("id:wizard-subfolders-change-archived-originals")).toBe(true);
+  await app.press("id:wizard-step-6");
+  expect(app.texts()).toContain(`Originals move to: ${path}`);
+  expect(app.enabled("id:wizard-review-change-archived-originals")).toBe(true);
+});
+
 test("Stopped first sync shows copied files and can resume", async () => {
   const app = await open(".", DESKTOP);
   expect(app.texts().join("\n")).toContain("First sync stopped · 3 of 8 files copied");
@@ -198,7 +228,7 @@ test("Archive suggestions are selected individually and listed on Review", async
   expect(review).not.toContain("Reports.zip");
   expect(review).toContain("4,000 files · 9.8 GB");
   expect(review).toContain("Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip.");
-  expect(review).toContain("The original folder is moved to /Volumes/WorkSSD/FolderSync Archived Originals/Projects; delete it there when you no longer need it.");
+  expect(review).toContain("Originals move to: /Volumes/WorkSSD/FolderSync Archived Originals/Projects");
   expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(false);
 });
 
@@ -271,6 +301,7 @@ test("Demo creates archives before first sync and lists the originals afterward"
   await app.press("id:wizard-open-completed-mapping-btn");
   expect(app.texts().join("\n")).toContain("Archived originals");
   expect(app.texts().join("\n")).toContain("Field-Data · 12.1 GB");
+  expect(app.texts()).toContain("/Volumes/WorkSSD/FolderSync Archived Originals/Projects/Field-Data");
   expect(app.shows("id:reveal-archive-original-Field-Data")).toBe(true);
 });
 
@@ -681,6 +712,8 @@ test("Deferred UI fixes: resumable draft, new folder, queue order, conflict pres
   await app.press("id:attn-show-recovery-copies-teaching");
   const inspText = app.texts().join("\n");
   expect(inspText).toContain("Run details · Teaching");
+  expect(app.texts()).toContain("Run log");
+  expect(inspText).not.toContain("Run log · Teaching (");
   expect(inspText).toContain("Recovery copies from this run");
   expect(inspText).toContain("Lectures/week-04-slides.pdf");
   expect(inspText).toContain("Copy to inspection folder…");

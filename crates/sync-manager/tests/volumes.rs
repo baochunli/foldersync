@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs, io,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -15,8 +16,8 @@ use sync_core::{
 };
 use sync_manager::{
     AddMappingCommand, DiskSpaceInfo, FakeBisyncLauncher, FakeLaunchScript, InitializeCommand,
-    ManagerConfig, MountedVolume, OsVolumeProbe, StatusSnapshot, SyncManager, VolumeProbe,
-    detect_volume_identity,
+    ManagerConfig, MountedVolume, OsVolumeProbe, RecoveryCopySide, StatusSnapshot, SyncManager,
+    VolumeProbe, detect_volume_identity,
 };
 use tempfile::TempDir;
 
@@ -109,6 +110,196 @@ fn a_missing_recovery_destination_refuses_a_run() {
     assert!(result.is_err());
     assert_eq!(fixture.launcher.launched_plans().len(), 1);
     assert!(!fixture.path("recovery").exists());
+}
+
+#[test]
+fn recovery_location_validates_overlap_symlinks_and_disconnected_volumes() {
+    let fixture = Fixture::new();
+    let (manager, probe) = open_with_fixture_disk(&fixture);
+    let id = MappingId::new("notes");
+    for folder in [
+        "other-local",
+        "other-remote",
+        "other-recovery",
+        "other-remote-recovery",
+    ] {
+        fs::create_dir(fixture.path(folder)).unwrap();
+    }
+    let mut other = AddMappingCommand::local_fixture(
+        "other",
+        "local",
+        "Data/Other",
+        fixture.path("other-local"),
+        fixture.path("other-remote"),
+        fixture.path("other-recovery"),
+        fixture.path("other-remote-recovery"),
+    )
+    .unwrap();
+    let archive_root = fixture.path("archive-zone/holding");
+    fs::create_dir_all(&archive_root).unwrap();
+    other.archived_originals_root = Some(archive_root.clone());
+    manager.add_mapping(other).unwrap();
+    for path in [
+        probe.original.join("notes/nested"),
+        fixture.path("remote/nested"),
+        fixture.path("remote-recovery/nested"),
+        fixture.path("other-recovery/nested"),
+        fixture.path("other-remote-recovery/nested"),
+        archive_root.join("nested"),
+    ] {
+        assert!(manager.change_local_recovery_root(&id, &path).is_err());
+        assert!(!path.exists());
+    }
+    assert!(
+        manager
+            .change_local_recovery_root(&id, archive_root.parent().unwrap())
+            .is_err()
+    );
+
+    let linked = fixture.path("linked-recovery");
+    symlink(fixture.path("recovery"), &linked).unwrap();
+    assert!(manager.change_local_recovery_root(&id, &linked).is_err());
+
+    probe.set(Mount::Missing);
+    let disconnected = probe.original.join("new-recovery");
+    assert!(
+        manager
+            .change_local_recovery_root(&id, &disconnected)
+            .is_err()
+    );
+    assert!(!disconnected.exists());
+    let snapshot = manager.snapshot();
+    let mapping = snapshot
+        .mappings
+        .iter()
+        .find(|mapping| mapping.id == id)
+        .unwrap();
+    assert_eq!(mapping.local_recovery_root, fixture.path("recovery"));
+}
+
+#[test]
+fn recovery_location_is_held_during_active_sync_and_recovery() {
+    let fixture = Fixture::new();
+    let (manager, probe) = open_with_fixture_disk(&fixture);
+    let id = MappingId::new("notes");
+    let (entered, running) = mpsc::channel();
+    fixture.launcher.push_script(FakeLaunchScript {
+        wait_for_stop: true,
+        on_wait: Some(Arc::new(move || entered.send(()).unwrap())),
+        ..Default::default()
+    });
+    manager.run_now(id.clone()).unwrap();
+    running.recv_timeout(Duration::from_secs(10)).unwrap();
+    let next = fixture.path("another-recovery");
+    let busy = manager.change_local_recovery_root(&id, &next);
+    let busy_blocker = manager.snapshot().mappings[0]
+        .recovery_change_blocker
+        .clone();
+    probe.set(Mount::Missing);
+    manager.wait_until_idle(Duration::from_secs(10)).unwrap();
+    assert_eq!(busy.unwrap_err().cause(), busy_blocker.unwrap());
+    let held_blocker = manager.snapshot().mappings[0]
+        .recovery_change_blocker
+        .clone()
+        .unwrap();
+    assert!(held_blocker.contains("recovery hold"));
+    assert_eq!(
+        manager
+            .change_local_recovery_root(&id, &next)
+            .unwrap_err()
+            .cause(),
+        held_blocker
+    );
+    assert!(!next.exists());
+    assert_eq!(
+        fixture.launcher.launched_plans()[1]
+            .backup_dir1
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap(),
+        fixture.path("recovery")
+    );
+}
+
+#[test]
+fn recovery_location_changes_next_run_and_preserves_old_recovery_copies() {
+    let fixture = Fixture::new();
+    let (manager, probe) = open_with_fixture_disk(&fixture);
+    let id = MappingId::new("notes");
+    let original = manager.list_runs(&id).unwrap().pop().unwrap();
+    fs::create_dir_all(&original.backup_dir1).unwrap();
+    fs::write(
+        original.backup_dir1.join("previous.txt"),
+        b"old recovery copy",
+    )
+    .unwrap();
+
+    let next = fixture.path("new-recovery/notes");
+    let change = manager.change_local_recovery_root(&id, &next).unwrap();
+    let mapping = &change.snapshot.mappings[0];
+    assert_eq!(mapping.local_recovery_root, next);
+    assert_eq!(
+        mapping.previous_local_recovery_roots,
+        [fixture.path("recovery")]
+    );
+    assert_eq!(
+        mapping.active_generation_id.as_ref(),
+        Some(&original.generation_id)
+    );
+    assert_eq!(
+        fs::metadata(&next).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fixture.launcher.launched_plans().len(), 1);
+    assert_eq!(
+        manager.get_run(&original.id).unwrap().unwrap().backup_dir1,
+        original.backup_dir1
+    );
+
+    let final_root = fixture.path("final-recovery/notes");
+    let change = manager
+        .change_local_recovery_root(&id, &final_root)
+        .unwrap();
+    assert_eq!(
+        change.snapshot.mappings[0].previous_local_recovery_roots,
+        [fixture.path("recovery")]
+    );
+
+    manager.shutdown().unwrap();
+    let reopened = SyncManager::open_with_volume_probe(fixture.config(), probe).unwrap();
+    assert_eq!(
+        reopened.snapshot().mappings[0].previous_local_recovery_roots,
+        [fixture.path("recovery")]
+    );
+    assert_eq!(
+        reopened.list_recovery_copies(&original.id).unwrap()[0].relative_path,
+        "previous.txt"
+    );
+    let inspection = fixture.path("inspection");
+    fs::create_dir(&inspection).unwrap();
+    let copy = reopened
+        .copy_recovery_file_to_inspection(
+            &original.id,
+            RecoveryCopySide::Local,
+            "previous.txt",
+            &inspection,
+        )
+        .unwrap();
+    assert_eq!(fs::read(copy).unwrap(), b"old recovery copy");
+
+    fixture.launcher.push_script(FakeLaunchScript::default());
+    reopened.run_now(id.clone()).unwrap();
+    reopened.wait_until_idle(Duration::from_secs(10)).unwrap();
+    let run = reopened
+        .list_runs(&id)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id != original.id)
+        .unwrap();
+    assert!(run.backup_dir1.starts_with(final_root));
+    assert!(Path::new(&run.backup_dir2).starts_with(fixture.path("remote-recovery")));
+    assert!(original.backup_dir1.join("previous.txt").is_file());
 }
 
 #[test]

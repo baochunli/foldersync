@@ -137,13 +137,20 @@ them to Git.
    **Tick all suggested** adds the suggestions. FolderSync checks their file
    count and age again in **Review**. **Untick all** clears the selection.
    **Review** marks folders you chose outside the suggestions as **your choice**.
+   When an archive is selected, choose **Change…** beside **Originals move to**
+   to pick a different folder on the same drive, outside synced folders and
+   recovery locations. **Review** shows the same path, and saved drafts keep
+   your choice. After first sync, you can move or delete the originals in Finder.
    Leave active folders as ordinary files if you want individual edits to sync.
    [Archiving folders](household-guide.md#archive-folders-during-setup)
 5. In **Recovery copies**, review both paths. The default local path is
    `FolderSyncRecovery/<local-folder-name>` in the mapped folder's parent.
    You can choose a different local recovery folder outside every synced
-   folder. Cloud copies go under `Recovery/<Drive-folder-ID>` in your Drive
-   parent.
+   folder. FolderSync warns when the two folders share a drive because a drive
+   failure can take both the synced files and their local recovery copies. If
+   they use different drives, the check names both. If the recovery disk is
+   unavailable, reconnect it and choose **Check again**. Cloud copies go under
+   `Recovery/<Drive-folder-ID>` in your Drive parent.
 6. In **Review**, check the direction shown and confirm that no other sync
    app manages the local folder. Choose **Start first sync** when the
    checks pass. Keep the destination folder unchanged until the first sync
@@ -163,6 +170,11 @@ them to Git.
    Then relaunch Finder (hold Option, right-click Finder in the Dock, and
    choose **Relaunch**) and open the parent folder. The badge appears on the
    mapped folder itself.
+
+After first sync finishes, open the mapping and choose **Change…** next to
+**On this Mac** under **Recovery locations** while the mapping is idle. The
+next run uses the new local folder. Earlier copies stay in their original
+folder.
 
 ## Update FolderSync
 

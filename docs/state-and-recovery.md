@@ -143,6 +143,19 @@ the real application directory.
   and inspection directories, writes with `create_new` into a user-chosen
   separate folder, and refuses any destination overlapping a live synced
   mapping root.
+- After first sync, **Recovery locations** in Mapping Detail offers **Change…**
+  while the mapping is idle. The new local folder must be writable and on a
+  connected volume, separate from synced folders and other recovery roots. The
+  next run uses the saved local path. Each earlier run keeps its own recovery
+  paths, and earlier copies stay in place. Mapping Detail offers **Reveal** for
+  earlier local folders that are present and non-empty.
+- A mapping can store a custom **Archived originals folder** on the synced
+  volume, separate from synced folders and recovery locations. FolderSync
+  validates the destination again before first sync and uses the journal's
+  recorded path to recover any interrupted move. After first sync, you can
+  move or delete the originals in Finder. Mapping Detail shows **Original
+  deleted** when the original is missing from its saved path. The mapping
+  syncs the verified ZIPs.
 - **Unreviewed conflict persistence:** `mappings.unreviewed_conflict_run_id`
   (SQLite schema v2, backfilling existing `SuccessWithConflicts` mappings on
   upgrade) tracks unreviewed conflicts independently of `Pause`, `Resume`, or

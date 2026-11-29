@@ -10,14 +10,14 @@ use std::{
 };
 
 use rclone_adapter::{
-    InitPreference, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, pinned_binary_path,
+    InitPreference, ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
+    RunHandle, SpawnOptions, pinned_binary_path,
 };
 use sync_core::{LocalBinding, MappingId, Readiness};
 use sync_manager::{
     AddMappingCommand, ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveState,
-    FakeBisyncLauncher, InitializeCommand, ManagerConfig, ManagerEvent, MountedVolume,
-    OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe,
+    FakeBisyncLauncher, FakeLaunchScript, InitializeCommand, ManagerConfig, ManagerEvent,
+    MountedVolume, OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe,
 };
 use tempfile::TempDir;
 
@@ -44,6 +44,9 @@ impl VolumeProbe for ScratchVolume {
     fn probe(&self, path: &Path) -> std::io::Result<MountedVolume> {
         let mut volume = OsVolumeProbe.probe(path)?;
         volume.mount_path = self.0.clone();
+        if path.starts_with(self.0.join("other-volume")) {
+            volume.identity.stable_id = "different-test-volume".to_owned();
+        }
         Ok(volume)
     }
 
@@ -284,6 +287,16 @@ fn explicitly_chosen_recent_folder_passes_review_and_is_archived_on_start() {
         .unwrap();
     let done = manager.wait_until_idle(Duration::from_secs(15)).unwrap();
     assert_eq!(done.archives[0].state, ArchiveState::Complete, "{done:?}");
+    assert_eq!(
+        done.archives[0].holding_path.as_deref(),
+        Some(
+            fixture
+                .local
+                .with_file_name("FolderSync Archived Originals")
+                .join("Research/Active")
+                .as_path()
+        )
+    );
     assert!(fixture.local.join("Active.zip").is_file());
     assert!(!folder.exists());
     assert_eq!(
@@ -297,6 +310,186 @@ fn explicitly_chosen_recent_folder_passes_review_and_is_archived_on_start() {
         .unwrap(),
         b"scratch draft",
     );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn custom_archived_originals_folder_round_trips_and_remains_user_managed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.populate();
+    let chosen = fixture.local.with_file_name("custom").join("originals");
+    let mut config = fixture.config("state");
+    config.launcher = Arc::new(FakeBisyncLauncher::new());
+    let manager = fixture.open(config);
+    let mut command = fixture.command(&fixture.local, "one");
+    command.archived_originals_root = Some(chosen.clone());
+    command.extra_exclusions.insert("node_modules/**".into());
+    let draft = manager
+        .prepare_draft_mapping(command.clone(), selected(), &ProcessControl::default())
+        .unwrap();
+    manager.commit_prepared_draft(draft).unwrap();
+    assert!(!chosen.exists());
+    manager.shutdown().unwrap();
+
+    let mut config = fixture.config("state");
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    launcher.push_script(FakeLaunchScript::default());
+    launcher.push_script(FakeLaunchScript::default());
+    config.launcher = launcher;
+    let manager = fixture.open(config);
+    let persisted = manager.snapshot();
+    assert_eq!(
+        persisted.mappings[0].archived_originals_root.as_ref(),
+        Some(&chosen)
+    );
+    let listing = manager.list_mappings_records().unwrap();
+    assert_eq!(listing[0].archive_folders, selected());
+    command
+        .archived_originals_root
+        .clone_from(&listing[0].archived_originals_root);
+    let preview = manager
+        .preflight_mapping_preview_with_archives(&command, Some(&fixture.id), &selected())
+        .unwrap();
+    assert!(
+        preview.archive_errors.is_empty(),
+        "{:?}",
+        preview.archive_errors
+    );
+    assert_eq!(
+        preview.archive_holding_folder,
+        Some(chosen.join("Research"))
+    );
+    manager
+        .add_mapping_with_archives(command, selected())
+        .unwrap();
+    manager
+        .start_initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    let done = manager.wait_until_idle(Duration::from_secs(15)).unwrap();
+    assert_eq!(done.mappings[0].readiness, Readiness::Ready, "{done:?}");
+    let original = chosen.join("Research/Finished");
+    assert_eq!(done.archives[0].holding_path.as_ref(), Some(&original));
+    assert_eq!(fs::read(original.join("0.txt")).unwrap(), b"finished");
+    assert_eq!(
+        fs::metadata(&chosen).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    fs::remove_dir_all(&chosen).unwrap();
+    manager.refresh_archived_originals(&fixture.id).unwrap();
+    let refreshed = manager.snapshot();
+    assert!(refreshed.sequence > done.sequence);
+    assert_eq!(refreshed.archives[0].state, ArchiveState::Complete);
+    assert_eq!(refreshed.archives[0].holding_path, None);
+    manager.run_now(fixture.id.clone()).unwrap();
+    let after_sync = manager.wait_until_idle(Duration::from_secs(15)).unwrap();
+    assert_ne!(
+        after_sync.mappings[0].last_run_id,
+        done.mappings[0].last_run_id
+    );
+    assert_eq!(after_sync.mappings[0].readiness, Readiness::Ready);
+    manager
+        .set_schedule_interval(fixture.id.clone(), 600)
+        .unwrap();
+    assert_eq!(manager.snapshot().mappings[0].schedule_interval_secs, 600);
+    let new_recovery = fixture.local.with_file_name("new-recovery");
+    manager
+        .change_local_recovery_root(&fixture.id, &new_recovery)
+        .unwrap();
+    assert_eq!(
+        manager.snapshot().mappings[0].local_recovery_root,
+        new_recovery
+    );
+    manager.remove_mapping(fixture.id.clone()).unwrap();
+    assert!(manager.snapshot().mappings.is_empty());
+    assert!(fixture.local.join("Finished.zip").is_file());
+    assert!(!chosen.exists());
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn archived_originals_folder_rejects_other_volumes_overlap_and_symlinks() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let manager = fixture.manager("state");
+    let mut command = fixture.command(&fixture.local, "one");
+    command.extra_exclusions.insert("node_modules/**".into());
+    let other = fixture.local.with_file_name("other-volume");
+    fs::create_dir(&other).unwrap();
+    let alias = fixture.local.with_file_name("alias");
+    std::os::unix::fs::symlink(fixture.local.with_file_name("real-folder"), &alias).unwrap();
+    let neighbor = fixture.local.with_file_name("neighbor");
+    let neighbor_remote = fixture.local.with_file_name("neighbor-remote");
+    fs::create_dir(&neighbor).unwrap();
+    fs::create_dir(&neighbor_remote).unwrap();
+    let mut neighbor_command = fixture.command(&neighbor, "neighbor");
+    neighbor_command.id = MappingId::new("neighbor");
+    neighbor_command.collection.display_path = "Data/Neighbor".into();
+    neighbor_command.collection.folder_id = "neighbor-folder-id".into();
+    neighbor_command.remote_endpoint = sync_manager::RemoteEndpoint::LocalDir(neighbor_remote);
+    manager.save_draft_mapping(neighbor_command).unwrap();
+    for (candidate, error) in [
+        (
+            other.join("originals"),
+            "originals are moved there instantly, without copying",
+        ),
+        (fixture.local.join("originals"), "overlaps"),
+        #[cfg(target_os = "macos")]
+        (
+            Path::new("/System/Volumes/Data")
+                .join(fixture.local.strip_prefix("/").unwrap())
+                .join("originals"),
+            "overlaps",
+        ),
+        (fixture.local.parent().unwrap().to_owned(), "overlaps"),
+        (neighbor.join("originals"), "overlaps"),
+        (command.local_recovery_root.join("originals"), "overlaps"),
+        (alias, "symbolic link"),
+    ] {
+        command.archived_originals_root = Some(candidate.clone());
+        let preview = manager
+            .preflight_mapping_preview_with_archives(&command, None, &selected())
+            .unwrap();
+        assert!(
+            preview
+                .archive_errors
+                .iter()
+                .any(|cause| cause.contains(error)),
+            "{candidate:?}: {:?}",
+            preview.archive_errors
+        );
+        assert!(manager.save_draft_mapping(command.clone()).is_err());
+    }
+    assert_eq!(manager.snapshot().mappings.len(), 1);
+    assert!(!other.join("originals").exists());
+
+    let chosen = fixture.local.with_file_name("originals");
+    fs::create_dir(&chosen).unwrap();
+    command.archived_originals_root = Some(chosen.clone());
+    let reviewed = manager
+        .preflight_mapping_preview_with_archives(&command, None, &selected())
+        .unwrap();
+    assert!(
+        reviewed.archive_errors.is_empty(),
+        "{:?}",
+        reviewed.archive_errors
+    );
+    fs::remove_dir(&chosen).unwrap();
+    std::os::unix::fs::symlink(&neighbor, &chosen).unwrap();
+    let actual = manager.prepare_first_sync_mapping(
+        command,
+        reviewed.checked_archives,
+        &ProcessControl::default(),
+        &mut sync_manager::WizardInventoryCache::default(),
+    );
+    assert!(actual.err().unwrap().cause().contains("symbolic link"));
+    assert!(fixture.local.join("Finished").is_dir());
+    assert!(!fixture.local.join("Finished.zip").exists());
     manager.shutdown().unwrap();
 }
 

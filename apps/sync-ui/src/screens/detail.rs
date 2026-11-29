@@ -2,7 +2,7 @@
 
 use nsh_base::{
     SelectItem, SelectValue, select, table, table_body, table_cell, table_head, table_header,
-    table_row,
+    table_row, tooltip,
 };
 use nsh_core::{
     LineHeight,
@@ -16,6 +16,7 @@ use crate::contract::{
     format_bytes,
 };
 use crate::screens::AppController;
+use crate::screens::wizard::{choose_folder, recovery_drive_row};
 use crate::theme::{
     BtnKind, CARD_ACTION_MARGIN, HEADER_BOTTOM_MARGIN, HEADER_GAP, KV_ROW_GAP, Palette, S_CAPTION,
     S_COMPACT, S_SMALL, S_TINY, app_button, card, card_title, focus_ring, icon, kv_row,
@@ -679,6 +680,74 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
     let rec_cloud = m.cloud_recovery_path.clone();
     let c_rec_rev = ctrl.clone();
     let c_rec_open = ctrl.clone();
+    let c_rec_change = ctrl.clone();
+    let rec_mapping_id = m.id.clone();
+    let recovery_blocker = m.recovery_change_blocker().map(str::to_owned);
+    let change_recovery = app_button(
+        "Change…",
+        BtnKind::Default,
+        true,
+        recovery_blocker.is_some(),
+        None,
+        None,
+        move || {
+            let mapping_id = rec_mapping_id.clone();
+            choose_folder(
+                c_rec_change.clone(),
+                "Choose local recovery folder",
+                move |path| UiCommand::ChangeLocalRecoveryFolder { mapping_id, path },
+            );
+        },
+    )
+    .test_id("detail-change-local-recovery")
+    .accessibility_label("Change local recovery folder");
+    let change_recovery =
+        view()
+            .child(change_recovery)
+            .when_some(recovery_blocker, |row, reason| {
+                row.accessibility_description(reason.clone()).tooltip(
+                    tooltip().child(
+                        view()
+                            .bg(p.card)
+                            .border_1()
+                            .border_color(p.border)
+                            .rounded(px(6.0))
+                            .p(px(6.0))
+                            .child(text(reason).text_size(px(S_CAPTION)).text_color(p.fg)),
+                    ),
+                )
+            });
+    let mut local_recovery_details = view().flex_col().gap(px(4.0));
+    if let Some(recovery) = &m.local_recovery_volume {
+        local_recovery_details = local_recovery_details.child(recovery_drive_row(
+            &m.volume_id,
+            &m.volume_name,
+            recovery,
+        ));
+    }
+    if let Some(error) = &m.recovery_change_error {
+        local_recovery_details = local_recovery_details
+            .child(text(error.clone()).text_size(px(S_SMALL)).text_color(p.err));
+    }
+    for path in &m.previous_local_recovery_paths {
+        let reveal = ctrl.clone();
+        let path_for_reveal = path.clone();
+        local_recovery_details = local_recovery_details.child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(format!("Earlier recovery copies stay in {path}"))
+                        .text_size(px(S_SMALL))
+                        .text_color(p.muted),
+                )
+                .child(link_button("Reveal", S_SMALL, move || {
+                    reveal.send(UiCommand::RevealPath(path_for_reveal.clone()))
+                })),
+        );
+    }
     let symlink_line = if let Some(sym) = m.found_symlinks.first() {
         format!(
             "Symbolic links are not followed. {} found and excluded: {sym}",
@@ -709,6 +778,7 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child(
@@ -719,7 +789,8 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
                         .child(text("·").text_size(px(S_SMALL)).text_color(p.muted))
                         .child(link_button("Reveal", S_SMALL, move || {
                             c_rec_rev.send(UiCommand::RevealPath(rec_local.clone()));
-                        })),
+                        }))
+                        .child(change_recovery),
                 )
                 .into_element(),
         ))
@@ -747,6 +818,7 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
                 .into_element(),
         ))
         )
+        .child(local_recovery_details)
         .child(
             text(
                 "Earlier versions kept when a run overwrote or removed a file. Not a full backup.",
@@ -871,41 +943,49 @@ fn render_detail(ctrl: AppController, snap: &UiSnapshot, m: &MappingSnapshot) ->
     let originals: Vec<_> = snap
         .archives
         .iter()
-        .filter(|archive| archive.mapping_id == m.id)
-        .filter_map(|archive| {
-            Some((
-                &archive.folder,
-                archive.holding_path.as_ref()?,
-                archive.original_bytes?,
-            ))
+        .filter(|archive| {
+            archive.mapping_id == m.id && archive.state == sync_manager::ArchiveState::Complete
         })
         .collect();
     if !originals.is_empty() {
-        let mut original_card = card().child(card_title("Archived originals"));
-        for (folder, path, bytes) in originals {
-            let reveal_path = path.to_string_lossy().into_owned();
-            let sender = ctrl.clone();
-            original_card = original_card.child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(text(format!("{folder} · {}", format_bytes(bytes))))
+        let mut original_card = card().child(card_title("Archived originals")).child(
+            text("After first sync finishes, these folders are yours to move or delete in Finder.")
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+        );
+        for archive in originals {
+            let folder = &archive.folder;
+            let label = archive
+                .holding_path
+                .as_ref()
+                .and(archive.original_bytes)
+                .map_or_else(
+                    || folder.clone(),
+                    |bytes| format!("{folder} · {}", format_bytes(bytes)),
+                );
+            let mut row = view().flex_col().gap(px(4.0)).child(text(label));
+            if let Some(path) = &archive.holding_path {
+                let reveal_path = path.to_string_lossy().into_owned();
+                let sender = ctrl.clone();
+                row = row
+                    .child(mono_text(reveal_path.clone(), S_CAPTION, p.fg))
                     .child(
-                        app_button(
-                            "Reveal in Finder",
-                            BtnKind::Default,
-                            true,
-                            false,
-                            None,
-                            None,
-                            move || sender.send(UiCommand::RevealPath(reveal_path.clone())),
-                        )
-                        .accessibility_label(format!("Reveal {folder} in Finder"))
-                        .test_id(&format!("reveal-archive-original-{folder}")),
-                    ),
-            );
+                        view().items_start().child(
+                            link_button("Reveal in Finder", S_SMALL, move || {
+                                sender.send(UiCommand::RevealPath(reveal_path.clone()))
+                            })
+                            .accessibility_label(format!("Reveal {folder} in Finder"))
+                            .test_id(&format!("reveal-archive-original-{folder}")),
+                        ),
+                    );
+            } else {
+                row = row.child(
+                    text("Original deleted")
+                        .text_size(px(S_SMALL))
+                        .text_color(p.muted),
+                );
+            }
+            original_card = original_card.child(row);
         }
         content = content.child(original_card);
     }
@@ -927,4 +1007,109 @@ fn policy_bullet(line: &str) -> View {
         .gap(px(6.0))
         .child(text("•").text_color(p.muted))
         .child(text(line.to_owned()).flex_1().text_color(p.fg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::Root;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    #[component]
+    fn DetailFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let mapping_id = MappingId::new("documents");
+        ctrl.snapshot.update(|snap| {
+            for (folder, path) in [
+                ("Retained", Some("/Fixture/Originals/Documents/Retained")),
+                ("Removed", None),
+            ] {
+                snap.archives.push(sync_manager::ArchiveStatus {
+                    mapping_id: mapping_id.clone(),
+                    folder: folder.to_owned(),
+                    state: sync_manager::ArchiveState::Complete,
+                    holding_path: path.map(std::path::PathBuf::from),
+                    original_bytes: Some(10),
+                });
+            }
+        });
+        let choose_recovery = |label, path: &str| {
+            let ctrl = ctrl.clone();
+            let mapping_id = mapping_id.clone();
+            let path = path.to_owned();
+            nsh_base::button()
+                .on_press(move || {
+                    ctrl.send(UiCommand::ChangeLocalRecoveryFolder {
+                        mapping_id: mapping_id.clone(),
+                        path: path.clone(),
+                    });
+                })
+                .child(text(label))
+        };
+        view()
+            .child(choose_recovery(
+                "Choose connected test folder",
+                "/Volumes/WorkSSD/ChosenRecovery",
+            ))
+            .child(choose_recovery(
+                "Choose disconnected test folder",
+                "/Volumes/PhotoSSD/Recovery",
+            ))
+            .child(detail_view(ctrl, mapping_id))
+    }
+
+    #[test]
+    fn detail_shows_validation_and_preserves_previous_recovery_path() {
+        let mut config = EngineConfig::new(Root::of::<DetailFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let content = |app: &Headless| app.screen().texts().join("\n");
+        assert!(
+            app.screen()
+                .enabled("id:detail-change-local-recovery")
+                .unwrap()
+        );
+        assert!(
+            content(&app)
+                .contains("The local recovery folder is on Internal SSD. If that drive fails")
+        );
+
+        app.press("text:Choose connected test folder").unwrap();
+        assert!(content(&app).contains("/Volumes/WorkSSD/ChosenRecovery"));
+        assert!(content(&app).contains(
+            "The local recovery folder is on WorkSSD, a different drive from Internal SSD."
+        ));
+        assert!(
+            content(&app)
+                .contains("Earlier recovery copies stay in ~/FolderSyncRecovery/Documents")
+        );
+
+        app.press("text:Choose disconnected test folder").unwrap();
+        assert!(content(&app).contains("Local recovery folder must be on a connected volume."));
+        assert!(content(&app).contains("/Volumes/WorkSSD/ChosenRecovery"));
+    }
+
+    #[test]
+    fn detail_shows_deleted_archived_original_without_reveal() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<DetailFixture>())).unwrap();
+        app.first_render().unwrap();
+        assert!(app.screen().texts().contains(&"Original deleted"));
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"/Fixture/Originals/Documents/Retained")
+        );
+        assert!(
+            app.screen()
+                .enabled("id:reveal-archive-original-Retained")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .enabled("id:reveal-archive-original-Removed")
+                .is_err()
+        );
+    }
 }

@@ -103,7 +103,15 @@ pub struct MappingStatusSnapshot {
     pub available_actions: Vec<AvailableAction>,
     pub status_text: String,
     pub local_recovery_root: PathBuf,
+    /// The most recent previous locations that still contain files or directories.
+    #[serde(default)]
+    pub previous_local_recovery_roots: Vec<PathBuf>,
+    /// Whether a local recovery change is currently blocked, with the reason for the UI.
+    #[serde(default)]
+    pub recovery_change_blocker: Option<String>,
     pub cloud_recovery_path: String,
+    #[serde(default)]
+    pub archived_originals_root: Option<PathBuf>,
 }
 
 fn default_volume_kind() -> VolumeKind {

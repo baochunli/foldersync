@@ -436,6 +436,7 @@ fn automatic_build_exclusion_updates_archive_eligibility() {
 #[test]
 fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
     let tmp = tempfile::tempdir().unwrap();
+    let original_root = fs::canonicalize(tmp.path()).unwrap().join("originals");
     let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
         setup_dirs(tmp.path());
     let active = local_folder.join("Active");
@@ -473,9 +474,20 @@ fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
     set_step(&mgr, WizardStep::Subfolders);
     mgr.dispatch(UiCommand::WizardToggleArchive("Active".into()));
     mgr.dispatch(UiCommand::WizardToggleArchive("Finished".into()));
+    mgr.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        original_root.to_string_lossy().into_owned(),
+    ));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        !s.wizard.location_check_pending
+            && s.wizard.archive_holding_folder.as_deref() == Some(&original_root.join("Projects"))
+    });
     set_step(&mgr, WizardStep::Location);
     let after_back = set_step(&mgr, WizardStep::Subfolders);
     let check_choices = |snapshot: &UiSnapshot| {
+        assert_eq!(
+            snapshot.wizard.archived_originals_root.as_ref(),
+            Some(&original_root)
+        );
         assert_eq!(
             snapshot.wizard.archive_choices["Active"].origin,
             ArchiveChoiceOrigin::UserChosen
@@ -494,6 +506,10 @@ fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
         .is_some()
     );
     let saved = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| s.mappings.len() == 1);
+    assert_eq!(
+        saved.mappings[0].archived_originals_root.as_ref(),
+        Some(&original_root)
+    );
     let id = saved.mappings[0].id.clone();
     mgr.shutdown();
 
@@ -574,6 +590,33 @@ fn manager_source_add_init_sync_now_real_pinned_rclone() {
     assert_eq!(
         synced_snap.mapping(&mid).unwrap().last_run.unwrap().outcome,
         RunOutcome::Success
+    );
+    let name = synced_snap.mapping(&mid).unwrap().display_name.clone();
+    assert_ne!(name, mid.as_str());
+    let finished = format!("Sync finished for {name} · 1 file transferred.");
+    let activity = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.recent_events
+            .iter()
+            .any(|event| event.message == finished)
+    });
+    for expected in [
+        format!("Added mapping {name}."),
+        format!("First sync started for {name}: copying from Google Drive to this Mac."),
+        format!("Sync started for {name}."),
+    ] {
+        assert!(
+            activity
+                .recent_events
+                .iter()
+                .any(|event| event.message == expected),
+            "missing activity message {expected}"
+        );
+    }
+    assert!(
+        activity
+            .recent_events
+            .iter()
+            .all(|event| !event.message.contains(mid.as_str()) && !event.message.contains('`'))
     );
     assert!(
         !notifier.posted_notifications().is_empty(),
@@ -760,6 +803,7 @@ fn recovery_inspection_lists_copies_and_refuses_live_folder() {
         s.inspected_run.as_ref().is_some_and(|r| r.run_id == run_id)
     });
     let insp = inspected.inspected_run.as_ref().unwrap();
+    assert_eq!(insp.result_label, "Completed");
     assert!(
         insp.log_lines
             .iter()

@@ -478,26 +478,29 @@ impl Names {
     }
 }
 
-pub(crate) fn holding_folder(volume: &Path, collection: &str) -> PathBuf {
-    volume.join(HOLDING_FOLDER).join(collection)
+pub(crate) fn holding_folder(
+    volume: &Path,
+    chosen: Option<&Path>,
+    collection: &str,
+) -> Result<PathBuf, ManagerError> {
+    component(collection)?;
+    Ok(chosen
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| volume.join(HOLDING_FOLDER))
+        .join(collection))
 }
 
 pub(crate) fn check_archive_paths(
     root: &Path,
-    volume_root: &Path,
-    collection: &str,
+    holding_folder: &Path,
     subfolder: &str,
 ) -> Result<PathBuf, ManagerError> {
-    component(collection)?;
     let names = Names::new(subfolder)?;
     let (root_path, root) = checked_root(root)?;
     check_source(&root, subfolder)?;
     ensure_vacant(&root, &names.final_name)?;
     ensure_vacant(&root, &names.partial)?;
-    let volume = volume_root
-        .canonicalize()
-        .map_err(|e| io_error("resolve the mapping's volume", e))?;
-    let holding = holding_folder(&volume, collection).join(subfolder);
+    let holding = holding_folder.join(subfolder);
     if let Some(parent) = checked_holding(&root_path, &root, &holding, subfolder, false)? {
         ensure_vacant(&parent, subfolder)?;
     }
@@ -552,16 +555,12 @@ fn checked_holding(
     let base = parent
         .parent()
         .ok_or_else(|| reject("Invalid archive holding path"))?;
-    let volume = base
-        .parent()
-        .ok_or_else(|| reject("Invalid archive holding path"))?;
     let collection = parent
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| reject("Invalid collection name in archive holding path"))?;
     component(collection)?;
     if holding.file_name().and_then(OsStr::to_str) != Some(subfolder)
-        || base.file_name() != Some(OsStr::new(HOLDING_FOLDER))
         || holding.starts_with(root_path)
         || root_path.starts_with(base)
     {
@@ -570,42 +569,43 @@ fn checked_holding(
         ));
     }
     let root_id = identity(root)?;
-    let mut dir = open_absolute_dir(volume)?;
-    let volume_id = identity(&dir)?;
-    same_volume(root_id, volume_id)?;
-    if volume_id == root_id {
-        return Err(reject(
-            "The archive holding folder cannot be outside a mapping of the whole volume",
-        ));
+    let mut existing = parent;
+    let mut missing = Vec::new();
+    while let Err(error) = fs::symlink_metadata(existing) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(io_error("inspect an archive directory", error));
+        }
+        missing.push(
+            existing
+                .file_name()
+                .ok_or_else(|| reject("Invalid archive holding path"))?,
+        );
+        existing = existing
+            .parent()
+            .ok_or_else(|| reject("Invalid archive holding path"))?;
     }
-    for name in [HOLDING_FOLDER, collection] {
-        if entry(&dir, name)?.is_none() {
-            if !writable(&dir)? {
-                return Err(reject(format!(
-                    "The archive holding folder {} is not writable",
-                    parent.display()
-                )));
-            }
-            if !create {
-                return Ok(None);
-            }
-            mkdir(&dir, name)?;
-            sync_dir(&dir)?;
-        }
-        dir = open_child_dir(&dir, OsStr::new(name))?;
-        let dir_id = identity(&dir)?;
-        same_volume(root_id, dir_id)?;
-        if dir_id == root_id {
-            return Err(reject(
-                "The archive holding folder overlaps the mapping folder",
-            ));
-        }
+    let mut dir = open_absolute_dir(existing)?;
+    let dir_id = identity(&dir)?;
+    same_volume(root_id, dir_id)?;
+    if dir_id == root_id {
+        return Err(reject(
+            "The archive holding folder overlaps the mapping folder",
+        ));
     }
     if !writable(&dir)? {
         return Err(reject(format!(
             "The archive holding folder {} is not writable",
             parent.display()
         )));
+    }
+    if !create && !missing.is_empty() {
+        return Ok(None);
+    }
+    for name in missing.into_iter().rev() {
+        mkdir(&dir, name)?;
+        sync_dir(&dir)?;
+        dir = open_child_dir(&dir, name)?;
+        same_volume(root_id, identity(&dir)?)?;
     }
     Ok(Some(dir))
 }
@@ -851,8 +851,8 @@ fn remove_partial(dir: &File, name: &str, expected: Identity) -> Result<(), Mana
     sync_dir(dir)
 }
 
-fn mkdir(dir: &File, name: &str) -> Result<(), ManagerError> {
-    let name = cstr(OsStr::new(name))?;
+fn mkdir(dir: &File, name: &OsStr) -> Result<(), ManagerError> {
+    let name = cstr(name)?;
     // SAFETY: Valid directory descriptor and NUL-terminated name.
     let result = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
     if result != 0 {

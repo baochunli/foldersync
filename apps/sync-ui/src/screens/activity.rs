@@ -387,10 +387,7 @@ pub fn run_inspection_view(
                 .child(nav_bar)
                 .child(page_title("Loading run record…"))
                 .child(
-                    card().child(
-                        text(format!("Reading log and recovery copies for run {run_id}."))
-                            .text_color(p.muted),
-                    ),
+                    card().child(text("Reading the log and recovery copies.").text_color(p.muted)),
                 )
                 .into_element();
         };
@@ -427,10 +424,7 @@ pub fn run_inspection_view(
         };
 
         let log_card = card()
-            .child(card_title(format!(
-                "Run log · {} ({})",
-                insp.mapping_name, insp.run_id
-            )))
+            .child(card_title("Run log"))
             .child(
                 text(format!("{} · {}", insp.started_label, insp.result_label))
                     .text_size(px(S_COMPACT))
