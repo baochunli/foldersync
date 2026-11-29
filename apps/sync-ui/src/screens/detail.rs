@@ -16,7 +16,9 @@ use crate::contract::{
     format_bytes,
 };
 use crate::screens::AppController;
-use crate::screens::wizard::{choose_folder, recovery_drive_row};
+use crate::screens::wizard::{
+    archive_file_summary, archive_time_saved, choose_folder, recovery_drive_row,
+};
 use crate::theme::{
     BtnKind, CARD_ACTION_MARGIN, HEADER_BOTTOM_MARGIN, HEADER_GAP, KV_ROW_GAP, Palette, S_CAPTION,
     S_COMPACT, S_SMALL, S_TINY, app_button, card, card_title, focus_ring, icon, kv_row,
@@ -995,6 +997,9 @@ fn render_detail(
                 .child(locations_card)
                 .child(subfolders_card),
         );
+    if m.state.readiness() == Readiness::Ready {
+        content = content.child(render_archive_suggestions(&ctrl, snap, &m.id));
+    }
     let originals: Vec<_> = snap
         .archives
         .iter()
@@ -1056,6 +1061,100 @@ fn render_detail(
             .child(schedule_card)
             .child(recovery_card),
     )
+}
+
+fn render_archive_suggestions(ctrl: &AppController, snap: &UiSnapshot, id: &MappingId) -> View {
+    let p = Palette::current();
+    let latest = snap
+        .archive_suggestions
+        .as_ref()
+        .filter(|view| &view.mapping_id == id);
+    let checking = latest.is_some_and(|view| view.checking);
+    let check = ctrl.clone();
+    let mapping_id = id.clone();
+    let mut section = card()
+        .test_id("archive-suggestions")
+        .child(card_title("Archive suggestions"))
+        .child(
+            view().items_start().child(
+                app_button(
+                    "Check for suggestions",
+                    BtnKind::Default,
+                    false,
+                    checking,
+                    None,
+                    None,
+                    move || {
+                        check.send(UiCommand::CheckArchiveSuggestions {
+                            mapping_id: mapping_id.clone(),
+                            refresh: true,
+                        });
+                    },
+                )
+                .test_id("archive-suggestions-check"),
+            ),
+        );
+    if let Some(latest) = latest {
+        if let Some(message) = &latest.message {
+            section = section.child(
+                text(message.clone())
+                    .text_size(px(S_SMALL))
+                    .text_color(p.muted),
+            );
+        } else if checking || latest.suggestions.is_empty() {
+            section = section.child(
+                text(if checking {
+                    "Checking folders…"
+                } else {
+                    "No archive suggestions right now."
+                })
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+            );
+        }
+        for suggestion in &latest.suggestions {
+            let item = &suggestion.candidate;
+            let sender = ctrl.clone();
+            let folder = item.name.clone();
+            let mapping_id = id.clone();
+            let fingerprint = suggestion.fingerprint.clone();
+            let details = format!(
+                "{} · estimated savings {}",
+                archive_file_summary(item.file_count, item.bytes),
+                archive_time_saved(item.estimated_seconds_saved)
+            );
+            section = section.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        view()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(text(item.name.clone()))
+                            .child(text(details).text_size(px(S_SMALL)).text_color(p.muted)),
+                    )
+                    .child(
+                        link_button("Not now", S_SMALL, move || {
+                            sender.send(UiCommand::DismissArchiveSuggestion {
+                                mapping_id: mapping_id.clone(),
+                                folder: folder.clone(),
+                                fingerprint: fingerprint.clone(),
+                            });
+                        })
+                        .accessibility_label(format!(
+                            "Dismiss archive suggestion for {}",
+                            item.name
+                        ))
+                        .test_id(&format!("archive-suggestion-dismiss-{}", item.name)),
+                    ),
+            );
+        }
+    }
+    section
 }
 
 fn render_name_rename_history(
@@ -1243,5 +1342,26 @@ mod tests {
                 .enabled("id:reveal-archive-original-Removed")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn detail_shows_passive_archive_suggestions_and_can_dismiss_one() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<DetailFixture>())).unwrap();
+        app.first_render().unwrap();
+        let content = |app: &Headless| app.screen().texts().join("\n");
+        assert!(content(&app).contains("Archive suggestions"));
+        assert!(content(&app).contains("Finished research"));
+        assert!(content(&app).contains("120 files"));
+        assert!(content(&app).contains("under 1 min"));
+        assert!(
+            app.screen()
+                .enabled("id:archive-suggestions-check")
+                .unwrap()
+        );
+        app.press("id:archive-suggestion-dismiss-Finished research")
+            .unwrap();
+        assert!(!content(&app).contains("Finished research"));
+        app.press("id:archive-suggestions-check").unwrap();
+        assert!(!content(&app).contains("Finished research"));
     }
 }

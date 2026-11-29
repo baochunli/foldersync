@@ -34,21 +34,22 @@ use sync_core::{
 };
 use sync_manager::{
     AccountError, AccountRecord, AccountService, AccountServiceConfig, AddDriveAccountRequest,
-    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveState, BisyncLauncher,
-    CollectionCandidate, CommandOutcome, ControlledShutdownOutcome, DarwinFinderNotifier,
-    DriveAuthorization, FilterChangePreview, FilterMigrationPhase, FinderActionDispatch,
-    FinderNotifier, FolderSizeSnapshot, FolderSizeStatus, ImportAccountRequest, InitializeCommand,
-    ManagerConfig, ManagerError, ManagerEvent, MappingStatusSnapshot, NameRenameBatch,
-    NoopFinderNotifier, OperationCanceller, OperationHandle, PreflightPhase, PreparedDraft,
-    PreparedFirstSync, RecoveryCopySide, RunRecord, SecretString, SideClassification,
-    SkippedCollection, StatusSnapshot, SyncManager, ValidatedFinderAction, WizardInventoryCache,
-    detect_volume_identity, inspect_local_endpoint_detailed,
+    AddMappingCommand, ArchiveChoice, ArchiveChoices, ArchiveState, ArchiveSuggestion,
+    BisyncLauncher, CollectionCandidate, CommandOutcome, ControlledShutdownOutcome,
+    DarwinFinderNotifier, DriveAuthorization, FilterChangePreview, FilterMigrationPhase,
+    FinderActionDispatch, FinderNotifier, FolderSizeSnapshot, FolderSizeStatus,
+    ImportAccountRequest, InitializeCommand, ManagerConfig, ManagerError, ManagerEvent,
+    MappingStatusSnapshot, NameRenameBatch, NoopFinderNotifier, OperationCanceller,
+    OperationHandle, PreflightPhase, PreparedDraft, PreparedFirstSync, RecoveryCopySide, RunRecord,
+    SecretString, SideClassification, SkippedCollection, StatusSnapshot, SyncManager,
+    ValidatedFinderAction, WizardInventoryCache, detect_volume_identity,
+    inspect_local_endpoint_detailed,
 };
 
 use crate::{
     contract::{
-        AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, AttentionItem,
-        AttentionKind, AttentionPriority, CloudFolderCandidate, DemoPreset,
+        AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveSuggestions,
+        AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate, DemoPreset,
         FilterMigrationProgress, FilterReview, FinderExtensionStatus, FolderSize, IconKind,
         InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot,
         RecoveryCauseKind, RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario,
@@ -211,6 +212,7 @@ enum WorkerCmd {
     WizardProgress(u64, String, usize),
     WizardWaiting(u64, String, Option<MappingId>),
     WizardChecked(u64, Option<Box<WizardCheckResult>>),
+    ArchiveSuggestionsChecked(Result<Vec<ArchiveSuggestion>, String>),
     AuthorizationReady(SecretString),
     AccountOperationFinished(Result<AccountRecord, String>),
     SystemActionCompleted {
@@ -676,6 +678,9 @@ struct WorkerState {
     requested_wizard_check: Option<RequestedWizardCheck>,
     wizard_inventory: Arc<Mutex<WizardInventoryCache>>,
     running_wizard_check: Option<RunningWizardCheck>,
+    archive_suggestions: Option<ArchiveSuggestions>,
+    archive_suggestion_request: Option<(MappingId, bool)>,
+    archive_suggestion_worker: Option<(ProcessControl, JoinHandle<()>)>,
     requested_folder_size: Option<String>,
     inspected_run: Option<InspectedRunSnapshot>,
     recovery_checklist: Option<RecoveryChecklistData>,
@@ -753,6 +758,9 @@ fn manager_worker_main(
         requested_wizard_check: None,
         wizard_inventory: Arc::default(),
         running_wizard_check: None,
+        archive_suggestions: None,
+        archive_suggestion_request: None,
+        archive_suggestion_worker: None,
         requested_folder_size: None,
         inspected_run: None,
         recovery_checklist: None,
@@ -884,6 +892,21 @@ fn manager_worker_main(
                         check.waiting = false;
                         check.holder = None;
                         need_emit = true;
+                    }
+                }
+                WorkerCmd::ArchiveSuggestionsChecked(result) => {
+                    if let Some((control, worker)) = state.archive_suggestion_worker.take() {
+                        let _ = worker.join();
+                        if control.check().is_ok()
+                            && let Some(view) = &mut state.archive_suggestions
+                        {
+                            view.checking = false;
+                            match result {
+                                Ok(suggestions) => view.suggestions = suggestions,
+                                Err(message) => view.message = Some(message),
+                            }
+                            need_emit = true;
+                        }
                     }
                 }
                 WorkerCmd::WizardWaiting(generation, label, holder) => {
@@ -1110,6 +1133,7 @@ fn manager_worker_main(
                         continue;
                     }
                     finish_wizard_worker(&mut state);
+                    finish_archive_suggestions(&mut state);
                     if let Some(mgr) = state.mgr.take() {
                         match mgr.controlled_shutdown(timeout) {
                             Ok(outcome) => {
@@ -1156,6 +1180,7 @@ fn manager_worker_main(
                 }
                 WorkerCmd::ShutdownNow => {
                     finish_wizard_worker(&mut state);
+                    finish_archive_suggestions(&mut state);
                     stop_flag.store(true, Ordering::Relaxed);
                     if state.reconnecting_account.is_some()
                         && let Some(mgr) = &state.mgr
@@ -1234,9 +1259,11 @@ fn manager_worker_main(
             );
         }
         start_wizard_check(&mut state);
+        start_archive_suggestions(&mut state);
     }
 
     finish_wizard_worker(&mut state);
+    finish_archive_suggestions(&mut state);
     stop_flag.store(true, Ordering::Relaxed);
     inbox.close();
     ui_slot.close();
@@ -1751,6 +1778,9 @@ fn handle_ui_command(
         UiCommand::WizardLeave
             | UiCommand::DismissRecoveryChangeError(_)
             | UiCommand::RefreshArchivedOriginals(_)
+            | UiCommand::CheckArchiveSuggestions { .. }
+            | UiCommand::CancelArchiveSuggestionCheck(_)
+            | UiCommand::DismissArchiveSuggestion { .. }
     ) {
         state.status_notice = None;
         state.action_error = None;
@@ -1793,6 +1823,56 @@ fn handle_ui_command(
         UiCommand::RefreshArchivedOriginals(id) => {
             if let Some(mgr) = &state.mgr {
                 record_mgr_result(state, mgr.refresh_archived_originals(&id));
+            }
+            (None, None)
+        }
+        UiCommand::CheckArchiveSuggestions {
+            mapping_id,
+            refresh,
+        } => {
+            if let Some((control, _)) = &state.archive_suggestion_worker {
+                control.cancel();
+            }
+            state.archive_suggestion_request = Some((mapping_id.clone(), refresh));
+            state.archive_suggestions = Some(ArchiveSuggestions {
+                mapping_id,
+                checking: true,
+                suggestions: Vec::new(),
+                message: None,
+            });
+            (None, None)
+        }
+        UiCommand::CancelArchiveSuggestionCheck(id) => {
+            if state
+                .archive_suggestions
+                .as_ref()
+                .is_some_and(|view| view.mapping_id == id)
+            {
+                if let Some((control, _)) = &state.archive_suggestion_worker {
+                    control.cancel();
+                }
+                state.archive_suggestion_request = None;
+                state.archive_suggestions = None;
+            }
+            (None, None)
+        }
+        UiCommand::DismissArchiveSuggestion {
+            mapping_id,
+            folder,
+            fingerprint,
+        } => {
+            if let (Some(mgr), Some(view)) = (&state.mgr, &mut state.archive_suggestions)
+                && view.mapping_id == mapping_id
+                && !view.checking
+            {
+                view.message = mgr
+                    .dismiss_archive_suggestion(&mapping_id, &folder, &fingerprint)
+                    .err()
+                    .map(|error| error.cause());
+                if view.message.is_none() {
+                    view.suggestions
+                        .retain(|item| item.candidate.name != folder);
+                }
             }
             (None, None)
         }
@@ -3980,6 +4060,36 @@ fn start_wizard_check(state: &mut WorkerState) {
     });
 }
 
+fn start_archive_suggestions(state: &mut WorkerState) {
+    if state.archive_suggestion_worker.is_some() {
+        return;
+    }
+    let (Some(mgr), Some((mapping_id, refresh))) =
+        (state.mgr.clone(), state.archive_suggestion_request.take())
+    else {
+        return;
+    };
+    let control = ProcessControl::default();
+    let scan_control = control.clone();
+    let inbox = state.inbox.clone();
+    let worker = thread::spawn(move || {
+        let result = mgr
+            .archive_suggestions(&mapping_id, refresh, &scan_control)
+            .map_err(|error| error.cause());
+        inbox.push_cmd(WorkerCmd::ArchiveSuggestionsChecked(result));
+    });
+    state.archive_suggestion_worker = Some((control, worker));
+}
+
+fn finish_archive_suggestions(state: &mut WorkerState) {
+    state.archive_suggestion_request = None;
+    state.archive_suggestions = None;
+    if let Some((control, worker)) = state.archive_suggestion_worker.take() {
+        control.cancel();
+        let _ = worker.join();
+    }
+}
+
 fn wizard_check_result<T>(
     result: Result<T, ManagerError>,
 ) -> Result<Result<T, String>, ManagerError> {
@@ -5308,6 +5418,7 @@ fn project_ui_snapshot(
         active_run,
         active_bandwidth_limit_mib_s: mgr_snap.active_bandwidth_limit_mib_s,
         archives: mgr_snap.archives,
+        archive_suggestions: state.archive_suggestions.clone(),
         queue_order: mgr_snap.queue_order,
         active_job_mapping_id: mgr_snap.active_job_mapping_id,
         attention_items,
@@ -5838,6 +5949,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
         active_run: None,
         active_bandwidth_limit_mib_s: None,
         archives: Vec::new(),
+        archive_suggestions: None,
         queue_order: Vec::new(),
         active_job_mapping_id: None,
         attention_items: Vec::new(),

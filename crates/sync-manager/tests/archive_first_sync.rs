@@ -310,6 +310,121 @@ fn write_old(path: &Path, contents: &[u8]) {
         .unwrap();
 }
 
+#[test]
+fn archive_suggestions_use_frozen_exclusions_and_persist_the_dismissed_fingerprint() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    let finished = fixture.local.join("Finished");
+    write_old(&finished.join("pending.zip.foldersync-partial"), b"private");
+    let mut config = fixture.config("state");
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    launcher.push_script(FakeLaunchScript::default());
+    config.launcher = launcher;
+    let manager = fixture.open(config);
+    let mut command = fixture.command(&fixture.local, "one");
+    command.extra_exclusions = BTreeSet::from([".git/**".into(), "node_modules/**".into()]);
+    manager.add_mapping(command).unwrap();
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: fixture.id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    assert_eq!(
+        manager
+            .wait_until_idle(Duration::from_secs(15))
+            .unwrap()
+            .mappings[0]
+            .readiness,
+        Readiness::Ready
+    );
+    let control = ProcessControl::default();
+    assert!(
+        manager
+            .archive_suggestions(&fixture.id, false, &control)
+            .unwrap()
+            .is_empty()
+    );
+
+    let ordinary = finished.join("100.txt");
+    write_old(&ordinary, b"finished");
+    let found = manager
+        .archive_suggestions(&fixture.id, true, &control)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    let suggestion = &found[0];
+    assert_eq!(suggestion.candidate.name, "Finished");
+    assert_eq!(suggestion.candidate.file_count, 100);
+    assert_eq!(suggestion.candidate.bytes, 800);
+    assert_eq!(suggestion.candidate.estimated_seconds_saved, 40);
+    assert_eq!(
+        manager
+            .archive_suggestions(&fixture.id, false, &control)
+            .unwrap(),
+        found
+    );
+    manager
+        .dismiss_archive_suggestion(&fixture.id, "Finished", &suggestion.fingerprint)
+        .unwrap();
+    assert!(
+        manager
+            .archive_suggestions(&fixture.id, false, &control)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(manager.snapshot().archives.is_empty());
+    manager.shutdown().unwrap();
+
+    let manager = fixture.manager("state");
+    let records = manager.list_mappings_records().unwrap();
+    assert_eq!(
+        records[0].archive_folders.get("Finished"),
+        Some(&ArchiveChoice {
+            origin: ArchiveChoiceOrigin::Declined,
+            fingerprint: Some(suggestion.fingerprint.clone()),
+        })
+    );
+    fs::write(finished.join("node_modules/recent"), b"new excluded bytes").unwrap();
+    assert!(
+        manager
+            .archive_suggestions(&fixture.id, true, &control)
+            .unwrap()
+            .is_empty()
+    );
+    fs::File::open(&ordinary)
+        .unwrap()
+        .set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH + Duration::new(1_600_000_000, 1_000_000)),
+        )
+        .unwrap();
+    let changed = manager
+        .archive_suggestions(&fixture.id, true, &control)
+        .unwrap();
+    assert_eq!(changed[0].candidate, suggestion.candidate);
+    assert_ne!(changed[0].fingerprint, suggestion.fingerprint);
+    assert!(
+        manager
+            .dismiss_archive_suggestion(&fixture.id, "Finished", &suggestion.fingerprint)
+            .is_err()
+    );
+
+    let cancelled = ProcessControl::default();
+    cancelled.cancel();
+    assert!(
+        manager
+            .archive_suggestions(&fixture.id, true, &cancelled)
+            .is_err()
+    );
+    fs::write(fixture.local.join("Finished.zip"), b"existing archive").unwrap();
+    assert!(
+        manager
+            .archive_suggestions(&fixture.id, true, &control)
+            .unwrap()
+            .is_empty()
+    );
+    manager.shutdown().unwrap();
+}
+
 fn selected() -> ArchiveChoices {
     archive_choices("Finished", ArchiveChoiceOrigin::Suggested)
 }

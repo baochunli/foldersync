@@ -1,6 +1,7 @@
 //! Read-only archive planning for Review and the worker.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::fs::MetadataExt,
@@ -10,8 +11,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sync_core::{
     CloudCollection,
-    archive::{ArchiveFile, archive_input_fingerprint, archive_suggestion},
+    archive::{ArchiveCandidate, ArchiveFile, archive_input_fingerprint, archive_suggestion},
     validate_names,
+    validation::canonical_case_fold,
 };
 
 use crate::{
@@ -46,6 +48,108 @@ impl ArchiveChoice {
 }
 
 pub type ArchiveChoices = BTreeMap<String, ArchiveChoice>;
+
+/// One suggested folder and the exact inventory fingerprint its dismissal refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSuggestion {
+    pub candidate: ArchiveCandidate,
+    pub fingerprint: String,
+}
+
+pub(crate) fn list_archive_suggestions(
+    root: &Path,
+    exclusions: &BTreeSet<String>,
+    archived: &BTreeSet<String>,
+    now: i64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<ArchiveSuggestion>, ManagerError> {
+    use std::time::{Duration, Instant};
+
+    // Count traversal work, including excluded entries and directories.
+    const MAX_VISITS: usize = 250_000;
+    const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+    let start = Instant::now();
+    let visits = Cell::new(0);
+    let stop = || cancelled() || visits.get() >= MAX_VISITS || start.elapsed() >= SCAN_TIMEOUT;
+    let visit = || {
+        visits.set(visits.get() + 1);
+        stop()
+    };
+    let interrupted = || {
+        let message = if cancelled() {
+            "The archive suggestion check was canceled."
+        } else {
+            "There were too many items to check for archive suggestions."
+        };
+        archive_rejected(message)
+    };
+    if exclusions
+        .iter()
+        .any(|pattern| pattern.contains(['[', ']', '{', '}', '\\']) || pattern.contains("***"))
+    {
+        return Err(archive_rejected(
+            "FolderSync couldn’t check archive suggestions with these exclusion patterns.",
+        ));
+    }
+    let inspect_error = |err| archive_rejected(format!("Could not check this folder: {err}."));
+    let mut names = BTreeSet::new();
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(root).map_err(inspect_error)? {
+        if visit() {
+            return Err(interrupted());
+        }
+        let entry = entry.map_err(inspect_error)?;
+        if let Ok(name) = entry.file_name().into_string() {
+            if entry.file_type().map_err(inspect_error)?.is_dir()
+                && !archived.contains(&name)
+                && !archive_excluded(&format!("{name}/"), exclusions)
+                && !name.ends_with(crate::archive_transaction::ARCHIVE_PARTIAL_SUFFIX)
+            {
+                folders.push(name.clone());
+            }
+            names.insert(canonical_case_fold(&name));
+        }
+    }
+
+    folders.sort_unstable();
+    let mut result = Vec::new();
+    for folder in folders {
+        if visit() {
+            return Err(interrupted());
+        }
+        let zip = format!("{folder}.zip");
+        if archive_excluded(&zip, exclusions)
+            || !validate_names(&[&zip]).is_empty()
+            || names.contains(&canonical_case_fold(&zip))
+        {
+            continue;
+        }
+        let inputs = match archive_inputs(root, &folder, exclusions, &visit) {
+            Ok(inputs) => inputs,
+            Err(_) if stop() => return Err(interrupted()),
+            // A folder with unsupported entries or unreadable contents is ineligible.
+            Err(_) => continue,
+        };
+        let bytes = inputs
+            .files
+            .iter()
+            .map(|file| file.size)
+            .fold(0, u64::saturating_add);
+        let latest = inputs.files.iter().map(|file| file.modified_secs).max();
+        if let Some(candidate) = latest.and_then(|latest| {
+            archive_suggestion(folder, inputs.files.len() as u64, bytes, latest, now)
+        }) {
+            result.push(ArchiveSuggestion {
+                candidate,
+                fingerprint: archive_input_fingerprint(&inputs.files, bytes),
+            });
+        }
+    }
+    if stop() {
+        return Err(interrupted());
+    }
+    Ok(result)
+}
 
 pub(crate) fn collection_name(collection: &CloudCollection) -> &str {
     collection

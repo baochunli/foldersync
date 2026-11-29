@@ -1563,6 +1563,27 @@ fn render_step_subfolders(
         .flex_1()
         .min_w(px(0.0))
         .p(px(6.0))
+        .when(
+            !draft.changing_subfolders
+                && !draft.location_check_pending
+                && draft.drive_collection.is_some()
+                && matches!(
+                    draft.review_scenario,
+                    ReviewScenario::CloudToLocal | ReviewScenario::BothPopulated
+                ),
+            |card| {
+                card.child(
+                    text(concat!(
+                        "Archive options appear only when the Google Drive folder is empty. ",
+                        "Archive suggestions for synced folders appear on the folder's page."
+                    ))
+                    .text_size(px(S_SMALL))
+                    .text_color(p.muted)
+                    .px(px(10.0))
+                    .test_id("wizard-archive-availability-note"),
+                )
+            },
+        )
         .child(
             table()
                 .accessibility_label(format!("Subfolders of {}", draft.selected_folder))
@@ -2046,7 +2067,7 @@ fn archive_choice(
         })
 }
 
-fn archive_time_saved(seconds: u64) -> String {
+pub(super) fn archive_time_saved(seconds: u64) -> String {
     let minutes = seconds / 60;
     if minutes == 0 {
         "under 1 min".to_owned()
@@ -2059,7 +2080,7 @@ fn archive_time_saved(seconds: u64) -> String {
     }
 }
 
-fn archive_file_summary(files: u64, bytes: u64) -> String {
+pub(super) fn archive_file_summary(files: u64, bytes: u64) -> String {
     let count = format_count(files);
     let unit = if files == 1 { "file" } else { "files" };
     format!("{count} {unit} · {}", format_bytes(bytes))
@@ -3647,6 +3668,74 @@ mod tests {
                 fits(checkbox, indicator);
                 assert_eq!(indicator.bounds.size.width.0, 16.0);
             }
+        }
+    }
+
+    #[component]
+    fn ArchiveNoteFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let scenario = signal(ReviewScenario::BothPopulated);
+        let verified_drive = signal(true);
+        let editing = signal(false);
+        view()
+            .child(
+                nsh_base::button()
+                    .on_press(move || scenario.set(ReviewScenario::LocalToCloud))
+                    .child(text("Empty Drive")),
+            )
+            .child(
+                nsh_base::button()
+                    .on_press(move || verified_drive.set(false))
+                    .child(text("Local fixture")),
+            )
+            .child(
+                nsh_base::button()
+                    .on_press(move || editing.set(true))
+                    .child(text("Edit filters")),
+            )
+            .child(dynamic(move || {
+                let mut draft = ctrl.snapshot.get().wizard;
+                draft.review_scenario = scenario.get();
+                draft.drive_collection = verified_drive.get().then(|| sync_core::CloudCollection {
+                    display_path: "Data/Projects".into(),
+                    folder_id: "projects".into(),
+                    ancestor_ids: vec!["data".into()],
+                });
+                draft.changing_subfolders = editing.get();
+                render_step_subfolders(
+                    ctrl.clone(),
+                    &draft,
+                    signal(String::new()),
+                    signal(None),
+                    signal(false),
+                )
+            }))
+    }
+
+    #[test]
+    fn subfolders_explain_archive_options_for_verified_nonempty_drive() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let start = || {
+            let mut app =
+                Headless::start(EngineConfig::new(Root::of::<ArchiveNoteFixture>())).unwrap();
+            app.first_render().unwrap();
+            app
+        };
+        let content = |app: &Headless| app.screen().texts().join("\n");
+        let note = "Archive options appear only when the Google Drive folder is empty.";
+        let app = start();
+        assert!(content(&app).contains(note));
+        assert!(
+            content(&app)
+                .contains("Archive suggestions for synced folders appear on the folder's page.")
+        );
+        for choice in ["Empty Drive", "Local fixture", "Edit filters"] {
+            let mut app = start();
+            app.press(&format!("text:{choice}")).unwrap();
+            assert!(!content(&app).contains(note));
         }
     }
 

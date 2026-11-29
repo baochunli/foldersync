@@ -43,8 +43,9 @@ use crate::{
         validate_drive_folder_id,
     },
     archive_setup::{
-        ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, archive_inputs, archive_rejected,
-        check_archive_inputs, check_archive_selection, collection_name, remote_names,
+        ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveSuggestion, archive_inputs,
+        archive_rejected, check_archive_inputs, check_archive_selection, collection_name,
+        list_archive_suggestions, remote_names,
     },
     archive_transaction::{
         ARCHIVE_PARTIAL_SUFFIX, ArchiveJournal, ArchiveTimestamp, ArchivedOriginal, holding_folder,
@@ -1435,6 +1436,7 @@ struct SharedState {
     archive_originals: ArchivedOriginals,
     archive_problems: ArchiveProblems,
     archive_progress: Option<ArchiveStatus>,
+    archive_suggestions: Option<CachedArchiveSuggestions>,
     cancelled_init_attempts: BTreeSet<u64>,
     scheduling_paused: bool,
     bandwidth_limit_mib_s: Option<u32>,
@@ -1456,6 +1458,68 @@ struct SharedState {
     shutdown: bool,
     last_terminal_error: Option<(String, String)>,
     storage_blocked_mappings: BTreeSet<MappingId>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ArchiveSuggestionScope {
+    mapping: MappingId,
+    generation: GenerationId,
+    binding: LocalBinding,
+    last_run: Option<RunId>,
+}
+
+struct CachedArchiveSuggestions {
+    scope: ArchiveSuggestionScope,
+    checked_at: Instant,
+    local: Option<LocalCheckpoint>,
+    suggestions: Vec<ArchiveSuggestion>,
+}
+
+fn archive_suggestion_scope(
+    mapping: &MappingRecord,
+) -> Result<ArchiveSuggestionScope, ManagerError> {
+    let available =
+        mapping.state.readiness() == Readiness::Ready && mapping.state.execution == Execution::Idle;
+    let generation = mapping
+        .active_generation_id
+        .clone()
+        .filter(|_| available)
+        .ok_or_else(|| ManagerError::InvalidState {
+            mapping_id: mapping.id.clone(),
+            cause: "Archive suggestions are available after the folder finishes syncing.".into(),
+            next_step: "Check for suggestions when the folder is ready.".into(),
+        })?;
+    Ok(ArchiveSuggestionScope {
+        mapping: mapping.id.clone(),
+        generation,
+        binding: mapping.local_binding.clone(),
+        last_run: mapping.last_run_id.clone(),
+    })
+}
+
+fn archive_suggestions_changed() -> ManagerError {
+    ManagerError::PreflightRejected {
+        cause: "The folder changed while checking archive suggestions.".into(),
+        next_step: "Check for suggestions again.".into(),
+    }
+}
+
+fn visible_archive_suggestions(
+    choices: &ArchiveChoices,
+    candidates: &[ArchiveSuggestion],
+) -> Vec<ArchiveSuggestion> {
+    candidates
+        .iter()
+        .filter(|suggestion| {
+            !choices
+                .get(&suggestion.candidate.name)
+                .is_some_and(|choice| {
+                    choice.origin == ArchiveChoiceOrigin::Declined
+                        && choice.fingerprint.as_ref() == Some(&suggestion.fingerprint)
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 struct ChangeCheckSources {
@@ -1683,6 +1747,7 @@ impl SyncManager {
                 archive_originals,
                 archive_problems,
                 archive_progress: None,
+                archive_suggestions: None,
                 cancelled_init_attempts: BTreeSet::new(),
                 scheduling_paused,
                 bandwidth_limit_mib_s,
@@ -2817,6 +2882,126 @@ impl SyncManager {
             publish_snapshot(&self.inner, &mut guard, false)?;
         }
         Ok(())
+    }
+
+    /// Returns passive archive suggestions from a bounded local scan or a fresh cached result.
+    pub fn archive_suggestions(
+        &self,
+        mapping_id: &MappingId,
+        refresh: bool,
+        control: &ProcessControl,
+    ) -> Result<Vec<ArchiveSuggestion>, ManagerError> {
+        check_preview_cancellation(control)?;
+        let (scope, filters, archived) = {
+            let guard = self.inner.state.lock().unwrap();
+            let mapping = guard
+                .store
+                .get_mapping(mapping_id)?
+                .ok_or_else(archive_suggestions_changed)?;
+            let scope = archive_suggestion_scope(&mapping)?;
+            let generation = guard
+                .store
+                .get_generation(&scope.generation)?
+                .ok_or_else(archive_suggestions_changed)?;
+            let archived = guard
+                .archive_originals
+                .get(mapping_id)
+                .into_iter()
+                .flatten()
+                .map(|original| original.subfolder.clone())
+                .collect();
+            (scope, generation.config.effective_filters, archived)
+        };
+        let root = validate_local_binding(&scope.binding, &StdPathResolver)?;
+        let observed = observe_binding(self.inner.volume_probe.as_ref(), &scope.binding);
+        let volume = observed.check(mapping_id, &scope.binding)?;
+        let local = self.inner.local_journal.checkpoint(&root, volume);
+        check_preview_cancellation(control)?;
+        {
+            let guard = self.inner.state.lock().unwrap();
+            let mapping = guard
+                .store
+                .get_mapping(mapping_id)?
+                .ok_or_else(archive_suggestions_changed)?;
+            if archive_suggestion_scope(&mapping)? != scope {
+                return Err(archive_suggestions_changed());
+            }
+            if !refresh
+                && let Some(cache) = &guard.archive_suggestions
+                && cache.scope == scope
+                && cache.checked_at.elapsed() < Duration::from_secs(30)
+                && match (&cache.local, &local) {
+                    (Some(previous), Some(current)) => previous.same_tree(current),
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                return Ok(visible_archive_suggestions(
+                    &mapping.archive_folders,
+                    &cache.suggestions,
+                ));
+            }
+        }
+
+        let suggestions = list_archive_suggestions(
+            &root,
+            &filters,
+            &archived,
+            self.inner.clock.now_utc().timestamp(),
+            || control.check().is_err(),
+        )?;
+        check_preview_cancellation(control)?;
+        let mut guard = self.inner.state.lock().unwrap();
+        let mapping = guard
+            .store
+            .get_mapping(mapping_id)?
+            .ok_or_else(archive_suggestions_changed)?;
+        if archive_suggestion_scope(&mapping)? != scope {
+            return Err(archive_suggestions_changed());
+        }
+        let shown = visible_archive_suggestions(&mapping.archive_folders, &suggestions);
+        guard.archive_suggestions = Some(CachedArchiveSuggestions {
+            scope,
+            checked_at: Instant::now(),
+            // Any edits observed after the scan started invalidate this cache on
+            // the next visit. Dismissal still refers to the exact shown inventory.
+            local,
+            suggestions,
+        });
+        Ok(shown)
+    }
+
+    /// Dismisses only the reviewed fingerprint without changing the active generation.
+    pub fn dismiss_archive_suggestion(
+        &self,
+        mapping_id: &MappingId,
+        folder: &str,
+        fingerprint: &str,
+    ) -> Result<(), ManagerError> {
+        let guard = self.inner.state.lock().unwrap();
+        let mut mapping = guard
+            .store
+            .get_mapping(mapping_id)?
+            .ok_or_else(archive_suggestions_changed)?;
+        let scope = archive_suggestion_scope(&mapping)?;
+        if !guard.archive_suggestions.as_ref().is_some_and(|cache| {
+            cache.scope == scope
+                && cache.suggestions.iter().any(|suggestion| {
+                    suggestion.candidate.name == folder && suggestion.fingerprint == fingerprint
+                })
+        }) {
+            return Err(archive_suggestions_changed());
+        }
+        mapping.archive_folders.insert(
+            folder.to_owned(),
+            ArchiveChoice {
+                origin: ArchiveChoiceOrigin::Declined,
+                fingerprint: Some(fingerprint.to_owned()),
+            },
+        );
+        guard
+            .store
+            .update_archive_choices(mapping_id, &mapping.archive_folders)
     }
 
     pub fn recent_events(&self) -> Vec<ManagerEvent> {
@@ -7514,7 +7699,9 @@ fn prepare_confirmed_archives(
     let originals = journal.originals()?;
     let pending: Vec<_> = mapping
         .archive_folders
-        .keys()
+        .iter()
+        .filter(|(_, choice)| choice.origin != ArchiveChoiceOrigin::Declined)
+        .map(|(folder, _)| folder)
         .filter(|folder| !originals.iter().any(|record| &record.subfolder == *folder))
         .collect();
     {
@@ -7875,7 +8062,9 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .filter(|job| job.mapping_id == m.id);
         for folder in m
             .archive_folders
-            .keys()
+            .iter()
+            .filter(|(_, choice)| choice.origin != ArchiveChoiceOrigin::Declined)
+            .map(|(folder, _)| folder)
             .filter(|_| m.state.readiness() != Readiness::Unconfigured)
         {
             if let Some(active) = underway.filter(|job| &job.folder == folder) {
@@ -8565,7 +8754,7 @@ fn run_init_preflight_unlocked(
     if is_cancelled() {
         return Ok(None);
     }
-    if !mapping.archive_folders.is_empty() {
+    if has_selected_archives(&mapping.archive_folders) {
         setup_archive_journal(&inner.state_dir, mapping).recover(&canonical_local)?;
     }
     let mut mapping = mapping.clone();
@@ -8629,7 +8818,7 @@ fn run_init_preflight_unlocked(
     effective_filters = mapping.exclusions.iter().cloned().collect();
     effective_filters.extend(archive_staging_filter(&mapping.archive_folders));
     let mapping = &mapping;
-    if !mapping.archive_folders.is_empty() {
+    if has_selected_archives(&mapping.archive_folders) {
         prepare_confirmed_archives(
             inner,
             mapping,

@@ -116,6 +116,13 @@ review the error before starting. If the app stops during a move, reopen
 FolderSync with the same disk connected so it can recover the archive before
 you resume first sync.
 
+After setup, open the synced folder's page and look under **Archive suggestions**.
+FolderSync suggests top-level folders with at least 100 included files and no
+included file modified in the past 12 months. It shows the file count, size,
+and estimated time saved. Choose **Check for suggestions** to refresh the list
+or **Not now** to hide a suggestion until its included files change. Suggestions
+leave your files untouched.
+
 Open the mapping’s **Archived originals** section to see their sizes and
 reveal them in Finder. After first sync, the originals are yours to move or
 delete in Finder. Open a ZIP to retrieve an included file.

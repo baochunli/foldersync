@@ -1212,6 +1212,22 @@ impl SqliteStateStore {
         Self::write_mapping_runtime(&self.conn, m)
     }
 
+    pub(crate) fn update_archive_choices(
+        &self,
+        mapping_id: &MappingId,
+        choices: &ArchiveChoices,
+    ) -> Result<(), ManagerError> {
+        let json = serde_json::to_string(choices)
+            .map_err(|error| storage_err("Failed to encode archive choices", error))?;
+        self.conn
+            .execute(
+                "UPDATE mappings SET archive_folders_json = ?2 WHERE id = ?1",
+                params![mapping_id.as_str(), json],
+            )
+            .map_err(|error| storage_err("Failed to update archive choices", error))?;
+        Ok(())
+    }
+
     pub(crate) fn update_mapping_runtimes(
         &mut self,
         mappings: &[MappingRecord],

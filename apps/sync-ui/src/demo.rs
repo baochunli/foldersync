@@ -16,19 +16,19 @@ use sync_core::{
     VolumeIdentity, VolumeKind, WallTime, apply_event, apply_user_action, available_actions,
 };
 use sync_manager::{
-    ArchiveChoices, ArchiveState, ArchiveStatus, ExclusionMatch, FilterMigrationPhase, NameRename,
-    NameRenameBatch, init::SuggestedFolderInventory,
+    ArchiveChoices, ArchiveState, ArchiveStatus, ArchiveSuggestion, ExclusionMatch,
+    FilterMigrationPhase, NameRename, NameRenameBatch, init::SuggestedFolderInventory,
 };
 
 use crate::contract::{
-    AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, AttentionItem, AttentionKind,
-    AttentionPriority, CloudFolderCandidate, DemoActivityPhase, DemoPreset,
-    FilterMigrationProgress, FinderExtensionStatus, FolderSize, IconKind, InspectedRunSnapshot,
-    LocationCheck, MappingSnapshot, PreferencesSnapshot, RecoveryCauseKind, RecoveryChecklistData,
-    RecoveryCopyItem, RecoveryVolume, ReviewScenario, RunPhase, RunRecordSnapshot,
-    STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute, StatusModifier,
-    SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot, UnreviewedConflicts,
-    VolumeSnapshot, WizardCheck, WizardDraft, WizardStep, is_low_space,
+    AccountSnapshot, AccountStatus, ActiveRunSnapshot, ActivityEvent, ArchiveSuggestions,
+    AttentionItem, AttentionKind, AttentionPriority, CloudFolderCandidate, DemoActivityPhase,
+    DemoPreset, FilterMigrationProgress, FinderExtensionStatus, FolderSize, IconKind,
+    InspectedRunSnapshot, LocationCheck, MappingSnapshot, PreferencesSnapshot, RecoveryCauseKind,
+    RecoveryChecklistData, RecoveryCopyItem, RecoveryVolume, ReviewScenario, RunPhase,
+    RunRecordSnapshot, STOPPED_RUN_MESSAGE, SYNC_ALL_NOW_LABEL, ScheduledCheck, ScreenRoute,
+    StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
+    UnreviewedConflicts, VolumeSnapshot, WizardCheck, WizardDraft, WizardStep, is_low_space,
 };
 use crate::system_actions::{RecordingSystemActions, SystemActions};
 
@@ -57,6 +57,7 @@ pub struct DemoSource {
     preview_wizard_check: Cell<bool>,
     next_event_id: RefCell<u64>,
     prior_account_status: RefCell<BTreeMap<AccountId, AccountStatus>>,
+    archive_suggestion_dismissed: Cell<bool>,
     system_actions: Arc<dyn SystemActions>,
 }
 
@@ -82,6 +83,7 @@ impl DemoSource {
             preview_wizard_check: Cell::new(false),
             next_event_id: RefCell::new(100),
             prior_account_status: RefCell::new(BTreeMap::new()),
+            archive_suggestion_dismissed: Cell::new(false),
             system_actions,
         }
     }
@@ -100,6 +102,7 @@ impl DemoSource {
                 self.saved_wizards.borrow_mut().clear();
                 *snap = build_snapshot(preset);
                 self.prior_account_status.borrow_mut().clear();
+                self.archive_suggestion_dismissed.set(false);
             }
             UiCommand::DismissError => {
                 snap.action_error = None;
@@ -112,6 +115,51 @@ impl DemoSource {
                 }
             }
             UiCommand::RefreshArchivedOriginals(_) => {}
+            UiCommand::CheckArchiveSuggestions { mapping_id, .. } => {
+                let suggestion = (mapping_id.as_str() == "documents"
+                    && !self.archive_suggestion_dismissed.get())
+                .then(|| ArchiveSuggestion {
+                    candidate: archive_candidate(
+                        "Finished research".into(),
+                        120,
+                        240_000,
+                        0,
+                        1_600_000_000,
+                    ),
+                    fingerprint: "demo-archive-fingerprint".into(),
+                });
+                snap.archive_suggestions = Some(ArchiveSuggestions {
+                    mapping_id,
+                    checking: false,
+                    suggestions: suggestion.into_iter().collect(),
+                    message: None,
+                });
+            }
+            UiCommand::CancelArchiveSuggestionCheck(id) => {
+                if snap
+                    .archive_suggestions
+                    .as_ref()
+                    .is_some_and(|view| view.mapping_id == id)
+                {
+                    snap.archive_suggestions = None;
+                }
+            }
+            UiCommand::DismissArchiveSuggestion {
+                mapping_id,
+                folder,
+                fingerprint,
+            } => {
+                if let Some(view) = snap.archive_suggestions.as_mut()
+                    && view.mapping_id == mapping_id
+                    && view.suggestions.iter().any(|item| {
+                        item.candidate.name == folder && item.fingerprint == fingerprint
+                    })
+                {
+                    view.suggestions
+                        .retain(|item| item.candidate.name != folder);
+                    self.archive_suggestion_dismissed.set(true);
+                }
+            }
             UiCommand::ChangeLocalRecoveryFolder { mapping_id, path } => {
                 let path = normalize_path(&path);
                 if let Some(index) = snap.mappings.iter().position(|m| m.id == mapping_id) {
@@ -3034,6 +3082,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             active_run: None,
             active_bandwidth_limit_mib_s: None,
             archives: Vec::new(),
+            archive_suggestions: None,
             queue_order: Vec::new(),
             attention_items: Vec::new(),
             recent_events: Vec::new(),
@@ -3080,6 +3129,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             active_run: None,
             active_bandwidth_limit_mib_s: None,
             archives: Vec::new(),
+            archive_suggestions: None,
             queue_order: Vec::new(),
             attention_items: Vec::new(),
             recent_events: Vec::new(),
@@ -3825,6 +3875,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         active_run,
         active_bandwidth_limit_mib_s: None,
         archives: Vec::new(),
+        archive_suggestions: None,
         queue_order: Vec::new(),
         attention_items: Vec::new(),
         recent_events,
