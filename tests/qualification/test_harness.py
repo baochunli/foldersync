@@ -126,7 +126,27 @@ class QualificationHarnessTests(unittest.TestCase):
             self.assertIn("drive_preflight_account_and_folder_ids", plan["scenarios"])
             self.assertIn("drive_three_client_same_file_edit_conflict", plan["scenarios"])
             self.assertIn("drive_two_account_ownership_and_recovery_move", plan["scenarios"])
+            self.assertNotIn("drive_bisync_listing_timing", plan["scenarios"])
             self.assertFalse((Path(tmp) / "state").exists())
+
+    def test_drive_listing_timing_dry_run_plans_an_opt_in_no_change_benchmark(self) -> None:
+        script = Path(__file__).resolve().parent / "run-drive.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            result = subprocess.run(
+                [str(script), "--remote", "qualdrive", "--state-dir", str(state),
+                 "--rclone-config", str(Path(tmp) / "disposable.conf"),
+                 "--only", "drive_bisync_listing_timing", "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual(plan["scenarios"], [
+                "drive_preflight_account_and_folder_ids", "drive_bisync_listing_timing", "drive_cleanup",
+            ])
+            self.assertEqual(plan["listing_timing"], {"files": 512, "directories": 144, "runs": 3})
+            self.assertFalse(state.exists())
 
     def test_evidence_writer_emits_json_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

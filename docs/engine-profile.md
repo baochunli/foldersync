@@ -120,7 +120,7 @@ bisync
   --use-json-log
   --log-level INFO
   --stats 2s
-  [--drive-skip-gdocs --drive-skip-shortcuts]   # emitted only for Path2::DriveRemote
+  [--fast-list --drive-skip-gdocs --drive-skip-shortcuts]   # Drive only
 ```
 
 ### Initialization run (`RunMode::Initialize(InitPreference::Path1 | Path2)`)
@@ -131,6 +131,34 @@ Initialization uses the same validated base profile, except:
 - `--resync-mode path1` (local has data, remote is newly empty) or
   `--resync-mode path2` (remote has data, local is empty) is emitted instead.
 - Ordinary runs never carry `--resync` or `--resync-mode`.
+
+### Google Drive listing profile
+
+| Option | FolderSync policy |
+| --- | --- |
+| `--fast-list` | Enabled for normal and initialization bisync with a Drive endpoint. |
+| `--checkers` | Uses the pinned default of 8. |
+| `--drive-pacer-min-sleep`, `--drive-pacer-burst` | Use the pinned defaults of 100 ms and 100. |
+
+rclone 1.76.0 bisync selects batched recursive Drive listing when `--fast-list`
+is set. Drive combines up to 50 parent IDs in a query, with pagination as
+needed. This can reduce API calls on nested trees. The recursive tree keeps
+one entry per listed file and directory in memory, including path and metadata.
+It can also fetch entries from excluded subtrees before applying directory
+filters, so savings depend on the tree and its exclusions. Bisync applies
+the frozen filters, checks access markers, and validates the saved listings.
+A private OAuth client has its own quota, and the pinned pacing settings
+handle throttling.
+[Bisync traversal](https://github.com/rclone/rclone/blob/v1.76.0/fs/march/march.go#L132-L168) ·
+[Drive batching](https://github.com/rclone/rclone/blob/v1.76.0/backend/drive/drive.go#L2099-L2123) ·
+[Recursive tree filtering](https://github.com/rclone/rclone/blob/v1.76.0/fs/walk/walk.go#L467-L558) ·
+[Drive pacing](https://github.com/rclone/rclone/blob/v1.76.0/backend/drive/drive.go#L1398-L1408)
+
+Unfiltered recursive `lsjson` inventories, including endpoint inspection,
+already use Drive's recursive listing. Shallow identity and access checks
+use per-directory listing. Filtered inventories can prune excluded subtrees
+during traversal.
+[rclone listing dispatch](https://github.com/rclone/rclone/blob/v1.76.0/fs/walk/walk.go#L149-L170)
 
 ### Interrupted first-sync qualification
 
