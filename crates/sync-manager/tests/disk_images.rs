@@ -18,8 +18,8 @@ use std::{
 
 use chrono::{TimeDelta, Utc};
 use rclone_adapter::{
-    EngineIdentity, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, qualify_pinned_binary,
+    EngineIdentity, InitPreference, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
+    RunHandle, SpawnOptions, qualify_pinned_binary,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -739,12 +739,17 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(scratch: &Path, mount: &Path, remote_recovery_mount: &Path) -> Self {
+    fn new(
+        scratch: &Path,
+        mount: &Path,
+        local_recovery_mount: &Path,
+        remote_recovery_mount: &Path,
+    ) -> Self {
         let fixture = Self {
             scratch: scratch.to_owned(),
             local: mount.join("data"),
             remote: scratch.join("remote"),
-            local_recovery: mount.join("recovery"),
+            local_recovery: local_recovery_mount.join("recovery"),
             remote_recovery: remote_recovery_mount.join("remote-recovery"),
             truth: Truth::default(),
         };
@@ -765,8 +770,7 @@ impl Fixture {
         self.truth.files.insert(name.to_owned(), sha256(bytes));
     }
 
-    fn setup(&mut self, config: ManagerConfig, probe: Arc<ImageProbe>) -> SyncManager {
-        let manager = SyncManager::open_with_volume_probe(config, probe.clone()).unwrap();
+    fn add_mapping(&self, manager: &SyncManager, probe: &ImageProbe) {
         manager
             .register_local_fixture_account(ACCOUNT, "Local fixture")
             .unwrap();
@@ -797,6 +801,11 @@ impl Fixture {
             volume: volume.identity,
         };
         manager.add_mapping(command).unwrap();
+    }
+
+    fn setup(&mut self, config: ManagerConfig, probe: Arc<ImageProbe>) -> SyncManager {
+        let manager = SyncManager::open_with_volume_probe(config, probe.clone()).unwrap();
+        self.add_mapping(&manager, &probe);
         manager
             .initialize(InitializeCommand {
                 mapping_id: MAPPING.into(),
@@ -960,7 +969,7 @@ fn presence_case(wrong_disk: bool) {
         return;
     };
     let replacement = wrong_disk.then(|| images.create("replacement"));
-    let mut fixture = Fixture::new(&images.root, &mount, &images.root);
+    let mut fixture = Fixture::new(&images.root, &mount, &mount, &images.root);
     fixture.seed(true, "baseline.txt", b"original volume only");
     let clock = Arc::new(FixedClock::new(Utc::now()));
     let mut config = ManagerConfig::with_state_dir(images.root.join("state"));
@@ -1102,6 +1111,97 @@ impl ProcessRunner for ThrottledRunner {
     }
 }
 
+#[test]
+#[ignore = "requires attaching a disposable APFS disk image"]
+fn cross_volume_local_recovery_preserves_staging_and_pinned_rclone_backups() {
+    let Some(engine) = pinned_engine() else {
+        return;
+    };
+    let mut images = Images::new();
+    let mount = images.root.join("sync-volume");
+    let image = images.create("cross-volume-recovery");
+    let Some(_) = first_attach(&mut images, image, &mount) else {
+        return;
+    };
+    let fixture = Fixture::new(&images.root, &mount, &images.root, &images.root);
+    assert_ne!(
+        fs::metadata(&fixture.local).unwrap().dev(),
+        fs::metadata(&fixture.local_recovery).unwrap().dev(),
+    );
+
+    let name = "large.bin";
+    let names = [name.to_owned()];
+    let original = vec![b'a'; 4 * 1024 * 1024];
+    fs::write(fixture.remote.join(name), &original).unwrap();
+    let runner = Arc::new(ThrottledRunner::default());
+    let mut config = ManagerConfig::with_state_dir(images.root.join("state"));
+    config.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
+        Some(engine.path().to_owned()),
+        runner.clone(),
+    ));
+    let manager = SyncManager::open_with_volume_probe(config, images.probe.clone()).unwrap();
+    fixture.add_mapping(&manager, &images.probe);
+    runner.slow_next_run.store(true, Ordering::SeqCst);
+    manager
+        .initialize(InitializeCommand {
+            mapping_id: MAPPING.into(),
+            expected_direction: Some(InitPreference::Path2),
+        })
+        .unwrap();
+
+    let started = Instant::now();
+    let (partial, fragment) = loop {
+        if let Some(staging) = fs::read_dir(&fixture.local)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| partial_source(&entry.file_name(), &names).is_some())
+            .find_map(|entry| {
+                let bytes = fs::read(entry.path()).ok()?;
+                (!bytes.is_empty() && bytes.len() < original.len())
+                    .then(|| (entry.file_name(), bytes))
+            })
+        {
+            break staging;
+        }
+        assert!(started.elapsed() < DEADLINE, "no staging file appeared");
+        thread::sleep(Duration::from_millis(15));
+    };
+    manager.stop_run(MAPPING).unwrap();
+    manager.wait_until_idle(DEADLINE).unwrap();
+    let id = MAPPING.into();
+    let stopped = manager.list_runs(&id).unwrap().remove(0);
+    assert_eq!(stopped.outcome_kind.as_deref(), Some("first_sync_stopped"));
+    assert!(!fixture.local.join(name).exists());
+    assert!(original.starts_with(&fragment));
+    // Graceful Stop removes the partial. Restore the observed fragment to
+    // exercise the staging residue left by an abrupt interruption.
+    fs::write(fixture.local.join(&partial), &fragment).unwrap();
+
+    manager.resume_first_sync(MAPPING).unwrap();
+    assert_success(&manager);
+    let resumed = manager.list_runs(&id).unwrap().remove(0);
+    assert!(!fixture.local.join(&partial).exists());
+    let preserved = resumed
+        .backup_dir1
+        .join(format!("partials-{}", resumed.id))
+        .join(partial);
+    assert_eq!(fs::read(preserved).unwrap(), fragment);
+    assert_eq!(fs::read(fixture.local.join(name)).unwrap(), original);
+
+    // A normal local-to-local bisync without the throttle exercises the
+    // pinned engine's own backup-dir copy-and-delete fallback.
+    let replacement = b"updated from the fixture remote";
+    fs::write(fixture.remote.join(name), replacement).unwrap();
+    run(&manager);
+    let overwritten = manager.list_runs(&id).unwrap().remove(0);
+    assert_eq!(fs::read(fixture.local.join(name)).unwrap(), replacement);
+    assert_eq!(
+        fs::read(overwritten.backup_dir1.join(name)).unwrap(),
+        original
+    );
+    manager.shutdown().unwrap();
+}
+
 fn unplug_case(phase: UnplugPhase) {
     let Some(engine) = pinned_engine() else {
         return;
@@ -1125,7 +1225,7 @@ fn unplug_case(phase: UnplugPhase) {
             fs::metadata(&images.root).unwrap().dev()
         );
     }
-    let mut fixture = Fixture::new(&images.root, &mount, &remote_recovery_mount);
+    let mut fixture = Fixture::new(&images.root, &mount, &mount, &remote_recovery_mount);
     let names: Vec<_> = (0..BATCH).map(|i| format!("batch-{i}.bin")).collect();
     // Stay within the ordinary 10% deletion limit, including if rclone backed
     // up a target before the interruption and its replacement is still absent.

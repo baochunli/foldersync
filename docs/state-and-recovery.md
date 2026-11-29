@@ -143,6 +143,19 @@ the real application directory.
   and inspection directories, writes with `create_new` into a user-chosen
   separate folder, and refuses any destination overlapping a live synced
   mapping root.
+- After first sync, **Recovery locations** in Mapping Detail offers **Change…**
+  while the mapping is idle. The new local folder must be writable and on a
+  connected volume, separate from synced folders and other recovery roots. The
+  next run uses the saved local path. Each earlier run keeps its own recovery
+  paths, and earlier copies stay in place. Mapping Detail offers **Reveal** for
+  earlier local folders that are present and non-empty.
+- A mapping can store a custom **Archived originals folder** on the synced
+  volume, separate from synced folders and recovery locations. FolderSync
+  validates the destination again before first sync and uses the journal's
+  recorded path to recover any interrupted move. After first sync, you can
+  move or delete the originals in Finder. Mapping Detail shows **Original
+  deleted** when the original is missing from its saved path. The mapping
+  syncs the verified ZIPs.
 - **Unreviewed conflict persistence:** `mappings.unreviewed_conflict_run_id`
   (SQLite schema v2, backfilling existing `SuccessWithConflicts` mappings on
   upgrade) tracks unreviewed conflicts independently of `Pause`, `Resume`, or
@@ -309,6 +322,28 @@ moves it within the same remote, and checks the result before creating the
 local marker. An unrecognized or ambiguous cloud marker blocks first sync.
 If a failed or concurrent setup leaves a staged marker in Recovery, it is
 available for inspection there.
+
+### Local name change journal
+
+FolderSync records each batch in private mapping state before renaming. The
+journal records the original and new relative paths and the local identities
+used to verify the operation. The mapping’s `name-renames` directory contains
+the pending batch and a record for each completed batch. FolderSync works from
+the deepest paths up and uses exclusive renames so an occupied destination is
+preserved. The next eligible sync after a restart reconciles the journal
+against the bound folder before it launches the sync engine. It skips an item
+whose identity has changed.
+
+Included file and folder names have reserved punctuation and control
+characters replaced with `-`. If the new name is taken, FolderSync adds a
+suffix such as ` (2)` before the extension. Rename flagged Drive items in
+Google Drive. Existing bisync listings remain opaque. Changing an
+already-synced name appears to bisync as one deletion and one creation, so
+the configured deletion limit stays in force.
+
+Mapping Detail keeps the list under **Name changes on this Mac**. Use **Show
+details** to see both names and any skipped changes. To restore a local name,
+rename it by hand. The next sync can apply the change again.
 
 ## Automatic scheduling
 

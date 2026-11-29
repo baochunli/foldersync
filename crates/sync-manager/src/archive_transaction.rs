@@ -44,13 +44,13 @@ pub struct ArchivedOriginal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Identity {
-    device: u64,
-    inode: u64,
+pub(crate) struct Identity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 impl Identity {
-    fn for_file(file: &File) -> io::Result<Self> {
+    pub(crate) fn for_file(file: &File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
             device: metadata.dev(),
@@ -105,10 +105,16 @@ impl ArchiveTimestamp {
     }
 }
 
-struct Entry {
+pub(crate) struct Entry {
     stamp: Stamp,
-    is_dir: bool,
-    is_file: bool,
+    pub(crate) is_dir: bool,
+    pub(crate) is_file: bool,
+}
+
+impl Entry {
+    pub(crate) fn identity(&self) -> Identity {
+        self.stamp.id
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,26 +484,29 @@ impl Names {
     }
 }
 
-pub(crate) fn holding_folder(volume: &Path, collection: &str) -> PathBuf {
-    volume.join(HOLDING_FOLDER).join(collection)
+pub(crate) fn holding_folder(
+    volume: &Path,
+    chosen: Option<&Path>,
+    collection: &str,
+) -> Result<PathBuf, ManagerError> {
+    component(collection)?;
+    Ok(chosen
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| volume.join(HOLDING_FOLDER))
+        .join(collection))
 }
 
 pub(crate) fn check_archive_paths(
     root: &Path,
-    volume_root: &Path,
-    collection: &str,
+    holding_folder: &Path,
     subfolder: &str,
 ) -> Result<PathBuf, ManagerError> {
-    component(collection)?;
     let names = Names::new(subfolder)?;
     let (root_path, root) = checked_root(root)?;
     check_source(&root, subfolder)?;
     ensure_vacant(&root, &names.final_name)?;
     ensure_vacant(&root, &names.partial)?;
-    let volume = volume_root
-        .canonicalize()
-        .map_err(|e| io_error("resolve the mapping's volume", e))?;
-    let holding = holding_folder(&volume, collection).join(subfolder);
+    let holding = holding_folder.join(subfolder);
     if let Some(parent) = checked_holding(&root_path, &root, &holding, subfolder, false)? {
         ensure_vacant(&parent, subfolder)?;
     }
@@ -552,16 +561,12 @@ fn checked_holding(
     let base = parent
         .parent()
         .ok_or_else(|| reject("Invalid archive holding path"))?;
-    let volume = base
-        .parent()
-        .ok_or_else(|| reject("Invalid archive holding path"))?;
     let collection = parent
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| reject("Invalid collection name in archive holding path"))?;
     component(collection)?;
     if holding.file_name().and_then(OsStr::to_str) != Some(subfolder)
-        || base.file_name() != Some(OsStr::new(HOLDING_FOLDER))
         || holding.starts_with(root_path)
         || root_path.starts_with(base)
     {
@@ -570,42 +575,43 @@ fn checked_holding(
         ));
     }
     let root_id = identity(root)?;
-    let mut dir = open_absolute_dir(volume)?;
-    let volume_id = identity(&dir)?;
-    same_volume(root_id, volume_id)?;
-    if volume_id == root_id {
-        return Err(reject(
-            "The archive holding folder cannot be outside a mapping of the whole volume",
-        ));
+    let mut existing = parent;
+    let mut missing = Vec::new();
+    while let Err(error) = fs::symlink_metadata(existing) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(io_error("inspect an archive directory", error));
+        }
+        missing.push(
+            existing
+                .file_name()
+                .ok_or_else(|| reject("Invalid archive holding path"))?,
+        );
+        existing = existing
+            .parent()
+            .ok_or_else(|| reject("Invalid archive holding path"))?;
     }
-    for name in [HOLDING_FOLDER, collection] {
-        if entry(&dir, name)?.is_none() {
-            if !writable(&dir)? {
-                return Err(reject(format!(
-                    "The archive holding folder {} is not writable",
-                    parent.display()
-                )));
-            }
-            if !create {
-                return Ok(None);
-            }
-            mkdir(&dir, name)?;
-            sync_dir(&dir)?;
-        }
-        dir = open_child_dir(&dir, OsStr::new(name))?;
-        let dir_id = identity(&dir)?;
-        same_volume(root_id, dir_id)?;
-        if dir_id == root_id {
-            return Err(reject(
-                "The archive holding folder overlaps the mapping folder",
-            ));
-        }
+    let mut dir = open_absolute_dir(existing)?;
+    let dir_id = identity(&dir)?;
+    same_volume(root_id, dir_id)?;
+    if dir_id == root_id {
+        return Err(reject(
+            "The archive holding folder overlaps the mapping folder",
+        ));
     }
     if !writable(&dir)? {
         return Err(reject(format!(
             "The archive holding folder {} is not writable",
             parent.display()
         )));
+    }
+    if !create && !missing.is_empty() {
+        return Ok(None);
+    }
+    for name in missing.into_iter().rev() {
+        mkdir(&dir, name)?;
+        sync_dir(&dir)?;
+        dir = open_child_dir(&dir, name)?;
+        same_volume(root_id, identity(&dir)?)?;
     }
     Ok(Some(dir))
 }
@@ -649,31 +655,29 @@ fn component(name: &str) -> Result<(), ManagerError> {
 }
 
 fn cstr(name: &OsStr) -> Result<CString, ManagerError> {
-    CString::new(name.as_bytes()).map_err(|_| reject("An archive path contains a NUL byte"))
+    CString::new(name.as_bytes()).map_err(|_| path_rejected("A path component contains a NUL byte"))
 }
 
-fn open_absolute_dir(path: &Path) -> Result<File, ManagerError> {
+pub(crate) fn open_absolute_dir(path: &Path) -> Result<File, ManagerError> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
-        return Err(reject("Archive paths must be absolute"));
+        return Err(path_rejected("Paths must be absolute"));
     }
     let mut dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open("/")
-        .map_err(|e| io_error("open the filesystem root", e))?;
+        .map_err(|e| path_io_error("open the filesystem root", e))?;
     for component in components {
         let Component::Normal(name) = component else {
-            return Err(reject(
-                "Archive paths must not contain traversal components",
-            ));
+            return Err(path_rejected("Paths must not contain traversal components"));
         };
         dir = open_child_dir(&dir, name)?;
     }
     Ok(dir)
 }
 
-fn open_child_dir(dir: &File, name: &OsStr) -> Result<File, ManagerError> {
+pub(crate) fn open_child_dir(dir: &File, name: &OsStr) -> Result<File, ManagerError> {
     let name = cstr(name)?;
     // SAFETY: Valid, open directory descriptor and NUL-terminated single path component.
     let fd = unsafe {
@@ -683,12 +687,12 @@ fn open_child_dir(dir: &File, name: &OsStr) -> Result<File, ManagerError> {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
-    file_from_fd(fd, "open an archive directory")
+    file_from_fd(fd).map_err(|e| path_io_error("open the folder", e))
 }
 
-fn file_from_fd(fd: i32, what: &str) -> Result<File, ManagerError> {
+fn file_from_fd(fd: i32) -> io::Result<File> {
     if fd < 0 {
-        return Err(io_error(what, io::Error::last_os_error()));
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: Successful open returned an owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -698,9 +702,13 @@ fn identity(file: &File) -> Result<Identity, ManagerError> {
     Identity::for_file(file).map_err(|e| io_error("identify an archive path", e))
 }
 
-#[allow(clippy::unnecessary_cast)] // libc field widths differ by target.
 fn entry(dir: &File, name: &str) -> Result<Option<Entry>, ManagerError> {
-    let name = cstr(OsStr::new(name))?;
+    path_entry(dir, OsStr::new(name))
+}
+
+#[allow(clippy::unnecessary_cast)] // libc field widths differ by target.
+pub(crate) fn path_entry(dir: &File, name: &OsStr) -> Result<Option<Entry>, ManagerError> {
+    let name = cstr(name)?;
     // SAFETY: Valid directory descriptor, NUL-terminated path, and writable stat buffer.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
@@ -716,7 +724,7 @@ fn entry(dir: &File, name: &str) -> Result<Option<Entry>, ManagerError> {
         if error.kind() == io::ErrorKind::NotFound {
             return Ok(None);
         }
-        return Err(io_error("inspect an archive path", error));
+        return Err(path_io_error("inspect the item", error));
     }
     let mode = stat.st_mode & libc::S_IFMT;
     Ok(Some(Entry {
@@ -750,7 +758,7 @@ fn replay_zip_metadata(
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
-    let zip = file_from_fd(fd, "open the verified archive")?;
+    let zip = file_from_fd(fd).map_err(|e| io_error("open the verified archive", e))?;
     if !zip
         .metadata()
         .map_err(|e| io_error("inspect the verified archive", e))?
@@ -841,7 +849,7 @@ fn create_partial(dir: &File, name: &str) -> Result<File, ManagerError> {
             0o600 as libc::c_uint,
         )
     };
-    file_from_fd(fd, "create the archive partial")
+    file_from_fd(fd).map_err(|e| io_error("create the archive partial", e))
 }
 
 fn remove_partial(dir: &File, name: &str, expected: Identity) -> Result<(), ManagerError> {
@@ -865,8 +873,8 @@ fn remove_partial(dir: &File, name: &str, expected: Identity) -> Result<(), Mana
     sync_dir(dir)
 }
 
-fn mkdir(dir: &File, name: &str) -> Result<(), ManagerError> {
-    let name = cstr(OsStr::new(name))?;
+fn mkdir(dir: &File, name: &OsStr) -> Result<(), ManagerError> {
+    let name = cstr(name)?;
     // SAFETY: Valid directory descriptor and NUL-terminated name.
     let result = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
     if result != 0 {
@@ -904,7 +912,7 @@ fn sync_dir(dir: &File) -> Result<(), ManagerError> {
         .map_err(|e| io_error("flush an archive directory", e))
 }
 
-fn rename_exclusive(
+pub(crate) fn rename_exclusive(
     source: &File,
     source_name: &str,
     target: &File,
@@ -934,16 +942,27 @@ fn rename_exclusive(
         )
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let result = return Err(reject(
-        "This platform does not support exclusive archive moves",
+    let result = return Err(path_rejected(
+        "This platform does not support exclusive renames",
     ));
     if result != 0 {
-        return Err(io_error(
-            "move an archive path without replacing existing data",
+        return Err(path_io_error(
+            "move the item without replacing existing data",
             io::Error::last_os_error(),
         ));
     }
     Ok(())
+}
+
+fn path_rejected(cause: impl Into<String>) -> ManagerError {
+    ManagerError::PreflightRejected {
+        cause: cause.into(),
+        next_step: "Check folder access and permissions, then try again.".to_owned(),
+    }
+}
+
+fn path_io_error(action: &str, error: io::Error) -> ManagerError {
+    path_rejected(format!("Could not {action}: {error}"))
 }
 
 fn reject(cause: impl Into<String>) -> ManagerError {

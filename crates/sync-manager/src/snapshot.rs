@@ -103,7 +103,15 @@ pub struct MappingStatusSnapshot {
     pub available_actions: Vec<AvailableAction>,
     pub status_text: String,
     pub local_recovery_root: PathBuf,
+    /// The most recent previous locations that still contain files or directories.
+    #[serde(default)]
+    pub previous_local_recovery_roots: Vec<PathBuf>,
+    /// Whether a local recovery change is currently blocked, with the reason for the UI.
+    #[serde(default)]
+    pub recovery_change_blocker: Option<String>,
     pub cloud_recovery_path: String,
+    #[serde(default)]
+    pub archived_originals_root: Option<PathBuf>,
 }
 
 fn default_volume_kind() -> VolumeKind {
@@ -162,6 +170,13 @@ pub struct StatusSnapshot {
     /// Global automatic-scheduling pause hold (D1: manual Sync now still works).
     #[serde(default)]
     pub scheduling_paused: bool,
+    #[serde(default)]
+    pub bandwidth_limit_mib_s: Option<u32>,
+    /// The cap captured for the active transfer run when it started.
+    #[serde(default)]
+    pub active_bandwidth_limit_mib_s: Option<u32>,
+    #[serde(default)]
+    pub default_recovery_folder: Option<PathBuf>,
     pub mappings: Vec<MappingStatusSnapshot>,
     #[serde(default)]
     pub folder_sizes: Vec<FolderSizeSnapshot>,
@@ -215,6 +230,9 @@ pub enum ManagerEvent {
         run_id: RunId,
         outcome: String,
         timestamp: String,
+    },
+    NameRenamesRecorded {
+        mapping_id: MappingId,
     },
     RecoveryOpened {
         mapping_id: MappingId,

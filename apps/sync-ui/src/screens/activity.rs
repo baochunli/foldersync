@@ -28,7 +28,16 @@ pub fn activity_view(ctrl: AppController) -> impl IntoElement {
         let p = Palette::current();
 
         let current_card = match &snap.active_run {
-            Some(run) => render_active_run_card(ctrl.clone(), run),
+            Some(run) => render_active_run_card(ctrl.clone(), run).when_some(
+                snap.active_bandwidth_limit_mib_s,
+                |card, limit| {
+                    card.child(
+                        text(format!("Limited to {limit} MiB/s"))
+                            .text_size(px(S_SMALL))
+                            .text_color(p.muted),
+                    )
+                },
+            ),
             None => card()
                 .child(card_title("Current run"))
                 .child(text("No sync is running right now.").text_color(p.muted)),
@@ -387,10 +396,7 @@ pub fn run_inspection_view(
                 .child(nav_bar)
                 .child(page_title("Loading run record…"))
                 .child(
-                    card().child(
-                        text(format!("Reading log and recovery copies for run {run_id}."))
-                            .text_color(p.muted),
-                    ),
+                    card().child(text("Reading the log and recovery copies.").text_color(p.muted)),
                 )
                 .into_element();
         };
@@ -427,10 +433,7 @@ pub fn run_inspection_view(
         };
 
         let log_card = card()
-            .child(card_title(format!(
-                "Run log · {} ({})",
-                insp.mapping_name, insp.run_id
-            )))
+            .child(card_title("Run log"))
             .child(
                 text(format!("{} · {}", insp.started_label, insp.result_label))
                     .text_size(px(S_COMPACT))

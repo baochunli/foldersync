@@ -7,6 +7,7 @@ use rclone_adapter::{
 };
 
 use super::*;
+use crate::init::{DRIVE_RENAME_NEXT_STEP, drive_name_finding};
 
 pub(super) const FILTER_MIGRATION_HOLD: &str = "filter_migration";
 const MANIFEST: &str = "filter-migration.json";
@@ -171,11 +172,16 @@ fn file_inventory(
         .map_err(|err| drive_error(err.into()))?
     {
         let path = entry.path.clone();
+        if path.chars().any(char::is_control) {
+            return Err(rejected(format!(
+                "The Drive file path `{}` contains an unsupported character. {DRIVE_RENAME_NEXT_STEP}",
+                path.escape_debug(),
+            )));
+        }
         if entry.is_dir
             || path
                 .split('/')
                 .any(|part| part.is_empty() || matches!(part, "." | ".."))
-            || path.chars().any(char::is_control)
             || inventory.insert(path.clone(), entry).is_some()
         {
             return Err(rejected(format!(
@@ -187,7 +193,7 @@ fn file_inventory(
         .into_iter()
         .next()
     {
-        return Err(rejected(finding.cause));
+        return Err(rejected(drive_name_finding(finding).cause));
     }
     Ok(inventory)
 }
@@ -221,7 +227,7 @@ fn move_inventory(
                 .any(|path| scope.contains(path.as_str()))
         })
     {
-        return Err(rejected(finding.cause));
+        return Err(rejected(drive_name_finding(finding).cause));
     }
     let mut inventory = BTreeMap::new();
     for entry in entries
@@ -457,7 +463,8 @@ impl Migration<'_> {
         generation_id: GenerationId,
         exclusions: Vec<String>,
     ) -> Result<(), ManagerError> {
-        let prepared = self.prepare(&generation_id, RunPurpose::Bisync(RunMode::Normal))?;
+        let mut prepared = self.prepare(&generation_id, RunPurpose::Bisync(RunMode::Normal))?;
+        prepared.rename_proposed_filters = Some(exclusions.iter().cloned().collect());
         let mapping = prepared.mapping.clone();
         let old = prepared.generation.clone();
         let gate_plan = prepared.plan.clone();
@@ -821,7 +828,13 @@ impl Migration<'_> {
                 run,
                 first_move,
             };
-            if let Err(err) = drive.request.move_files(source, target, &list, &runner) {
+            if let Err(err) = drive.request.move_files(
+                source,
+                target,
+                &list,
+                prepared.plan.bandwidth_limit_mib_s,
+                &runner,
+            ) {
                 return Err(self.incomplete_move(
                     &mut prepared.log_file,
                     drive,

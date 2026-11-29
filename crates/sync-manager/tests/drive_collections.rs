@@ -529,6 +529,40 @@ fn mapping_checks_ready_account_leaf_and_ancestry_across_accounts() {
 
 const RESEARCH: [(&str, &str); 1] = [("Research", "research-id")];
 
+#[test]
+fn drive_name_findings_keep_blocking_with_manual_rename_instructions() {
+    let Some(fx) = Fixture::new_with_drive_ids(true, true) else {
+        return;
+    };
+    let drive_file = fx.root().join("Data/Research/Meeting 10:30.txt");
+    fs::write(&drive_file, b"drive fixture").unwrap();
+    let command = fx.mapping("local", "research-id", "Data/Research");
+    let preview = fx
+        .manager
+        .preflight_mapping_preview(&command, None)
+        .unwrap();
+    let remote = preview.remote_inventory.unwrap();
+    assert!(remote.name_renames.is_empty());
+    assert!(remote.name_findings[0].contains("Meeting 10:30.txt"));
+    assert!(
+        remote.name_findings[0]
+            .contains("Rename it in Google Drive (FolderSync can only fix names on this Mac)")
+    );
+
+    fx.manager.add_mapping(command).unwrap();
+    let error = fx
+        .manager
+        .initialize(InitializeCommand {
+            mapping_id: MappingId::new("local"),
+            expected_direction: None,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Rename it in Google Drive"));
+    assert_eq!(fs::read(&drive_file).unwrap(), b"drive fixture");
+    assert!(!drive_file.with_file_name("Meeting 10-30.txt").exists());
+}
+
 fn initialize_research(fx: &Fixture, expected_direction: rclone_adapter::InitPreference) {
     fx.listing(&RESEARCH);
     fx.manager
@@ -564,6 +598,7 @@ fn initialize_research(fx: &Fixture, expected_direction: rclone_adapter::InitPre
     );
     let argv = fs::read_to_string(run.run_dir.join("argv.json")).unwrap();
     for expected in [
+        "--fast-list",
         "--drive-skip-gdocs",
         "--drive-skip-shortcuts",
         "--password-command",

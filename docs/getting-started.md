@@ -131,19 +131,35 @@ them to Git.
    or Return. While FolderSync checks a step, it shows what it is checking and
    pauses step navigation. **Check again** refreshes both folder listings.
 
+   If an included name on this Mac contains reserved punctuation or a control
+   character, **Choose what to include** and **Review** preview its replacement.
+   Choose **Show all names** to see every change. `Meeting 10:30.docx` becomes
+   `Meeting 10-30.docx`, or `Meeting 10-30 (2).docx` if that name is taken.
+   If a name is flagged on Drive, rename the item in Google Drive and check again.
+
    Before a first upload to an empty Drive folder, you can choose **Upload as
    one archive** beside any included top-level subfolder with files. Suggested
    folders start checked. **Tick all** selects all available archives.
    **Tick all suggested** adds the suggestions. FolderSync checks their file
    count and age again in **Review**. **Untick all** clears the selection.
    **Review** marks folders you chose outside the suggestions as **your choice**.
+   When an archive is selected, choose **Change…** beside **Originals move to**
+   to pick a different folder on the same drive, outside synced folders and
+   recovery locations. **Review** shows the same path, and saved drafts keep
+   your choice. After first sync, you can move or delete the originals in Finder.
    Leave active folders as ordinary files if you want individual edits to sync.
    [Archiving folders](household-guide.md#archive-folders-during-setup)
-5. In **Recovery copies**, review both paths. The default local path is
+5. In **Recovery copies**, review both paths. By default, local recovery uses
    `FolderSyncRecovery/<local-folder-name>` in the mapped folder's parent.
-   You can choose a different local recovery folder outside every synced
-   folder. Cloud copies go under `Recovery/<Drive-folder-ID>` in your Drive
-   parent.
+   If you have chosen a **Default recovery folder**, FolderSync suggests a
+   subfolder there named after the local folder. If the chosen drive is
+   unavailable, FolderSync explains why it is using the usual location.
+   Use **Change…** to choose a different local recovery folder outside every
+   synced folder. FolderSync warns when the two folders share a drive because
+   a drive failure can take both the synced files and their local recovery
+   copies. If they use different drives, the check names both. If the recovery
+   disk is unavailable, reconnect it and choose **Check again**. Cloud copies
+   go under `Recovery/<Drive-folder-ID>` in your Drive parent.
 6. In **Review**, check the direction shown and confirm that no other sync
    app manages the local folder. Choose **Start first sync** when the
    checks pass. Keep the destination folder unchanged until the first sync
@@ -154,6 +170,11 @@ them to Git.
    mapping automatically after it verifies the first sync. The default
    deletion limit stops a run that would delete more than 10% of tracked
    files. Check both folders and your backup if a run stops.
+
+   FolderSync applies the previewed local name changes when you start first
+   sync. Find the old and new names in Mapping Detail under **Name changes on
+   this Mac**. To undo a change, rename the item by hand. FolderSync can change
+   the name again during the next sync.
 7. In macOS **System Settings → General → Login Items & Extensions**, scroll
    to **Extensions** and turn on FolderSync's Finder extension. Recent macOS
    versions list it under **File Providers** as **FolderSync**, not under
@@ -163,6 +184,25 @@ them to Git.
    Then relaunch Finder (hold Option, right-click Finder in the Dock, and
    choose **Relaunch**) and open the parent folder. The badge appears on the
    mapped folder itself.
+
+After first sync finishes, open the mapping and choose **Change…** next to
+**On this Mac** under **Recovery locations** while the mapping is idle. The
+next run uses the new local folder. Earlier copies stay in their original
+folder.
+
+## Preferences
+
+- **Bandwidth** caps how fast FolderSync uploads and downloads on this Mac.
+  Choose **No limit**, or enter a whole number from 1 to 1000 MiB/s and
+  apply it. A MiB is 1,048,576 bytes. The change applies to syncs that
+  start afterward. **Activity** shows the cap for the running sync.
+  CLI syncs use the same saved limit and `sync-cli status --json` reports it.
+- **Default recovery folder** suggests local recovery locations for new
+  mappings. Choose an existing folder outside every synced folder. For
+  example, choosing `~/Backup` suggests `~/Backup/Chairs` for the local
+  folder `Chairs`. If another mapping uses that path, FolderSync suggests
+  `Chairs (2)`, `Chairs (3)`, and so on. **Clear** restores the usual
+  suggestion. Existing mappings and saved drafts keep their chosen paths.
 
 ## Update FolderSync
 

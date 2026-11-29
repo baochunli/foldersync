@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 struct Migration {
     version: i64,
@@ -191,6 +191,27 @@ ALTER TABLE runs ADD COLUMN first_sync_total_files INTEGER;
 ALTER TABLE runs ADD COLUMN files_already_present INTEGER NOT NULL DEFAULT 0;
 "#,
     },
+    Migration {
+        version: 6,
+        name: "previous_local_recovery_roots",
+        sql: "ALTER TABLE mappings ADD COLUMN previous_local_recovery_roots_json TEXT NOT NULL DEFAULT '[]';",
+    },
+    Migration {
+        version: 7,
+        name: "archived_originals_root",
+        sql: "ALTER TABLE mappings ADD COLUMN archived_originals_root TEXT;",
+    },
+    Migration {
+        version: 8,
+        name: "device_transfer_and_recovery_preferences",
+        sql: r#"
+ALTER TABLE devices ADD COLUMN bandwidth_limit_mib_s INTEGER
+    CHECK (bandwidth_limit_mib_s BETWEEN 1 AND 1000);
+ALTER TABLE devices ADD COLUMN default_recovery_folder TEXT;
+ALTER TABLE devices ADD COLUMN default_recovery_volume_id TEXT
+    CHECK ((default_recovery_folder IS NULL) = (default_recovery_volume_id IS NULL));
+"#,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +244,8 @@ pub struct MappingRecord {
     pub remote_endpoint_kind: String,
     pub remote_endpoint_value: String,
     pub local_recovery_root: PathBuf,
+    #[serde(default)]
+    pub previous_local_recovery_roots: Vec<PathBuf>,
     pub cloud_recovery_path: String,
     pub schedule_interval_secs: u64,
     pub scheduling_enabled: bool,
@@ -231,6 +254,8 @@ pub struct MappingRecord {
     pub exclusions: Vec<String>,
     #[serde(default)]
     pub archive_folders: ArchiveChoices,
+    #[serde(default)]
+    pub archived_originals_root: Option<PathBuf>,
     pub max_delete_percent: u8,
     pub last_run_id: Option<RunId>,
     pub last_run_outcome: Option<RunOutcome>,
@@ -739,6 +764,8 @@ impl SqliteStateStore {
             .map_err(|e| storage_err("Failed to serialize exclusions", e))?;
         let archive_folders_json = serde_json::to_string(&m.archive_folders)
             .map_err(|e| storage_err("Failed to serialize confirmed archives", e))?;
+        let recovery_history = serde_json::to_string(&m.previous_local_recovery_roots)
+            .map_err(|err| storage_err("Failed to serialize previous recovery folders", err))?;
         let last_outcome_json = m
             .last_run_outcome
             .map(|o| serde_json::to_string(&o))
@@ -758,10 +785,11 @@ impl SqliteStateStore {
                     active_generation_id, exclusions_json, max_delete_percent,
                     last_run_id, last_run_outcome, last_run_completed_at, last_run_summary_text,
                     unreviewed_conflict_run_id,
-                    created_at, updated_at, archive_folders_json
+                    created_at, updated_at, archive_folders_json, archived_originals_root,
+                    previous_local_recovery_roots_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31
+                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33
                 )",
                 params![
                     m.id.as_str(),
@@ -795,6 +823,8 @@ impl SqliteStateStore {
                     m.created_at,
                     m.updated_at,
                     archive_folders_json,
+                    m.archived_originals_root.as_deref().and_then(Path::to_str),
+                    recovery_history,
                 ],
             )
             .map_err(|e| storage_err("Failed to insert mapping record", e))?;
@@ -833,7 +863,8 @@ impl SqliteStateStore {
                     exclusions_json = ?19,
                     max_delete_percent = ?20,
                     updated_at = ?21,
-                    archive_folders_json = ?22
+                    archive_folders_json = ?22,
+                    archived_originals_root = ?23
                  WHERE id = ?1",
                 params![
                     m.id.as_str(),
@@ -858,9 +889,31 @@ impl SqliteStateStore {
                     i64::from(m.max_delete_percent),
                     m.updated_at,
                     archive_folders_json,
+                    m.archived_originals_root.as_deref().and_then(Path::to_str),
                 ],
             )
             .map_err(|e| storage_err("Failed to update draft mapping record", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn update_local_recovery_root(
+        &self,
+        mapping: &MappingRecord,
+    ) -> Result<(), ManagerError> {
+        let history = serde_json::to_string(&mapping.previous_local_recovery_roots)
+            .map_err(|err| storage_err("Failed to serialize previous recovery folders", err))?;
+        self.conn
+            .execute(
+                "UPDATE mappings SET local_recovery_root = ?2, previous_local_recovery_roots_json = ?3,
+                    updated_at = ?4 WHERE id = ?1",
+                params![
+                    mapping.id.as_str(),
+                    mapping.local_recovery_root.to_string_lossy().as_ref(),
+                    history,
+                    mapping.updated_at,
+                ],
+            )
+            .map_err(|err| storage_err("Failed to save the local recovery folder", err))?;
         Ok(())
     }
 
@@ -885,6 +938,69 @@ impl SqliteStateStore {
                 params![device.as_str(), paused],
             )
             .map_err(|e| storage_err("Failed to save scheduling pause", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn bandwidth_limit_mib_s(
+        &self,
+        device: &DeviceId,
+    ) -> Result<Option<u32>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT bandwidth_limit_mib_s FROM devices WHERE id = ?1",
+                [device.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| storage_err("Failed to read bandwidth limit", e))
+    }
+
+    pub(crate) fn set_bandwidth_limit(
+        &self,
+        device: &DeviceId,
+        limit: Option<u32>,
+    ) -> Result<(), ManagerError> {
+        self.conn
+            .execute(
+                "UPDATE devices SET bandwidth_limit_mib_s = ?2 WHERE id = ?1",
+                params![device.as_str(), limit],
+            )
+            .map_err(|e| storage_err("Failed to save bandwidth limit", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn default_recovery_folder(
+        &self,
+        device: &DeviceId,
+    ) -> Result<Option<(PathBuf, String)>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT default_recovery_folder, default_recovery_volume_id
+                 FROM devices WHERE id = ?1",
+                [device.as_str()],
+                |row| {
+                    if let Some(path) = row.get::<_, Option<String>>(0)? {
+                        Ok(Some((PathBuf::from(path), row.get(1)?)))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .map_err(|e| storage_err("Failed to read default recovery folder", e))
+    }
+
+    pub(crate) fn set_default_recovery_folder(
+        &self,
+        device: &DeviceId,
+        folder: Option<(&str, &str)>,
+    ) -> Result<(), ManagerError> {
+        let (path, volume_id) = folder.unzip();
+        self.conn
+            .execute(
+                "UPDATE devices SET default_recovery_folder = ?2, default_recovery_volume_id = ?3
+                 WHERE id = ?1",
+                params![device.as_str(), path, volume_id],
+            )
+            .map_err(|e| storage_err("Failed to save default recovery folder", e))?;
         Ok(())
     }
 
@@ -1058,6 +1174,14 @@ impl SqliteStateStore {
                 .map(|name| (name, ArchiveChoice::new(ArchiveChoiceOrigin::Suggested)))
                 .collect(),
         };
+        let history: String = row.get(31)?;
+        let previous_local_recovery_roots = serde_json::from_str(&history).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                31,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?;
         Ok(MappingRecord {
             id: MappingId::new(row.get::<_, String>(0)?),
             device_id: DeviceId::new(row.get::<_, String>(1)?),
@@ -1078,6 +1202,7 @@ impl SqliteStateStore {
             remote_endpoint_kind: row.get(10)?,
             remote_endpoint_value: row.get(11)?,
             local_recovery_root: PathBuf::from(row.get::<_, String>(12)?),
+            previous_local_recovery_roots,
             cloud_recovery_path: row.get(13)?,
             schedule_interval_secs: row.get::<_, i64>(14)? as u64,
             scheduling_enabled: row.get::<_, i64>(15)? != 0,
@@ -1085,6 +1210,7 @@ impl SqliteStateStore {
             active_generation_id: row.get::<_, Option<String>>(20)?.map(GenerationId::new),
             exclusions,
             archive_folders,
+            archived_originals_root: row.get::<_, Option<String>>(32)?.map(PathBuf::from),
             max_delete_percent: row.get::<_, i64>(22)? as u8,
             last_run_id: row.get::<_, Option<String>>(23)?.map(RunId::new),
             last_run_outcome,
@@ -1112,7 +1238,8 @@ impl SqliteStateStore {
                         active_generation_id, exclusions_json, max_delete_percent,
                         last_run_id, last_run_outcome, last_run_completed_at, last_run_summary_text,
                         unreviewed_conflict_run_id,
-                        created_at, updated_at, archive_folders_json
+                        created_at, updated_at, archive_folders_json, previous_local_recovery_roots_json,
+                        archived_originals_root
                  FROM mappings WHERE id = ?1",
                 params![mapping_id.as_str()],
                 Self::map_mapping_row,
@@ -1135,7 +1262,8 @@ impl SqliteStateStore {
                         active_generation_id, exclusions_json, max_delete_percent,
                         last_run_id, last_run_outcome, last_run_completed_at, last_run_summary_text,
                         unreviewed_conflict_run_id,
-                        created_at, updated_at, archive_folders_json
+                        created_at, updated_at, archive_folders_json, previous_local_recovery_roots_json,
+                        archived_originals_root
                  FROM mappings ORDER BY created_at ASC, id ASC",
             )
             .map_err(|e| storage_err("Failed to prepare list_mappings", e))?;
@@ -1311,6 +1439,20 @@ impl SqliteStateStore {
                 ],
             )
             .map_err(|e| storage_err("Failed to record child identity on run row", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_run_spawn_attempt(&self, run_id: &RunId) -> Result<(), ManagerError> {
+        let updated = self.conn.execute(
+            "UPDATE runs SET last_verified_phase = 'pre_spawn' WHERE id = ?1 AND finished_at IS NULL",
+            [run_id.as_str()],
+        ).map_err(|err| storage_err("Failed to record the sync launch attempt", err))?;
+        if updated != 1 {
+            return Err(storage_err(
+                "Failed to record the sync launch attempt",
+                "the active run is missing",
+            ));
+        }
         Ok(())
     }
 
@@ -1966,6 +2108,71 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn device_preferences_migrate_from_v5_and_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.sqlite");
+        let device = DeviceRecord {
+            id: DeviceId::new("fixture"),
+            name: "Test device".into(),
+            created_at: "2026-11-20T00:00:00Z".into(),
+        };
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 5) {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations VALUES (?1, ?2, ?3)",
+                    params![migration.version, migration.name, device.created_at],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO devices (id, name, created_at, scheduling_paused) VALUES (?1, ?2, ?3, 1)",
+                params![device.id.as_str(), device.name, device.created_at],
+            ).unwrap();
+        }
+
+        let folder = tmp.path().join("Recovery");
+        {
+            let store = SqliteStateStore::open(&db).unwrap();
+            assert_eq!(
+                store.applied_migrations().unwrap()[5..],
+                [
+                    (6, "previous_local_recovery_roots".into()),
+                    (7, "archived_originals_root".into()),
+                    (8, "device_transfer_and_recovery_preferences".into()),
+                ]
+            );
+            assert!(store.scheduling_paused(&device.id).unwrap());
+            assert_eq!(store.bandwidth_limit_mib_s(&device.id).unwrap(), None);
+            assert_eq!(store.default_recovery_folder(&device.id).unwrap(), None);
+            store.set_bandwidth_limit(&device.id, Some(40)).unwrap();
+            store
+                .set_default_recovery_folder(
+                    &device.id,
+                    Some((folder.to_str().unwrap(), "fixture-volume")),
+                )
+                .unwrap();
+        }
+        let store = SqliteStateStore::open(&db).unwrap();
+        assert_eq!(store.bandwidth_limit_mib_s(&device.id).unwrap(), Some(40));
+        assert_eq!(
+            store.default_recovery_folder(&device.id).unwrap(),
+            Some((folder, "fixture-volume".into()))
+        );
+        store.set_bandwidth_limit(&device.id, None).unwrap();
+        store.set_default_recovery_folder(&device.id, None).unwrap();
+        assert_eq!(store.bandwidth_limit_mib_s(&device.id).unwrap(), None);
+        assert_eq!(store.default_recovery_folder(&device.id).unwrap(), None);
+    }
+
+    #[test]
     fn refuses_newer_schema_version_on_open() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("state.sqlite");
@@ -2023,6 +2230,7 @@ mod tests {
             remote_endpoint_kind: "local_dir".to_string(),
             remote_endpoint_value: "/tmp/remote".to_string(),
             local_recovery_root: PathBuf::from("/tmp/rec1"),
+            previous_local_recovery_roots: Vec::new(),
             cloud_recovery_path: "/tmp/rec2".to_string(),
             schedule_interval_secs: 300,
             scheduling_enabled: false,
@@ -2030,6 +2238,7 @@ mod tests {
             active_generation_id: None,
             exclusions: vec![],
             archive_folders: ArchiveChoices::new(),
+            archived_originals_root: None,
             max_delete_percent: 10,
             last_run_id: None,
             last_run_outcome: None,

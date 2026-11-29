@@ -9,7 +9,7 @@ use std::{
 };
 
 use rclone_adapter::{ChildIdentity, ExitStatusInfo, ProcessStartTime};
-use sync_core::{Execution, MappingId, Readiness};
+use sync_core::{Execution, MappingId, Readiness, RunId};
 use sync_manager::{
     AddMappingCommand, FakeBisyncLauncher, FakeLaunchScript, FakeProcessInspector,
     InitializeCommand, LiveProcessInfo, ManagerConfig, ManagerError, ProcessProbeResult,
@@ -171,6 +171,75 @@ fn crash_between_spawn_and_pid_record_leaves_mapping_blocked_on_restart() {
         assert!(report.open_cases[0].case.orphan_pid.is_none());
         mgr.shutdown().unwrap();
     }
+}
+
+#[test]
+fn crash_during_local_name_pass_does_not_leave_an_orphan_hold() {
+    let env = TestEnv::new();
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    let id = MappingId::new("research");
+    let mut config = ManagerConfig::with_state_dir(&env.state_dir);
+    config.launcher = launcher.clone();
+    let mgr = SyncManager::open(config).unwrap();
+    mgr.register_local_fixture_account("local-1", "Local Fixture")
+        .unwrap();
+    mgr.add_mapping(env.add_cmd()).unwrap();
+    launcher.push_script(FakeLaunchScript::default());
+    mgr.initialize(InitializeCommand {
+        mapping_id: id.clone(),
+        expected_direction: None,
+    })
+    .unwrap();
+    mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+    let mut run = mgr.list_runs(&id).unwrap().remove(0);
+    mgr.shutdown().unwrap();
+
+    let db = SqliteStateStore::open(&env.state_dir.join("state.sqlite")).unwrap();
+    run.id = RunId::new("during-name-check");
+    run.mode = "normal".into();
+    run.status = "starting".into();
+    run.finished_at = None;
+    run.child_pid = None;
+    run.child_start_time = None;
+    run.child_executable = None;
+    run.outcome_kind = None;
+    run.last_verified_phase = "checking_local_names".into();
+    run.run_dir = run.run_dir.with_file_name(run.id.as_str());
+    fs::create_dir(&run.run_dir).unwrap();
+    run.log_path = run.run_dir.join("output.ndjson");
+    db.insert_run_start(&run).unwrap();
+    let mut mapping = db.get_mapping(&id).unwrap().unwrap();
+    mapping.state.execution = Execution::Running;
+    db.update_mapping_runtime(&mapping).unwrap();
+    drop(db);
+
+    let mut config = ManagerConfig::with_state_dir(&env.state_dir);
+    config.launcher = launcher.clone();
+    let mgr = SyncManager::open(config).unwrap();
+    assert_eq!(mgr.snapshot().mappings[0].readiness, Readiness::Ready);
+    assert_eq!(
+        mgr.get_run(&run.id)
+            .unwrap()
+            .unwrap()
+            .outcome_kind
+            .as_deref(),
+        Some("canceled_before_spawn")
+    );
+    assert!(
+        mgr.inspect_recovery(id.clone())
+            .unwrap()
+            .open_cases
+            .is_empty()
+    );
+    fs::write(env.local_dir.join("Notes:today.txt"), b"fixture").unwrap();
+    launcher.push_script(FakeLaunchScript::default());
+    mgr.run_now(id).unwrap();
+    mgr.wait_until_idle(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        fs::read(env.local_dir.join("Notes-today.txt")).unwrap(),
+        b"fixture"
+    );
+    mgr.shutdown().unwrap();
 }
 
 #[test]

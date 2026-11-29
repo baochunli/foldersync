@@ -3,7 +3,12 @@
 //! Raw engine flags, fingerprints, and redacted options live ONLY in Diagnostics.
 
 use nsh_base::{SelectItem, SelectValue, input, radio, radio_group, select, switch, tab, tabs};
-use nsh_core::{LineHeight, file_dialog::SaveDialog, prelude::*};
+use nsh_core::{
+    LineHeight, SubmitBehavior,
+    file_dialog::{OpenDialog, SaveDialog},
+    prelude::*,
+};
+use rclone_adapter::request::MAX_BANDWIDTH_LIMIT_MIB_S;
 
 use crate::contract::{FinderExtensionStatus, IconKind, Tone, UiCommand, UiSnapshot};
 use crate::screens::AppController;
@@ -22,7 +27,7 @@ enum PrefsTab {
 /// Renders Preferences (General & Diagnostics tabs).
 pub fn preferences_view(ctrl: AppController) -> impl IntoElement {
     let active_tab = signal(PrefsTab::General);
-    let bw_input = signal("20".to_owned());
+    let bw_input = signal(None::<String>);
     let selected_diag_mapping = signal("research".to_owned());
     let copied_opts = signal(false);
     let export_notice = signal(Option::<String>::None);
@@ -128,16 +133,16 @@ pub fn preferences_view(ctrl: AppController) -> impl IntoElement {
     })
 }
 
-fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<String>) -> View {
+fn render_general(
+    ctrl: AppController,
+    snap: &UiSnapshot,
+    bw_input: Signal<Option<String>>,
+) -> View {
     let p = Palette::current();
     let prefs = &snap.preferences;
     let c_login = ctrl.clone();
     let c_notif = ctrl.clone();
     let c_ext = ctrl.clone();
-    let c_bw_none = ctrl.clone();
-    let c_bw_lim = ctrl.clone();
-    let c_bw_edit = ctrl.clone();
-
     let (ext_pill_icon, ext_pill_label, ext_pill_tone) = match &prefs.finder_extension {
         FinderExtensionStatus::Enabled { .. } => (IconKind::Check, "Extension on", Tone::Ok),
         FinderExtensionStatus::Disabled => (IconKind::Dash, "Extension off", Tone::Neutral),
@@ -243,15 +248,73 @@ fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<Strin
                 )),
         );
 
-    let limited = prefs.bandwidth_limit_mb_s.is_some();
-    let bandwidth_card = if snap.is_demo_mode {
-        card().child(card_title("Bandwidth")).child(
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(14.0))
+        .child(general_card)
+        .child(bandwidth_card(
+            ctrl.clone(),
+            prefs.bandwidth_limit_mib_s,
+            bw_input,
+        ))
+        .child(recovery_folder_card(
+            ctrl,
+            prefs.default_recovery_folder.as_deref(),
+        ))
+}
+
+fn parse_bandwidth_input(input: &str) -> Option<u32> {
+    input
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (1..=MAX_BANDWIDTH_LIMIT_MIB_S).contains(value))
+}
+
+fn bandwidth_card(
+    ctrl: AppController,
+    saved: Option<u32>,
+    input_draft: Signal<Option<String>>,
+) -> View {
+    let p = Palette::current();
+    let default_value = saved.unwrap_or(20);
+    let current_input = move || {
+        input_draft
+            .get()
+            .unwrap_or_else(|| default_value.to_string())
+    };
+    let current_limit = move || parse_bandwidth_input(&current_input());
+    let limited = saved.is_some();
+    let c_none = ctrl.clone();
+    let apply = move || {
+        let input = input_draft
+            .get_untracked()
+            .unwrap_or_else(|| default_value.to_string());
+        if let Some(limit) = parse_bandwidth_input(&input)
+            && Some(limit) != saved
+        {
+            ctrl.send(UiCommand::SetBandwidthLimit(Some(limit)));
+        }
+    };
+    let apply_radio = apply.clone();
+    let apply_submit = apply.clone();
+
+    card()
+        .child(card_title("Bandwidth"))
+        .child(
+            text("Caps how fast FolderSync uploads and downloads, so large syncs don't slow down the rest of your internet. Applies to syncs that start after you change it.")
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+        )
+        .child(
             radio_group()
                 .accessibility_label("Bandwidth")
                 .flex_col()
                 .gap(px(10.0))
                 .child(
                     radio()
+                        .test_id("prefs-bandwidth-none")
                         .checked(!limited)
                         .flex_row()
                         .items_center()
@@ -260,7 +323,8 @@ fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<Strin
                         .focus_visible(focus_ring)
                         .on_change(move |checked: &bool| {
                             if *checked {
-                                c_bw_none.send(UiCommand::SetBandwidthLimit(None));
+                                input_draft.set(None);
+                                c_none.send(UiCommand::SetBandwidthLimit(None));
                             }
                         })
                         .child(radio_dot(!limited))
@@ -273,6 +337,7 @@ fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<Strin
                         .gap(px(8.0))
                         .child(
                             radio()
+                                .test_id("prefs-bandwidth-limited")
                                 .checked(limited)
                                 .flex_row()
                                 .items_center()
@@ -281,12 +346,7 @@ fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<Strin
                                 .focus_visible(focus_ring)
                                 .on_change(move |checked: &bool| {
                                     if *checked {
-                                        let val = bw_input
-                                            .get_untracked()
-                                            .parse::<u32>()
-                                            .unwrap_or(20)
-                                            .max(1);
-                                        c_bw_lim.send(UiCommand::SetBandwidthLimit(Some(val)));
+                                        apply_radio();
                                     }
                                 })
                                 .child(radio_dot(limited))
@@ -294,6 +354,7 @@ fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<Strin
                         )
                         .child(
                             input()
+                                .test_id("prefs-bandwidth-input")
                                 .w(px(64.0))
                                 .min_h(px(28.0))
                                 .px(px(8.0))
@@ -306,35 +367,75 @@ fn render_general(ctrl: AppController, snap: &UiSnapshot, bw_input: Signal<Strin
                                 .focus_visible(focus_ring)
                                 .text_size(px(S_COMPACT))
                                 .text_color(p.fg)
-                                .label("Megabytes per second")
-                                .value(move || bw_input.get())
-                                .on_change(move |s: &str| {
-                                    bw_input.set(s.to_owned());
-                                    if let Ok(v) = s.trim().parse::<u32>()
-                                        && v > 0
-                                    {
-                                        c_bw_edit.send(UiCommand::SetBandwidthLimit(Some(v)));
-                                    }
-                                }),
+                                .label("Mebibytes per second")
+                                .submit_behavior(SubmitBehavior::Submit)
+                                .value(current_input)
+                                .on_change(move |s: &str| input_draft.set(Some(s.to_owned())))
+                                .on_submit(move |_: &str| apply_submit()),
                         )
-                        .child(text("MB/s").text_color(p.fg)),
+                        .child(text("MiB/s").text_color(p.fg))
+                        .child(dynamic(move || {
+                            let limit = current_limit();
+                            app_button(
+                                "Apply", BtnKind::Default, true,
+                                limit.is_none() || limit == saved,
+                                None, None, apply.clone(),
+                            ).test_id("prefs-bandwidth-apply")
+                        })),
                 ),
         )
-    } else {
-        let _ = (c_bw_none, c_bw_lim, c_bw_edit, bw_input);
-        card().child(card_title("Bandwidth")).child(
-            text("Bandwidth limits are not connected to sync runs in this build yet.")
-                .text_size(px(S_COMPACT))
+        .child(dynamic(move || {
+            let message = current_limit().is_none().then(|| {
+                text(format!("Enter a whole number from 1 to {MAX_BANDWIDTH_LIMIT_MIB_S} MiB/s."))
+                    .text_size(px(S_SMALL))
+                    .text_color(p.err)
+            });
+            view().when_some(message, |view, label| view.child(label))
+        }))
+}
+
+fn recovery_folder_card(ctrl: AppController, folder: Option<&std::path::Path>) -> View {
+    let p = Palette::current();
+    let choose = ctrl.clone();
+    let folder_label = folder
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Beside each synced folder".to_owned());
+    card()
+        .child(card_title("Default recovery folder"))
+        .child(
+            text("New mappings keep recovery copies in a subfolder named after the mapping. You can still choose a different folder for each mapping.")
+                .text_size(px(S_SMALL))
                 .text_color(p.muted),
         )
-    };
-
-    view()
-        .flex_col()
-        .w_full()
-        .gap(px(14.0))
-        .child(general_card)
-        .child(bandwidth_card)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(mono_text(folder_label, S_SMALL, p.fg).flex_1().min_w(px(0.0)))
+                .child(app_button(
+                    "Choose…", BtnKind::Default, true, false, None, None,
+                    move || {
+                        let choose = choose.clone();
+                        let answer = pick_paths(
+                            OpenDialog::folders()
+                                .title("Choose default recovery folder")
+                                .button_label("Choose"),
+                        );
+                        spawn(async move {
+                            if let Ok(Some(paths)) = answer.await
+                                && let Some(path) = paths.into_iter().next()
+                            {
+                                choose.send(UiCommand::SetDefaultRecoveryFolder(Some(path)));
+                            }
+                        });
+                    },
+                ).test_id("prefs-recovery-choose"))
+                .child(app_button(
+                    "Clear", BtnKind::Default, true, folder.is_none(), None, None,
+                    move || ctrl.send(UiCommand::SetDefaultRecoveryFolder(None)),
+                ).test_id("prefs-recovery-clear")),
+        )
 }
 
 fn render_diagnostics(
@@ -637,4 +738,40 @@ fn diag_kv(label: &str, value: &str) -> View {
         label.to_owned(),
         mono_text(value.to_owned(), S_CAPTION, Palette::current().fg),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[component]
+    fn RealPreferencesFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(Rc::new(crate::demo::DemoSource::default()));
+        let mut snapshot = ctrl.snapshot.get_untracked();
+        snapshot.is_demo_mode = false;
+        snapshot.preferences.default_recovery_folder = Some("/Fixture/Backup".into());
+        ctrl.snapshot.set(snapshot);
+        preferences_view(ctrl)
+    }
+
+    #[test]
+    fn device_preferences_render_for_real_mode() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<RealPreferencesFixture>())).unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let labels = screen.texts();
+        assert!(labels.contains(&"Bandwidth"), "{labels:?}");
+        assert!(labels.contains(&"No limit"), "{labels:?}");
+        assert!(labels.contains(&"MiB/s"), "{labels:?}");
+        assert!(labels.contains(&"Default recovery folder"), "{labels:?}");
+        assert!(labels.contains(&"/Fixture/Backup"), "{labels:?}");
+        assert!(labels.contains(&"Choose…"), "{labels:?}");
+        assert!(labels.contains(&"Clear"), "{labels:?}");
+    }
 }

@@ -434,8 +434,129 @@ fn automatic_build_exclusion_updates_archive_eligibility() {
 }
 
 #[test]
+fn device_preferences_drive_new_recovery_suggestions_and_preserve_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (state, finder, remote_parent, remote, local, recovery_override) = setup_dirs(&root);
+    let mgr = ManagerSource::spawn_for_app(test_mgr_config(
+        state,
+        finder,
+        Arc::new(FakeBisyncLauncher::new()),
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    let timeout = Duration::from_secs(5);
+    configure_fixture_wizard(&mgr, &remote_parent, &remote, &local, &recovery_override);
+    mgr.dispatch(UiCommand::WizardSaveDraft);
+    let saved = wait_for_snapshot(&mgr, timeout, |s| s.mappings.len() == 1);
+    let saved_id = saved.mappings[0].id.clone();
+    mgr.dispatch(UiCommand::SetBandwidthLimit(Some(80)));
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.bandwidth_limit_mib_s == Some(80)
+    });
+    mgr.dispatch(UiCommand::SetBandwidthLimit(Some(0)));
+    let rejected = wait_for_snapshot(&mgr, timeout, |s| s.action_error.is_some());
+    assert_eq!(rejected.preferences.bandwidth_limit_mib_s, Some(80));
+    assert!(rejected.action_error.unwrap().contains("1 to 1000 MiB/s"));
+    mgr.dispatch(UiCommand::SetBandwidthLimit(None));
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.bandwidth_limit_mib_s.is_none()
+    });
+
+    let backup = root.join("Backup");
+    fs::create_dir(&backup).unwrap();
+    mgr.dispatch(UiCommand::SetDefaultRecoveryFolder(Some(backup.clone())));
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.default_recovery_folder.as_ref() == Some(&backup)
+    });
+    mgr.dispatch(UiCommand::ResumeDraft(saved_id));
+    let resumed = wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == recovery_override.to_str().unwrap()
+    });
+    assert_eq!(
+        resumed.mappings[0].local_recovery_path,
+        resumed.wizard.local_recovery_path
+    );
+
+    let local = root.join("new-local/Chairs");
+    fs::create_dir_all(&local).unwrap();
+    let choose_local = || mgr.dispatch(UiCommand::WizardSetLocalPath(local.display().to_string()));
+    mgr.dispatch(UiCommand::WizardReset);
+    choose_local();
+    let expected = backup.join("Chairs");
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == expected.to_str().unwrap()
+    });
+    mgr.dispatch(UiCommand::WizardCheckAgain);
+    let checked = wait_for_snapshot(&mgr, timeout, |s| {
+        !s.wizard.location_check_pending && s.wizard.local_recovery_volume.is_some()
+    });
+    assert_eq!(
+        checked.wizard.volume_identity.as_ref(),
+        checked
+            .wizard
+            .local_recovery_volume
+            .as_ref()
+            .map(|volume| &volume.identity)
+    );
+    assert!(checked.wizard.recovery_checks.iter().all(|check| check.ok));
+
+    let override_path = root.join("Custom").display().to_string();
+    mgr.dispatch(UiCommand::WizardSetLocalRecoveryPath(override_path.clone()));
+    let other_local = root.join("new-local/Tables");
+    fs::create_dir(&other_local).unwrap();
+    mgr.dispatch(UiCommand::WizardSetLocalPath(
+        other_local.display().to_string(),
+    ));
+    let edited = wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_path == other_local.to_str().unwrap()
+    });
+    assert_eq!(edited.wizard.local_recovery_path, override_path);
+
+    mgr.dispatch(UiCommand::WizardReset);
+    choose_local();
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == expected.to_str().unwrap()
+            && !s.wizard.location_check_pending
+            && s.wizard.local_recovery_volume.is_some()
+    });
+    mgr.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    wait_for_snapshot(&mgr, timeout, |s| s.wizard.no_other_sync_confirmed);
+    fs::rename(&backup, root.join("Disconnected")).unwrap();
+    mgr.dispatch(UiCommand::WizardCheckAgain);
+    let fallback = local.parent().unwrap().join("FolderSyncRecovery/Chairs");
+    let snap = wait_for_snapshot(&mgr, timeout, |s| {
+        !s.wizard.no_other_sync_confirmed
+            && !s.wizard.location_check_pending
+            && s.wizard.local_recovery_volume.is_some()
+    });
+    assert_eq!(snap.wizard.local_recovery_path, fallback.to_str().unwrap());
+    assert!(
+        snap.wizard
+            .local_recovery_default_notice
+            .unwrap()
+            .contains("is unavailable")
+    );
+    assert!(snap.wizard.recovery_checks.iter().all(|check| check.ok));
+
+    mgr.dispatch(UiCommand::SetDefaultRecoveryFolder(None));
+    mgr.dispatch(UiCommand::WizardReset);
+    choose_local();
+    let snap = wait_for_snapshot(&mgr, timeout, |s| {
+        s.preferences.default_recovery_folder.is_none()
+            && s.wizard.local_recovery_path == fallback.to_str().unwrap()
+            && s.wizard.local_recovery_default_notice.is_none()
+    });
+    assert_eq!(
+        snap.mappings[0].local_recovery_path,
+        recovery_override.to_str().unwrap()
+    );
+    mgr.shutdown();
+}
+
+#[test]
 fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
     let tmp = tempfile::tempdir().unwrap();
+    let original_root = fs::canonicalize(tmp.path()).unwrap().join("originals");
     let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
         setup_dirs(tmp.path());
     let active = local_folder.join("Active");
@@ -473,9 +594,20 @@ fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
     set_step(&mgr, WizardStep::Subfolders);
     mgr.dispatch(UiCommand::WizardToggleArchive("Active".into()));
     mgr.dispatch(UiCommand::WizardToggleArchive("Finished".into()));
+    mgr.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        original_root.to_string_lossy().into_owned(),
+    ));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        !s.wizard.location_check_pending
+            && s.wizard.archive_holding_folder.as_deref() == Some(&original_root.join("Projects"))
+    });
     set_step(&mgr, WizardStep::Location);
     let after_back = set_step(&mgr, WizardStep::Subfolders);
     let check_choices = |snapshot: &UiSnapshot| {
+        assert_eq!(
+            snapshot.wizard.archived_originals_root.as_ref(),
+            Some(&original_root)
+        );
         assert_eq!(
             snapshot.wizard.archive_choices["Active"].origin,
             ArchiveChoiceOrigin::UserChosen
@@ -494,6 +626,10 @@ fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
         .is_some()
     );
     let saved = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| s.mappings.len() == 1);
+    assert_eq!(
+        saved.mappings[0].archived_originals_root.as_ref(),
+        Some(&original_root)
+    );
     let id = saved.mappings[0].id.clone();
     mgr.shutdown();
 
@@ -505,6 +641,89 @@ fn archive_opt_in_and_decline_survive_back_and_reopening_a_saved_draft() {
     });
     check_choices(&resumed);
     assert!(resumed.archives.is_empty());
+    mgr.shutdown();
+}
+
+#[test]
+fn unticking_all_archives_allows_saving_and_starting_after_an_invalid_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
+        setup_dirs(tmp.path());
+    let active = local_folder.join("Active");
+    fs::create_dir(&active).unwrap();
+    fs::write(active.join("notes.txt"), b"recent").unwrap();
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    launcher.push_script(FakeLaunchScript::default());
+    let mgr = ManagerSource::spawn_for_app(test_mgr_config(
+        state_dir,
+        finder_dir,
+        launcher,
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    configure_fixture_wizard(
+        &mgr,
+        &remote_parent,
+        &remote_folder,
+        &local_folder,
+        &local_recovery,
+    );
+    mgr.dispatch(UiCommand::WizardSetStep(WizardStep::Subfolders));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.step == WizardStep::Subfolders && !s.wizard.location_check_pending
+    });
+    mgr.dispatch(UiCommand::WizardToggleArchive("Active".into()));
+    let invalid = fs::canonicalize(&local_folder).unwrap().join("originals");
+    mgr.dispatch(UiCommand::WizardSetArchivedOriginalsRoot(
+        invalid.to_string_lossy().into_owned(),
+    ));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard
+            .archive_errors
+            .iter()
+            .any(|error| error.contains("overlaps"))
+    });
+    mgr.dispatch(UiCommand::WizardSetAllArchives(
+        nsh_app_sync_ui::contract::ArchiveBulkAction::UntickAll,
+    ));
+    mgr.dispatch(UiCommand::WizardSaveDraft);
+    let save_completed = drain_control_until(&mgr, Duration::from_secs(5), |event| {
+        matches!(event, UiControlEvent::Navigate(ScreenRoute::Overview))
+    });
+    let saved = mgr.snapshot();
+    assert!(save_completed.is_some(), "{:?}", saved.action_error);
+    let id = saved.mappings[0].id.clone();
+    assert!(saved.mappings[0].archived_originals_root.is_none());
+    mgr.dispatch(UiCommand::ResumeDraft(id.clone()));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.editing_mapping_id.as_ref() == Some(&id)
+            && s.wizard.step == WizardStep::Location
+            && !s.wizard.location_check_pending
+    });
+    mgr.dispatch(UiCommand::WizardSetStep(WizardStep::Review));
+    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.step == WizardStep::Review && !s.wizard.location_check_pending
+    });
+    mgr.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    mgr.dispatch(UiCommand::WizardStartFirstSync);
+    let ready = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.wizard.first_sync_error.is_some()
+            || s.mapping(&id)
+                .is_some_and(|m| m.state.readiness() == Readiness::Ready)
+    });
+    assert!(
+        ready.wizard.first_sync_error.is_none(),
+        "{:?}",
+        ready.wizard.first_sync_error
+    );
+    assert!(
+        ready
+            .mapping(&id)
+            .unwrap()
+            .archived_originals_root
+            .is_none()
+    );
+    assert!(active.join("notes.txt").is_file());
+    assert!(!invalid.exists());
     mgr.shutdown();
 }
 
@@ -574,6 +793,33 @@ fn manager_source_add_init_sync_now_real_pinned_rclone() {
     assert_eq!(
         synced_snap.mapping(&mid).unwrap().last_run.unwrap().outcome,
         RunOutcome::Success
+    );
+    let name = synced_snap.mapping(&mid).unwrap().display_name.clone();
+    assert_ne!(name, mid.as_str());
+    let finished = format!("Sync finished for {name} · 1 file transferred.");
+    let activity = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.recent_events
+            .iter()
+            .any(|event| event.message == finished)
+    });
+    for expected in [
+        format!("Added mapping {name}."),
+        format!("First sync started for {name}: copying from Google Drive to this Mac."),
+        format!("Sync started for {name}."),
+    ] {
+        assert!(
+            activity
+                .recent_events
+                .iter()
+                .any(|event| event.message == expected),
+            "missing activity message {expected}"
+        );
+    }
+    assert!(
+        activity
+            .recent_events
+            .iter()
+            .all(|event| !event.message.contains(mid.as_str()) && !event.message.contains('`'))
     );
     assert!(
         !notifier.posted_notifications().is_empty(),
@@ -760,6 +1006,7 @@ fn recovery_inspection_lists_copies_and_refuses_live_folder() {
         s.inspected_run.as_ref().is_some_and(|r| r.run_id == run_id)
     });
     let insp = inspected.inspected_run.as_ref().unwrap();
+    assert_eq!(insp.result_label, "Completed");
     assert!(
         insp.log_lines
             .iter()

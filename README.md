@@ -78,6 +78,11 @@ recovery inspection, and Finder status badges on mapped folder roots. Set
 supports Drive account checks and local sync fixtures with an explicit
 `--state-dir <dir>`.
 
+In **Preferences**, choose **Bandwidth** to cap uploads and downloads for
+syncs that start after the change. Choose **Default recovery folder** to
+suggest a local recovery subfolder for each new mapping. You can override the
+suggestion in setup.
+
 Use disposable data during prototype qualification. Local fixtures exercise
 sync behavior. The owner still needs to qualify real Google Drive OAuth and
 transfers, two-account sharing, physical disk unplug behavior, Developer ID
@@ -105,6 +110,10 @@ Activity shows the pending run order. Overview and Mapping Detail show the
 estimated next check or retry when one is scheduled. Local changes can prompt
 an earlier check.
 
+After first sync, use **Change…** under **Recovery locations** in Mapping Detail
+while the mapping is idle. The next run uses the new local folder. Earlier
+copies stay where they were.
+
 Overview and Mapping Detail show reported disk capacity and filesystem.
 Use **Change subfolders…** to review a replacement selection. On an established
 mapping with files on both sides, you can add exclusions, including suggested
@@ -124,6 +133,14 @@ and file count before choosing subfolder exclusions. FolderSync compares that
 estimate with free space on known volumes and checks the chosen destination
 again during setup. Review the first sync before starting it.
 
+FolderSync replaces reserved punctuation and control characters with `-` in
+included file and folder names on this Mac. For example, `Meeting 10:30.docx`
+becomes `Meeting 10-30.docx`, or `Meeting 10-30 (2).docx` if that name is taken.
+The wizard previews changes before **Start first sync**. See completed changes
+in Mapping Detail under **Name changes on this Mac**. Rename an affected item
+directly in Google Drive if FolderSync flags its name there. To undo a local
+rename, change the name by hand. The next sync can change it again.
+
 In **Choose what to include**, use **Left out of Google Drive: build and cache
 folders** to review the default build and cache exclusions. Before a first
 upload to an empty Drive folder, choose **Upload as one archive** for any
@@ -131,9 +148,12 @@ included top-level subfolder with files. FolderSync preselects folders with
 at least 100 included files and no included file changed in the past 12 months.
 Use **Tick all**, **Tick all suggested**, or **Untick all** to change the selection.
 Leave folders you edit often as ordinary files to keep syncing individual
-changes. Review which originals will move to **FolderSync Archived Originals**
-on the same disk. Other Macs receive the same verified ZIPs through ordinary
-two-way sync. [Using FolderSync](docs/household-guide.md)
+changes. **Originals move to** shows the destination, which defaults to
+**FolderSync Archived Originals** on the same disk. Choose **Change…** to use
+another folder on that disk, outside synced folders and recovery locations.
+After first sync, you can move or delete the originals in Finder. Other Macs
+receive the same verified ZIPs through ordinary two-way sync.
+[Using FolderSync](docs/household-guide.md)
 
 ## Development
 

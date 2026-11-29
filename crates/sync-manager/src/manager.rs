@@ -4,8 +4,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -20,7 +20,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rclone_adapter::{
     AuthUrlCallback, BackupDir2, InitPreference, LogEvent, LsJsonRequest, Outcome, OutputLimits,
     OutputLine, Path2, ProcessControl, RealProcessRunner, RunMode, SpawnOptions, StreamKind,
-    classify_run_outcome, parse_log_line,
+    classify_run_outcome, parse_log_line, request::MAX_BANDWIDTH_LIMIT_MIB_S,
 };
 use serde::{Deserialize, Serialize};
 use sync_core::{
@@ -32,7 +32,7 @@ use sync_core::{
     StdPathResolver, SupportedTypesPolicy, TransitionEffect, UserAction, apply_event,
     apply_user_action, available_actions, default_exclusion_patterns, status_text,
     validate_cloud_collection_identity_pair, validate_cloud_collections, validate_local_binding,
-    validate_local_layout,
+    validate_local_layout, validate_local_roots_disjoint,
 };
 use uuid::Uuid;
 
@@ -57,14 +57,16 @@ use crate::{
         ValidatedFinderAction, claim_finder_action_files,
     },
     init::{
-        DetailedEndpointInventory, DetectedVolume, EndpointInventory, EndpointListing,
-        ResumeInventory, decide_init_direction, detect_volume_identity, detect_volume_with,
-        establish_drive_marker, establish_local_pair_markers, inspect_drive_endpoint,
-        inspect_local_endpoint, list_drive_endpoint, list_local_endpoint, read_marker_bytes,
-        render_filters_file, verify_drive_marker_with_runner, verify_endpoint_access_marker,
-        verify_first_sync_subset,
+        DRIVE_RENAME_NEXT_STEP, DetailedEndpointInventory, DetectedVolume, EndpointInventory,
+        EndpointListing, ResumeInventory, checked_local_inventory, decide_init_direction,
+        detect_directory_volume_with, detect_recovery_volume_with, detect_volume_identity,
+        detect_volume_with, establish_drive_marker, establish_local_pair_markers,
+        inspect_drive_endpoint, inspect_local_endpoint, inspect_mapping_local_inventory,
+        list_drive_endpoint, list_local_endpoint, read_marker_bytes, render_filters_file,
+        verify_drive_marker_with_runner, verify_endpoint_access_marker, verify_first_sync_subset,
     },
     launcher::{BisyncLauncher, LaunchPlan, LaunchStopper, RealBisyncLauncher},
+    name_transaction::{self, NameRename, NameRenameBatch},
     platform::{
         DiskSpaceInfo, MountedVolume, OsProcessInspector, OsVolumeProbe, ProcessInspector,
         ProcessProbeResult, StateLock, VolumeProbe, ensure_private_dir_under,
@@ -96,6 +98,7 @@ const ENGINE_PROFILE_VERSION: &str = "v1";
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
+const NAME_CHECK_PHASE: &str = "checking_local_names";
 
 fn plain_readiness_label(readiness: Readiness) -> &'static str {
     match readiness {
@@ -278,6 +281,7 @@ pub struct WizardInventoryCache {
     local: Option<(PathBuf, EndpointListing)>,
     fixture: Option<(PathBuf, EndpointListing)>,
     drive: Option<CachedDriveListing>,
+    previous_filters: Option<BTreeSet<String>>,
 }
 
 struct CachedDriveListing {
@@ -300,7 +304,7 @@ impl WizardInventoryCache {
         cached_local_listing(&mut self.local, root, || {
             list_local_endpoint(root, progress)
         })?
-        .inventory(collection, exclusions)
+        .local_rename_inventory(collection, exclusions, true, None)
     }
 }
 
@@ -409,6 +413,12 @@ fn validate_archive_preview(preview: PreflightPreview) -> Result<ArchiveChoices,
     Ok(preview.checked_archives)
 }
 
+fn archive_contains_rename(folder: &str, renames: &[NameRename]) -> bool {
+    renames
+        .iter()
+        .any(|rename| rename.from.split('/').next() == Some(folder))
+}
+
 fn effective_exclusions(extra: &BTreeSet<String>) -> Result<BTreeSet<String>, ManagerError> {
     let mut patterns = default_exclusion_patterns();
     for pattern in extra
@@ -462,6 +472,8 @@ pub struct AddMappingCommand {
     pub remote_endpoint: RemoteEndpoint,
     pub local_recovery_root: PathBuf,
     pub cloud_recovery_path: String,
+    /// Parent of the collection's holding folder. None selects the volume default.
+    pub archived_originals_root: Option<PathBuf>,
     pub extra_exclusions: BTreeSet<String>,
     pub max_delete_percent: u8,
     pub schedule_interval: Duration,
@@ -501,6 +513,7 @@ impl AddMappingCommand {
                 local_recovery_root.as_ref(),
             )?,
             cloud_recovery_path: String::new(),
+            archived_originals_root: None,
             extra_exclusions: BTreeSet::new(),
             max_delete_percent: DEFAULT_MAX_DELETE_PERCENT,
             schedule_interval: DEFAULT_ACTIVE_SCHEDULE_INTERVAL,
@@ -580,6 +593,7 @@ impl AddMappingCommand {
             remote_endpoint: RemoteEndpoint::LocalDir(canonical_remote),
             local_recovery_root,
             cloud_recovery_path: remote_recovery_root.to_string_lossy().into_owned(),
+            archived_originals_root: None,
             extra_exclusions: BTreeSet::new(),
             max_delete_percent: DEFAULT_MAX_DELETE_PERCENT,
             schedule_interval: DEFAULT_ACTIVE_SCHEDULE_INTERVAL,
@@ -618,6 +632,8 @@ pub enum ManagerCommand {
     Resume {
         mapping_id: MappingId,
     },
+    SetBandwidthLimit(Option<u32>),
+    SetDefaultRecoveryFolder(Option<PathBuf>),
     SetSchedulingPaused {
         paused: bool,
     },
@@ -649,6 +665,10 @@ pub enum ManagerCommand {
     SetScheduleInterval {
         mapping_id: MappingId,
         interval_secs: u64,
+    },
+    ChangeLocalRecoveryRoot {
+        mapping_id: MappingId,
+        path: PathBuf,
     },
     RemoveAccount {
         account_id: AccountId,
@@ -760,6 +780,8 @@ pub enum CommandOutcome {
     Resumed {
         mapping_id: MappingId,
     },
+    BandwidthLimitUpdated,
+    DefaultRecoveryFolderUpdated,
     SchedulingPauseUpdated {
         paused: bool,
     },
@@ -779,6 +801,9 @@ pub enum CommandOutcome {
     RecoveryCompleted {
         mapping_id: MappingId,
         resumed: bool,
+    },
+    RecoveryLocationChanged {
+        mapping_id: MappingId,
     },
     MappingRemoved {
         mapping_id: MappingId,
@@ -819,7 +844,10 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 /// Validates that a recovery root candidate is not an existing non-directory
 /// (regular file, symlink, etc.) and that its longest existing ancestor is a
 /// directory so `create_dir_all` can safely create it later.
-fn validate_recovery_root_dir_candidate(field: &str, path: &Path) -> Result<(), ManagerError> {
+fn validate_recovery_root_dir_candidate<'a>(
+    field: &str,
+    path: &'a Path,
+) -> Result<&'a Path, ManagerError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -833,7 +861,7 @@ fn validate_recovery_root_dir_candidate(field: &str, path: &Path) -> Result<(), 
                             .to_string(),
                 });
             }
-            return Ok(());
+            return Ok(path);
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -859,7 +887,7 @@ fn validate_recovery_root_dir_candidate(field: &str, path: &Path) -> Result<(), 
                             .to_string(),
                     });
                 }
-                return Ok(());
+                return Ok(anc);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 cur = anc.parent();
@@ -873,6 +901,61 @@ fn validate_recovery_root_dir_candidate(field: &str, path: &Path) -> Result<(), 
                     next_step: "Verify permissions on the recovery directory path.".to_string(),
                 });
             }
+        }
+    }
+    Err(ManagerError::PreflightRejected {
+        cause: format!(
+            "No accessible directory contains {field} `{}`.",
+            path.display()
+        ),
+        next_step: "Choose a folder on a connected drive.".to_owned(),
+    })
+}
+
+fn unavailable_default_recovery_folder(path: &Path) -> ManagerError {
+    ManagerError::PreflightRejected {
+        cause: format!(
+            "The default recovery folder `{}` is unavailable.",
+            path.display()
+        ),
+        next_step: "Reconnect its drive or choose an existing folder in Preferences.".into(),
+    }
+}
+
+fn recovery_preference_volume(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+) -> Result<MountedVolume, ManagerError> {
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        || !fs::canonicalize(path).is_ok_and(|actual| actual == path)
+    {
+        return Err(unavailable_default_recovery_folder(path));
+    }
+    probe
+        .probe(path)
+        .map_err(|_| unavailable_default_recovery_folder(path))
+}
+
+fn validate_recovery_preference_disjoint(base: &Path, synced: &Path) -> Result<(), ManagerError> {
+    validate_local_roots_disjoint(base, synced, &AncestorAwarePathResolver).map_err(|error| {
+        ManagerError::PreflightRejected {
+            cause: error.cause,
+            next_step: "Choose a default recovery folder outside all synced folders.".into(),
+        }
+    })
+}
+
+fn validate_recovery_preference_layout(
+    base: &Path,
+    mappings: &[MappingRecord],
+) -> Result<(), ManagerError> {
+    for mapping in mappings {
+        validate_recovery_preference_disjoint(base, &mapping.local_binding.resolved_path())?;
+        if let RemoteEndpoint::LocalDir(path) = RemoteEndpoint::from_db_cols(
+            &mapping.remote_endpoint_kind,
+            &mapping.remote_endpoint_value,
+        )? {
+            validate_recovery_preference_disjoint(base, &path)?;
         }
     }
     Ok(())
@@ -1173,6 +1256,7 @@ struct QueuedJob {
 struct ActiveRunControl {
     mapping_id: MappingId,
     run_id: RunId,
+    bandwidth_limit_mib_s: Option<u32>,
     stopper: Option<Arc<dyn LaunchStopper>>,
     stop_requested: bool,
     volume_lost: bool,
@@ -1182,6 +1266,7 @@ struct ActiveRunControl {
 
 const FOLDER_SIZE_CACHE_TTL: TimeDelta = TimeDelta::minutes(5);
 const FOLDER_SIZE_CACHE_CAPACITY: usize = 128;
+const MAX_PREVIOUS_RECOVERY_ROOTS: usize = 5;
 const AUXILIARY_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Handle for an asynchronous account or sizing operation. Dropping the
@@ -1284,6 +1369,8 @@ struct SharedState {
     archive_progress: Option<ArchiveStatus>,
     cancelled_init_attempts: BTreeSet<u64>,
     scheduling_paused: bool,
+    bandwidth_limit_mib_s: Option<u32>,
+    default_recovery_folder: Option<(PathBuf, String)>,
     schedules: Schedules,
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
     sizing: Option<ProcessControl>,
@@ -1438,6 +1525,8 @@ impl SyncManager {
         let (archive_originals, archive_problems) =
             recover_setup_archives(&state_dir, &store, volume_probe.as_ref())?;
         let scheduling_paused = store.scheduling_paused(&device.id)?;
+        let bandwidth_limit_mib_s = store.bandwidth_limit_mib_s(&device.id)?;
+        let default_recovery_folder = store.default_recovery_folder(&device.id)?;
         let opened_at = config.clock.now_utc();
         let schedules = restore_schedules(&store, opened_at)?;
 
@@ -1447,6 +1536,11 @@ impl SyncManager {
             active_job_mapping_id: None,
             queue_order: Vec::new(),
             scheduling_paused,
+            bandwidth_limit_mib_s,
+            active_bandwidth_limit_mib_s: None,
+            default_recovery_folder: default_recovery_folder
+                .as_ref()
+                .map(|(path, _)| path.clone()),
             mappings: Vec::new(),
             folder_sizes: Vec::new(),
             archives: Vec::new(),
@@ -1487,6 +1581,8 @@ impl SyncManager {
                 archive_progress: None,
                 cancelled_init_attempts: BTreeSet::new(),
                 scheduling_paused,
+                bandwidth_limit_mib_s,
+                default_recovery_folder,
                 schedules,
                 folder_sizes: BTreeMap::new(),
                 sizing: None,
@@ -1804,7 +1900,12 @@ impl SyncManager {
         let (local_inventory, local_names) = match local {
             Ok(listing) => (
                 listing
-                    .inventory(&collection, &exclusions)
+                    .local_rename_inventory(
+                        &collection,
+                        &exclusions,
+                        true,
+                        cache.previous_filters.as_ref(),
+                    )
                     .map_err(|error| error.cause()),
                 listing.root_names.as_slice(),
             ),
@@ -1864,7 +1965,8 @@ impl SyncManager {
 
         let mut archive_errors = Vec::new();
         let mut checked_archives = ArchiveChoices::new();
-        let archive_volume = if !has_selected_archives(archive_folders)
+        let archive_volume = if cmd.archived_originals_root.is_none()
+            && !has_selected_archives(archive_folders)
             && local_inventory
                 .as_ref()
                 .is_ok_and(|inventory| inventory.archive_candidates.is_empty())
@@ -1873,39 +1975,60 @@ impl SyncManager {
         } else {
             self.inner.volume_probe.probe(&local_path).ok()
         };
-        let archive_holding_folder = archive_volume
+        let archive_holding_folder = match archive_volume
             .as_ref()
-            .map(|volume| holding_folder(&volume.mount_path, collection_name(&collection)));
+            .map(|volume| {
+                holding_folder(
+                    &volume.mount_path,
+                    cmd.archived_originals_root.as_deref(),
+                    collection_name(&collection),
+                )
+            })
+            .transpose()
+        {
+            Ok(path) => path,
+            Err(error) => {
+                archive_errors.push(error.cause());
+                None
+            }
+        };
         let pending: Vec<_> = archive_folders
             .iter()
             .filter(|(folder, choice)| {
                 choice.origin != ArchiveChoiceOrigin::Declined
+                    && !local_inventory.as_ref().is_ok_and(|inventory| {
+                        archive_contains_rename(folder, &inventory.name_renames)
+                    })
                     && !previous_archives
                         .iter()
                         .any(|record| &record.subfolder == *folder)
             })
             .collect();
-        if !pending.is_empty() {
+        if !pending.is_empty() || cmd.archived_originals_root.is_some() {
             progress(PreflightPhase::Archives);
-            if let Some(volume) = archive_volume {
+            if let Some((volume, holding)) =
+                archive_volume.as_ref().zip(archive_holding_folder.as_ref())
+            {
                 let check = || -> Result<(), ManagerError> {
+                    validate_archive_layout(
+                        &self.inner,
+                        holding,
+                        cmd.archived_originals_root.as_deref(),
+                        volume,
+                        &candidate,
+                        &existing,
+                    )?;
+                    if pending.is_empty() {
+                        return Ok(());
+                    }
                     let root = fs::canonicalize(&local_path).map_err(|err| {
                         archive_rejected(format!("Could not inspect the archive source: {err}."))
                     })?;
-                    let holding = holding_folder(&volume.mount_path, collection_name(&collection));
-                    validate_archive_layout(
-                        &holding,
-                        &existing,
-                        &remote_endpoint,
-                        &self.inner.state_dir,
-                        self.inner.finder_writer.dir(),
-                    )?;
                     for (folder, choice) in pending {
                         check_preview_cancellation(cancellation)?;
                         let checked = check_archive_selection(
                             &root,
-                            &volume.mount_path,
-                            &collection,
+                            holding,
                             folder,
                             &exclusions,
                             remote_names,
@@ -1940,7 +2063,7 @@ impl SyncManager {
                 if let Err(err) = check() {
                     archive_errors.push(err.cause());
                 }
-            } else {
+            } else if archive_errors.is_empty() {
                 archive_errors
                     .push("Could not verify the volume for the archived originals.".into());
             }
@@ -2009,16 +2132,22 @@ impl SyncManager {
             )?,
             local_recovery_root: mapping.local_recovery_root,
             cloud_recovery_path: mapping.cloud_recovery_path,
+            archived_originals_root: None,
             extra_exclusions,
             max_delete_percent: mapping.max_delete_percent,
             schedule_interval: Duration::from_secs(mapping.schedule_interval_secs),
         };
-        let preflight = self.preflight_mapping_preview_controlled(
+        let mut cache = WizardInventoryCache {
+            previous_filters: old.is_subset(&new).then(|| old.clone()),
+            ..WizardInventoryCache::default()
+        };
+        let preflight = self.preflight_mapping_preview_cached(
             &cmd,
             Some(mapping_id),
             &ArchiveChoices::new(),
             cancellation,
             progress,
+            &mut cache,
         )?;
         let mut preview = FilterChangePreview {
             mapping_id: mapping_id.clone(),
@@ -2200,6 +2329,10 @@ impl SyncManager {
             ManagerCommand::SyncReadyMappings => self.handle_sync_ready_mappings(),
             ManagerCommand::Pause { mapping_id } => self.handle_pause(mapping_id),
             ManagerCommand::Resume { mapping_id } => self.handle_resume(mapping_id),
+            ManagerCommand::SetBandwidthLimit(limit) => self.handle_set_bandwidth_limit(limit),
+            ManagerCommand::SetDefaultRecoveryFolder(path) => {
+                self.handle_set_default_recovery_folder(path)
+            }
             ManagerCommand::SetSchedulingPaused { paused } => {
                 self.handle_set_scheduling_paused(paused)
             }
@@ -2222,6 +2355,9 @@ impl SyncManager {
                 mapping_id,
                 interval_secs,
             } => self.handle_set_schedule_interval(mapping_id, interval_secs),
+            ManagerCommand::ChangeLocalRecoveryRoot { mapping_id, path } => {
+                self.handle_change_local_recovery_root(mapping_id, &path)
+            }
             ManagerCommand::RemoveAccount { account_id } => self.handle_remove_account(account_id),
         }
     }
@@ -2230,11 +2366,27 @@ impl SyncManager {
         self.execute(ManagerCommand::AddMapping(Box::new(cmd)))
     }
 
+    /// Chooses where the next run will store local recovery copies. Earlier runs keep their paths.
+    pub fn change_local_recovery_root(
+        &self,
+        mapping_id: &MappingId,
+        path: &Path,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        self.execute(ManagerCommand::ChangeLocalRecoveryRoot {
+            mapping_id: mapping_id.clone(),
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn detect_recovery_volume(&self, path: &Path) -> Result<MountedVolume, ManagerError> {
+        detect_recovery_volume_with(self.inner.volume_probe.as_ref(), path)
+    }
+
     /// Persists archive selections made on the wizard's Review step. Archive
     /// preparation starts only when the mapping's first sync is started.
     pub fn add_mapping_with_archives(
         &self,
-        cmd: AddMappingCommand,
+        mut cmd: AddMappingCommand,
         archive_folders: ArchiveChoices,
     ) -> Result<CommandAcceptance, ManagerError> {
         let archive_folders = if has_selected_archives(&archive_folders) {
@@ -2247,13 +2399,16 @@ impl SyncManager {
         } else {
             ArchiveChoices::new()
         };
+        if archive_folders.is_empty() {
+            cmd.archived_originals_root = None;
+        }
         self.handle_add_mapping(cmd, false, archive_folders)
     }
 
     /// Reuse the wizard's fresh Start inventory when checking the exact archive selection.
     pub fn prepare_first_sync_mapping(
         &self,
-        cmd: AddMappingCommand,
+        mut cmd: AddMappingCommand,
         archives: ArchiveChoices,
         cancellation: &ProcessControl,
         cache: &mut WizardInventoryCache,
@@ -2271,6 +2426,9 @@ impl SyncManager {
         } else {
             ArchiveChoices::new()
         };
+        if archives.is_empty() {
+            cmd.archived_originals_root = None;
+        }
         let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self.mapping_drive(&cmd, &control)?;
         self.prepare_mapping(cmd, drive.as_ref())
@@ -2360,6 +2518,68 @@ impl SyncManager {
         self.execute(ManagerCommand::Resume {
             mapping_id: mapping_id.into(),
         })
+    }
+
+    /// Saves the device-wide cap for transfers that have yet to start.
+    pub fn set_bandwidth_limit(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        self.execute(ManagerCommand::SetBandwidthLimit(limit))
+    }
+
+    pub fn set_default_recovery_folder(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        self.execute(ManagerCommand::SetDefaultRecoveryFolder(path))
+    }
+
+    /// Returns a unique child of the saved recovery folder for a new mapping.
+    /// If there is no preference, the caller uses the regular wizard default.
+    pub fn suggest_local_recovery_folder(
+        &self,
+        local: &Path,
+    ) -> Result<Option<PathBuf>, ManagerError> {
+        let guard = self.inner.state.lock().unwrap();
+        let Some((base, volume_id)) = &guard.default_recovery_folder else {
+            return Ok(None);
+        };
+        let volume = recovery_preference_volume(self.inner.volume_probe.as_ref(), base)?;
+        if &volume.identity.stable_id != volume_id {
+            return Err(unavailable_default_recovery_folder(base));
+        }
+        let mappings = guard.store.list_mappings()?;
+        validate_recovery_preference_layout(base, &mappings)?;
+        validate_recovery_preference_disjoint(base, local)?;
+        let name = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ManagerError::PreflightRejected {
+                cause: "The local folder needs a name for its recovery folder.".into(),
+                next_step: "Choose a local folder inside a mounted drive.".into(),
+            })?;
+        let used = mappings
+            .iter()
+            .map(|mapping| {
+                resolve_absolute_path("local recovery folder", &mapping.local_recovery_root)
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let mut candidate = base.join(name);
+        let mut suffix = 2;
+        loop {
+            validate_recovery_root_dir_candidate("Suggested recovery folder", &candidate)?;
+            let resolved =
+                reject_symlinks_under_root("suggested recovery folder", base, &candidate)?;
+            if !used.contains(&resolve_absolute_path(
+                "suggested recovery folder",
+                &resolved,
+            )?) {
+                return Ok(Some(resolved));
+            }
+            candidate = base.join(format!("{name} ({suffix})"));
+            suffix += 1;
+        }
     }
 
     pub fn set_scheduling_paused(&self, paused: bool) -> Result<CommandAcceptance, ManagerError> {
@@ -2465,6 +2685,23 @@ impl SyncManager {
 
     pub fn snapshot(&self) -> Arc<StatusSnapshot> {
         Arc::clone(&self.inner.state.lock().unwrap().latest_snapshot)
+    }
+
+    /// Refreshes Finder availability for completed originals without replaying the journal.
+    pub fn refresh_archived_originals(&self, mapping_id: &MappingId) -> Result<(), ManagerError> {
+        let mut guard = self.inner.state.lock().unwrap();
+        let Some(previous) = guard.archive_originals.get(mapping_id) else {
+            return Ok(());
+        };
+        let journal = ArchiveJournal::new(&self.inner.state_dir, mapping_id);
+        let originals = journal.originals()?;
+        if originals != *previous {
+            guard
+                .archive_originals
+                .insert(mapping_id.clone(), originals);
+            publish_snapshot(&self.inner, &mut guard, false)?;
+        }
+        Ok(())
     }
 
     pub fn recent_events(&self) -> Vec<ManagerEvent> {
@@ -2727,6 +2964,14 @@ impl SyncManager {
             .list_runs_for_mapping(mapping_id)
     }
 
+    /// Local name changes and per-item failures recorded for this mapping, newest first.
+    pub fn name_rename_history(
+        &self,
+        mapping_id: &MappingId,
+    ) -> Result<Vec<NameRenameBatch>, ManagerError> {
+        name_transaction::history(&self.inner.state_dir, mapping_id)
+    }
+
     pub fn list_recent_runs(
         &self,
         mapping_id: &MappingId,
@@ -2899,18 +3144,27 @@ impl SyncManager {
             RecoveryCopySide::Local => run.backup_dir1.clone(),
             RecoveryCopySide::Remote => PathBuf::from(&run.backup_dir2),
         };
-        // Refuse symlinked mapping recovery root and any symlinked component down to backup_root
-        // BEFORE canonicalizing (HIGH #10).
+        // Check the root recorded in this run's local path, even after a location change.
         if let Some(m) = owning_mapping {
             let rec_root = match side {
-                RecoveryCopySide::Local => Some(m.local_recovery_root.clone()),
+                RecoveryCopySide::Local => {
+                    let mapping_dir = run.backup_dir1.parent().filter(|path| {
+                        path.file_name().and_then(|name| name.to_str())
+                            == Some(run.mapping_id.as_str())
+                    });
+                    Some(
+                        mapping_dir
+                            .and_then(Path::parent)
+                            .unwrap_or(&m.local_recovery_root),
+                    )
+                }
                 RecoveryCopySide::Remote => {
-                    let p = PathBuf::from(&m.cloud_recovery_path);
+                    let p = Path::new(&m.cloud_recovery_path);
                     p.is_absolute().then_some(p)
                 }
             };
             if let Some(root) = rec_root {
-                reject_symlinks_under_root("recovery_root", &root, &backup_root)?;
+                reject_symlinks_under_root("recovery_root", root, &backup_root)?;
             }
         }
         let backup_meta = fs::symlink_metadata(&backup_root).map_err(|err| ManagerError::Io {
@@ -3424,6 +3678,18 @@ impl SyncManager {
         } = prepared;
         let mut guard = self.inner.state.lock().unwrap();
         let existing_same = guard.store.get_mapping(&cmd.id)?;
+        if guard.preflight_mapping.as_ref() == Some(&cmd.id)
+            || guard
+                .active_init_attempt
+                .as_ref()
+                .is_some_and(|(id, _)| id == &cmd.id)
+        {
+            return Err(ManagerError::InvalidState {
+                mapping_id: cmd.id,
+                cause: "First sync setup is already running.".to_owned(),
+                next_step: "Wait for setup to finish before editing the mapping.".to_owned(),
+            });
+        }
         if guard
             .archive_progress
             .as_ref()
@@ -3432,6 +3698,16 @@ impl SyncManager {
             return Err(archive_rejected(
                 "Wait for the archive job to finish before editing setup.",
             ));
+        }
+        if let Some(existing) = &existing_same
+            && existing.local_binding != cmd.local_binding
+            && name_transaction::has_pending(&self.inner.state_dir, &cmd.id)?
+        {
+            return Err(ManagerError::PreflightRejected {
+                cause: "A name change is still being recovered for this mapping.".to_owned(),
+                next_step: "Finish a sync with the current Mac folder before changing it."
+                    .to_owned(),
+            });
         }
         if let Some(existing) = &existing_same
             && (has_selected_archives(&existing.archive_folders)
@@ -3522,6 +3798,22 @@ impl SyncManager {
             &self.inner.state_dir,
             self.inner.finder_writer.dir(),
         )?;
+        if let Some(chosen) = cmd.archived_originals_root.as_deref() {
+            let volume = volume.check(&cmd.id, &cmd.local_binding)?;
+            let holding = holding_folder(
+                &volume.mount_path,
+                Some(chosen),
+                collection_name(&cmd.collection),
+            )?;
+            validate_archive_layout(
+                &self.inner,
+                &holding,
+                Some(chosen),
+                volume,
+                &candidate,
+                &existing,
+            )?;
+        }
 
         validate_mapping_collections(
             &existing,
@@ -3551,6 +3843,7 @@ impl SyncManager {
             remote_endpoint_kind: remote_kind,
             remote_endpoint_value: remote_value,
             local_recovery_root: cmd.local_recovery_root,
+            previous_local_recovery_roots: Vec::new(),
             cloud_recovery_path: cmd.cloud_recovery_path,
             schedule_interval_secs: cmd.schedule_interval.as_secs(),
             scheduling_enabled: false,
@@ -3558,6 +3851,7 @@ impl SyncManager {
             active_generation_id: None,
             exclusions: configured_exclusions(effective_exclusions, &archive_folders),
             archive_folders,
+            archived_originals_root: cmd.archived_originals_root,
             max_delete_percent: max_delete_percent.value(),
             last_run_id: None,
             last_run_outcome: None,
@@ -4225,6 +4519,70 @@ impl SyncManager {
         })
     }
 
+    fn handle_set_bandwidth_limit(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        if let Some(value) = limit
+            && !(1..=MAX_BANDWIDTH_LIMIT_MIB_S).contains(&value)
+        {
+            return Err(ManagerError::PreflightRejected {
+                cause: format!("Enter a whole number from 1 to {MAX_BANDWIDTH_LIMIT_MIB_S} MiB/s."),
+                next_step: "Choose No limit to remove the cap.".into(),
+            });
+        }
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.store.set_bandwidth_limit(&guard.device.id, limit)?;
+        guard.bandwidth_limit_mib_s = limit;
+        Ok(CommandAcceptance {
+            outcome: CommandOutcome::BandwidthLimitUpdated,
+            snapshot: publish_updated_snapshot(&self.inner, &mut guard)?,
+        })
+    }
+
+    fn handle_set_default_recovery_folder(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        let mut guard = self.inner.state.lock().unwrap();
+        let folder = path
+            .map(|path| {
+                if !path.is_absolute() {
+                    return Err(ManagerError::PreflightRejected {
+                        cause: "The default recovery folder must be an absolute path.".into(),
+                        next_step: "Choose an existing folder in Preferences.".into(),
+                    });
+                }
+                validate_recovery_root_dir_candidate("Default recovery folder", &path)?;
+                let canonical = fs::canonicalize(&path)
+                    .map_err(|_| unavailable_default_recovery_folder(&path))?;
+                let volume =
+                    recovery_preference_volume(self.inner.volume_probe.as_ref(), &canonical)?;
+                validate_recovery_preference_layout(&canonical, &guard.store.list_mappings()?)?;
+                Ok((canonical, volume.identity.stable_id))
+            })
+            .transpose()?;
+        let stored = folder
+            .as_ref()
+            .map(|(path, volume_id)| {
+                path.to_str()
+                    .map(|path| (path, volume_id.as_str()))
+                    .ok_or_else(|| ManagerError::PreflightRejected {
+                        cause: "The default recovery folder has an unsupported folder name.".into(),
+                        next_step: "Choose a different folder in Preferences.".into(),
+                    })
+            })
+            .transpose()?;
+        guard
+            .store
+            .set_default_recovery_folder(&guard.device.id, stored)?;
+        guard.default_recovery_folder = folder;
+        Ok(CommandAcceptance {
+            outcome: CommandOutcome::DefaultRecoveryFolderUpdated,
+            snapshot: publish_updated_snapshot(&self.inner, &mut guard)?,
+        })
+    }
+
     fn handle_set_scheduling_paused(
         &self,
         paused: bool,
@@ -4465,10 +4823,15 @@ impl SyncManager {
         if matches!(
             mapping.state.execution,
             Execution::Running | Execution::Stopping
-        ) || guard
-            .active_run
-            .as_ref()
-            .is_some_and(|a| a.mapping_id == mapping.id)
+        ) || guard.preflight_mapping.as_ref() == Some(&mapping.id)
+            || guard
+                .active_init_attempt
+                .as_ref()
+                .is_some_and(|(id, _)| id == &mapping.id)
+            || guard
+                .active_run
+                .as_ref()
+                .is_some_and(|a| a.mapping_id == mapping.id)
             || guard
                 .archive_progress
                 .as_ref()
@@ -4530,6 +4893,12 @@ impl SyncManager {
                 "An unfinished archive needs recovery. Restart FolderSync before removing this mapping.",
             ));
         }
+        if name_transaction::has_pending(&self.inner.state_dir, &mapping.id)? {
+            return Err(ManagerError::PreflightRejected {
+                cause: "A name change is still being recovered for this mapping.".to_owned(),
+                next_step: "Finish a sync with this mapping before removing it.".to_owned(),
+            });
+        }
         guard.job_queue.retain(|j| j.mapping_id != mapping.id);
         guard.storage_blocked_mappings.remove(&mapping.id);
         // Deletes only DB records; local folder, cloud folder, and recovery copies stay untouched (§7).
@@ -4580,6 +4949,147 @@ impl SyncManager {
             },
             snapshot,
         })
+    }
+
+    fn handle_change_local_recovery_root(
+        &self,
+        mapping_id: MappingId,
+        path: &Path,
+    ) -> Result<CommandAcceptance, ManagerError> {
+        let mut guard = self.inner.state.lock().unwrap();
+        let mut mapping = lookup_mapping(&guard.store, &mapping_id)?;
+        let open_cases = guard.store.list_open_recovery_cases(&mapping_id)?;
+        if let Some(cause) = recovery_change_blocker(&guard, &mapping, !open_cases.is_empty()) {
+            return Err(ManagerError::InvalidState {
+                mapping_id,
+                cause: cause.to_owned(),
+                next_step:
+                    "Try changing the recovery folder again when the mapping is ready for changes."
+                        .to_owned(),
+            });
+        }
+
+        if path.as_os_str().is_empty() {
+            return Err(ManagerError::PreflightRejected {
+                cause: "The local recovery folder path is empty.".to_owned(),
+                next_step: "Choose a folder on a connected drive.".to_owned(),
+            });
+        }
+        let path = std::path::absolute(path).map_err(|err| ManagerError::PreflightRejected {
+            cause: format!("Could not resolve the selected recovery folder. {err}"),
+            next_step: "Choose a folder on a connected drive.".to_owned(),
+        })?;
+        validate_recovery_root_dir_candidate("local recovery folder", &path)?;
+        let selected_volume = self.detect_recovery_volume(&path)?;
+        let recovery_root = resolve_absolute_path("local recovery folder", &path)?;
+        if recovery_root.to_str().is_none() {
+            return Err(ManagerError::PreflightRejected {
+                cause: "The recovery folder path must be valid UTF-8.".to_owned(),
+                next_step: "Choose a recovery folder with a different path.".to_owned(),
+            });
+        }
+        let outcome = CommandOutcome::RecoveryLocationChanged { mapping_id };
+        let mut mappings = guard.store.list_mappings()?;
+        for other in &mappings {
+            let remote_recovery = Path::new(&other.cloud_recovery_path);
+            let own_mapping = other.id == mapping.id;
+            let all_roots = std::iter::once(&other.local_recovery_root)
+                .chain(&other.previous_local_recovery_roots)
+                .map(|path| (path.as_path(), own_mapping))
+                .chain(
+                    remote_recovery
+                        .is_absolute()
+                        .then_some((remote_recovery, false)),
+                )
+                .chain(
+                    other
+                        .archived_originals_root
+                        .as_deref()
+                        .filter(|_| other.active_generation_id.is_none())
+                        .map(|path| (path, false)),
+                )
+                .chain(
+                    guard
+                        .archive_originals
+                        .get(&other.id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|original| {
+                            fs::symlink_metadata(&original.path).is_ok_and(|meta| meta.is_dir())
+                        })
+                        .filter_map(|original| original.path.parent())
+                        .map(|path| (path, false)),
+                );
+            for (existing, can_reselect) in all_roots {
+                if paths_overlap(&recovery_root, existing)
+                    && !(can_reselect && recovery_root == existing)
+                {
+                    return Err(ManagerError::PreflightRejected {
+                        cause: format!(
+                            "Local recovery folder `{}` overlaps recovery folder `{}`.",
+                            recovery_root.display(),
+                            existing.display()
+                        ),
+                        next_step: "Choose a separate recovery folder.".to_owned(),
+                    });
+                }
+            }
+        }
+        mappings.retain(|other| other.id != mapping.id);
+        let candidate = LayoutCandidate {
+            mapping_id: &mapping.id,
+            local_binding: &mapping.local_binding,
+            remote_endpoint: RemoteEndpoint::from_db_cols(
+                &mapping.remote_endpoint_kind,
+                &mapping.remote_endpoint_value,
+            )?,
+            local_recovery_root: recovery_root.clone(),
+            cloud_recovery_path: &mapping.cloud_recovery_path,
+        };
+        validate_complete_layout(
+            &mappings,
+            Some(&candidate),
+            &self.inner.state_dir,
+            self.inner.finder_writer.dir(),
+        )?;
+        let finder_dir =
+            resolve_absolute_path("Finder status directory", self.inner.finder_writer.dir())?;
+        if paths_overlap(&recovery_root, &finder_dir) {
+            return Err(ManagerError::PreflightRejected {
+                cause: "The recovery folder overlaps FolderSync's Finder status directory."
+                    .to_owned(),
+                next_step: "Choose a separate recovery folder.".to_owned(),
+            });
+        }
+
+        ensure_local_recovery_root(
+            self.inner.volume_probe.as_ref(),
+            &recovery_root,
+            Some(&selected_volume),
+        )?;
+        if recovery_root == mapping.local_recovery_root {
+            let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
+            return Ok(CommandAcceptance { outcome, snapshot });
+        }
+
+        let old_root = std::mem::replace(&mut mapping.local_recovery_root, recovery_root);
+        mapping.previous_local_recovery_roots.insert(0, old_root);
+        mapping.previous_local_recovery_roots.retain(|path| {
+            // An unavailable drive may still contain earlier recovery copies.
+            let known_empty = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+                && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+                && self.detect_recovery_volume(path).is_ok();
+            path != &mapping.local_recovery_root && !known_empty
+        });
+        mapping
+            .previous_local_recovery_roots
+            .truncate(MAX_PREVIOUS_RECOVERY_ROOTS);
+        mapping.updated_at = self.inner.clock.now_rfc3339();
+        // The existing generation describes the bisync baseline (endpoints and filters).
+        // Each new run reads the updated setting and freezes its own backup paths.
+        guard.store.update_local_recovery_root(&mapping)?;
+        let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
+        Ok(CommandAcceptance { outcome, snapshot })
     }
 
     fn handle_remove_account(
@@ -5767,20 +6277,51 @@ fn verify_recovery_root(probe: &dyn VolumeProbe, path: &Path) -> Result<(), Mana
         cause: format!("Recovery destination is unavailable. {}", err.cause()),
         next_step: err.next_step(),
     })?;
-    let space = probe
-        .probe(path)
-        .map_err(|err| ManagerError::PreflightRejected {
-            cause: format!(
-                "Can’t check recovery destination `{}`: {err}",
-                path.display()
-            ),
-            next_step: "Confirm that the recovery disk is connected and accessible.".to_owned(),
-        })?
-        .space;
+    let space = detect_directory_volume_with(probe, path, "recovery destination")?.space;
     require_free_space(
         &format!("the recovery destination at `{}`", path.display()),
         space.free_bytes,
     )
+}
+
+fn ensure_local_recovery_root(
+    probe: &dyn VolumeProbe,
+    path: &Path,
+    selected_volume: Option<&MountedVolume>,
+) -> Result<(), ManagerError> {
+    let changed_volume = || ManagerError::PreflightRejected {
+        cause: "The recovery drive changed while FolderSync checked it.".to_owned(),
+        next_step: "Reconnect the recovery drive and try again.".to_owned(),
+    };
+    let existing = validate_recovery_root_dir_candidate("local recovery folder", path)?;
+    writable_directory_space(existing)?;
+    let volume = detect_recovery_volume_with(probe, path)?;
+    if selected_volume.is_some_and(|selected| selected.identity != volume.identity) {
+        return Err(changed_volume());
+    }
+    require_free_space(&volume.display_name, volume.space.free_bytes)?;
+    if existing == path {
+        return Ok(());
+    }
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|err| ManagerError::Io {
+            cause: format!(
+                "Could not create local recovery folder `{}`: {err}.",
+                path.display()
+            ),
+            next_step: "Choose a folder under a writable directory on a connected drive."
+                .to_owned(),
+        })?;
+    writable_directory_space(path)?;
+    let confirmed = detect_recovery_volume_with(probe, path)?;
+    if confirmed.identity != volume.identity {
+        return Err(changed_volume());
+    }
+    require_free_space(&confirmed.display_name, confirmed.space.free_bytes)
 }
 
 fn require_free_space(label: &str, free_bytes: u64) -> Result<(), ManagerError> {
@@ -6046,6 +6587,29 @@ fn reconcile_startup_state(
     let mut reconciled_mappings = BTreeSet::new();
 
     for mut run in unfinished {
+        if run.child_pid.is_none() && run.last_verified_phase == NAME_CHECK_PHASE {
+            // This phase is durable and must be left before attempting a spawn.
+            // The next eligible sync can safely reconcile the local name journal.
+            let detail = "FolderSync stopped while checking Mac filenames, before starting sync.";
+            run.status = "interrupted".to_owned();
+            run.finished_at = Some(now.clone());
+            run.outcome_kind = Some("canceled_before_spawn".to_owned());
+            run.outcome_detail = Some(detail.to_owned());
+            run.last_verified_phase = "aborted_pre_spawn".to_owned();
+            let mut mapping = store.get_mapping(&run.mapping_id)?;
+            if let Some(mapping) = &mut mapping {
+                mapping.state.execution = Execution::Idle;
+                mapping.last_run_id = Some(run.id.clone());
+                mapping.last_run_outcome = Some(RunOutcome::Interrupted);
+                mapping.last_run_completed_at = Some(now.clone());
+                mapping.last_run_summary_text = Some(detail.to_owned());
+                mapping.updated_at = now.clone();
+                reconciled_mappings.insert(mapping.id.clone());
+            }
+            write_run_outcome_json(state_dir, &run);
+            store.commit_run_terminal(&run, mapping.as_ref(), None)?;
+            continue;
+        }
         let (_, has_lock) = inspect_workdir_readonly(&run.workdir_path);
         let lock_note = if has_lock {
             " A bisync lock file (.lck) is present in the work directory."
@@ -6313,16 +6877,65 @@ fn recover_setup_archives(
     Ok((originals, problems))
 }
 
+fn resolve_archive_layout_path(path: &Path) -> Result<PathBuf, ManagerError> {
+    let resolved = resolve_absolute_path("archive layout", path)?;
+    // realpath can preserve both spellings of a macOS Data-volume firmlink.
+    // Fold the physical spelling only when its top-level directory is aliased.
+    #[cfg(target_os = "macos")]
+    if let Ok(relative) = resolved.strip_prefix("/System/Volumes/Data") {
+        if let Some(first) = relative.components().next() {
+            use std::os::unix::fs::MetadataExt;
+
+            let logical = Path::new("/").join(first);
+            let physical = Path::new("/System/Volumes/Data").join(first);
+            if let (Ok(logical), Ok(physical)) = (fs::metadata(logical), fs::metadata(physical))
+                && logical.dev() == physical.dev()
+                && logical.ino() == physical.ino()
+            {
+                return Ok(Path::new("/").join(relative));
+            }
+        } else {
+            return Ok(PathBuf::from("/"));
+        }
+    }
+    Ok(resolved)
+}
+
 fn validate_archive_layout(
+    inner: &ManagerInner,
     holding: &Path,
+    chosen: Option<&Path>,
+    volume: &MountedVolume,
+    candidate: &LayoutCandidate<'_>,
     mappings: &[MappingRecord],
-    remote: &RemoteEndpoint,
-    state_dir: &Path,
-    finder_dir: &Path,
 ) -> Result<(), ManagerError> {
-    let holding = resolve_absolute_path("archived originals", holding)?;
+    if let Some(chosen) = chosen {
+        if !chosen.is_absolute() || chosen.to_str().is_none() {
+            return Err(archive_rejected(
+                "Choose an ordinary archived-originals folder.",
+            ));
+        }
+        let chosen = reject_symlinks_under_root("archived originals", Path::new("/"), chosen)
+            .map_err(|_| {
+                archive_rejected(
+                    "Choose an accessible folder for archived originals with no symbolic links in its path.",
+                )
+            })?;
+        let actual = detect_directory_volume_with(
+            inner.volume_probe.as_ref(),
+            &chosen,
+            "archived originals folder",
+        )?;
+        if actual.identity != volume.identity {
+            return Err(archive_rejected(format!(
+                "Choose a folder on {} — originals are moved there instantly, without copying.",
+                volume.display_name
+            )));
+        }
+    }
+    let holding = resolve_archive_layout_path(chosen.unwrap_or(holding))?;
     let check = |path: &Path| -> Result<(), ManagerError> {
-        let path = resolve_absolute_path("archive layout", path)?;
+        let path = resolve_archive_layout_path(path)?;
         if paths_overlap(&holding, &path) {
             return Err(archive_rejected(format!(
                 "The archived-originals folder `{}` overlaps `{}`.",
@@ -6332,15 +6945,26 @@ fn validate_archive_layout(
         }
         Ok(())
     };
-    check(state_dir)?;
-    check(finder_dir)?;
-    if let RemoteEndpoint::LocalDir(path) = remote {
+    check(&inner.state_dir)?;
+    check(inner.finder_writer.dir())?;
+    check(&candidate.local_binding.resolved_path())?;
+    check(&candidate.local_recovery_root)?;
+    if let RemoteEndpoint::LocalDir(path) = &candidate.remote_endpoint {
         check(path)?;
+        check(Path::new(candidate.cloud_recovery_path))?;
     }
     for mapping in mappings {
+        if &mapping.id == candidate.mapping_id {
+            continue;
+        }
         check(&mapping.local_binding.resolved_path())?;
+        check(&mapping.local_recovery_root)?;
+        for earlier_root in &mapping.previous_local_recovery_roots {
+            check(earlier_root)?;
+        }
         if mapping.remote_endpoint_kind == "local_dir" {
             check(Path::new(&mapping.remote_endpoint_value))?;
+            check(Path::new(&mapping.cloud_recovery_path))?;
         }
     }
     Ok(())
@@ -6361,7 +6985,6 @@ fn prepare_confirmed_archives(
     let journal = setup_archive_journal(&inner.state_dir, mapping);
     let volume = observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding);
     let volume = volume.check(&mapping.id, &mapping.local_binding)?;
-    journal.recover(root)?;
     let originals = journal.originals()?;
     let pending: Vec<_> = mapping
         .archive_folders
@@ -6379,18 +7002,26 @@ fn prepare_confirmed_archives(
         return Ok(());
     }
 
-    let holding_root = holding_folder(&volume.mount_path, collection_name(&mapping.collection));
-    let other_mappings: Vec<_> = all_mappings
-        .iter()
-        .filter(|other| other.id != mapping.id)
-        .cloned()
-        .collect();
+    let chosen = mapping.archived_originals_root.as_deref();
+    let holding_root = holding_folder(
+        &volume.mount_path,
+        chosen,
+        collection_name(&mapping.collection),
+    )?;
+    let candidate = LayoutCandidate {
+        mapping_id: &mapping.id,
+        local_binding: &mapping.local_binding,
+        remote_endpoint: remote.clone(),
+        local_recovery_root: mapping.local_recovery_root.clone(),
+        cloud_recovery_path: &mapping.cloud_recovery_path,
+    };
     validate_archive_layout(
+        inner,
         &holding_root,
-        &other_mappings,
-        remote,
-        &inner.state_dir,
-        inner.finder_writer.dir(),
+        chosen,
+        volume,
+        &candidate,
+        all_mappings,
     )?;
     let plans = {
         let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
@@ -6411,22 +7042,19 @@ fn prepare_confirmed_archives(
         let plans = pending
             .iter()
             .map(|folder| {
-                check_archive_selection(
-                    root,
-                    &volume.mount_path,
-                    &mapping.collection,
-                    folder,
-                    exclusions,
-                    &names,
-                    None,
-                )
-                .map(|holding| (*folder, holding))
+                check_archive_selection(root, &holding_root, folder, exclusions, &names, None)
+                    .map(|holding| (*folder, holding))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
         // Verify the same first-sync preconditions required by the ordinary
         // onboarding path before making any local archive changes.
-        let local = inspect_local_endpoint(root, &mapping.collection, exclusions)?;
+        let local = checked_local_inventory(inspect_mapping_local_inventory(
+            root,
+            &mapping.collection,
+            exclusions,
+            false,
+        )?)?;
         let destination = match remote {
             RemoteEndpoint::LocalDir(remote_root) => {
                 inspect_local_endpoint(remote_root, &mapping.collection, exclusions)?
@@ -6660,6 +7288,44 @@ fn resume_generation(
     Ok(generation)
 }
 
+fn recovery_change_blocker(
+    guard: &SharedState,
+    mapping: &MappingRecord,
+    has_open_recovery: bool,
+) -> Option<&'static str> {
+    if guard.shutdown {
+        return Some("FolderSync is closing.");
+    }
+    if has_open_recovery || mapping.state.readiness() == Readiness::RecoveryRequired {
+        return Some("Resolve the recovery hold before changing the recovery folder.");
+    }
+    if mapping.state.execution != Execution::Idle
+        || guard.filter_change_running(&mapping.id)
+        || guard.preflight_mapping.as_ref() == Some(&mapping.id)
+        || guard
+            .active_init_attempt
+            .as_ref()
+            .is_some_and(|(id, _)| *id == mapping.id)
+        || guard
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.mapping_id == mapping.id)
+        || guard
+            .job_queue
+            .iter()
+            .any(|job| job.mapping_id == mapping.id)
+    {
+        return Some("Wait for the current sync to finish.");
+    }
+    if mapping.active_generation_id.is_none() {
+        return Some("Finish first sync before changing the recovery folder.");
+    }
+    if guard.storage_blocked_mappings.contains(&mapping.id) {
+        return Some("Restart FolderSync after resolving the state storage problem.");
+    }
+    None
+}
+
 fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapshot, ManagerError> {
     let store = &guard.store;
     let scheduling_paused = guard.scheduling_paused;
@@ -6849,6 +7515,18 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
         let next_poll_at = schedule
             .filter(|_| retry_at.is_none())
             .map(|schedule| schedule.next_poll(m.schedule_interval_secs));
+        let recovery_change_blocker =
+            recovery_change_blocker(guard, &m, !open_cases.is_empty()).map(str::to_owned);
+        let previous_local_recovery_roots = m
+            .previous_local_recovery_roots
+            .into_iter()
+            .filter(|path| {
+                fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+                    && fs::canonicalize(path).is_ok_and(|canonical| canonical == *path)
+                    && fs::read_dir(path)
+                        .is_ok_and(|mut entries| entries.any(|entry| entry.is_ok()))
+            })
+            .collect();
 
         views.push(MappingStatusSnapshot {
             filter_migration_held: open_cases
@@ -6899,7 +7577,10 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             available_actions: actions,
             status_text: text,
             local_recovery_root: m.local_recovery_root,
+            previous_local_recovery_roots,
+            recovery_change_blocker,
             cloud_recovery_path: m.cloud_recovery_path,
+            archived_originals_root: m.archived_originals_root,
         });
     }
 
@@ -6928,6 +7609,15 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .map(|job| job.mapping_id.clone())
             .collect(),
         scheduling_paused,
+        bandwidth_limit_mib_s: guard.bandwidth_limit_mib_s,
+        active_bandwidth_limit_mib_s: guard
+            .active_run
+            .as_ref()
+            .and_then(|run| run.bandwidth_limit_mib_s),
+        default_recovery_folder: guard
+            .default_recovery_folder
+            .as_ref()
+            .map(|(path, _)| path.clone()),
         mappings: views,
         folder_sizes: guard.folder_sizes.values().cloned().collect(),
         archives,
@@ -7118,6 +7808,99 @@ struct InitPreflightOutput {
     gen_record: GenerationRecord,
 }
 
+fn record_local_name_renames(
+    inner: &ManagerInner,
+    mapping_id: &MappingId,
+    root: &Path,
+    exclusions: &BTreeSet<String>,
+    proposed: Option<&BTreeSet<String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<NameRenameBatch>, ManagerError> {
+    let batch = name_transaction::apply_with_filters(
+        root,
+        &inner.state_dir,
+        mapping_id,
+        exclusions,
+        proposed,
+        cancelled,
+    )?;
+    if batch.is_some() {
+        inner
+            .event_bus
+            .publish_event(ManagerEvent::NameRenamesRecorded {
+                mapping_id: mapping_id.clone(),
+            });
+    }
+    Ok(batch)
+}
+
+fn check_name_rename_failures(batch: Option<NameRenameBatch>) -> Result<(), ManagerError> {
+    if let Some(failure) = batch.as_ref().and_then(|batch| batch.failures.first()) {
+        return Err(ManagerError::PreflightRejected {
+            cause: failure.clone(),
+            next_step: "Review the name changes in mapping details and try again.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn skip_changed_archive_choices(
+    inner: &ManagerInner,
+    mapping: &mut MappingRecord,
+    renames: &[NameRename],
+) -> Result<(), ManagerError> {
+    if !mapping
+        .archive_folders
+        .keys()
+        .any(|folder| archive_contains_rename(folder, renames))
+    {
+        return Ok(());
+    }
+    let guard = inner.state.lock().unwrap();
+    let mut current = lookup_mapping(&guard.store, &mapping.id)?;
+    let originals = guard.archive_originals.get(&mapping.id);
+    current.archive_folders.retain(|folder, _| {
+        !archive_contains_rename(folder, renames)
+            || originals
+                .is_some_and(|originals| originals.iter().any(|item| &item.subfolder == folder))
+    });
+    if !has_selected_archives(&current.archive_folders) {
+        current.archived_originals_root = None;
+    }
+    guard.store.update_mapping_draft(&current)?;
+    mapping.archive_folders = current.archive_folders;
+    mapping.archived_originals_root = current.archived_originals_root;
+    Ok(())
+}
+
+fn preflight_drive_inventory(
+    drive: &LockedDrive<'_>,
+    collection: &CloudCollection,
+    exclusions: &BTreeSet<String>,
+) -> Result<(EndpointInventory, Option<Vec<u8>>), ManagerError> {
+    let (remote, marker) = inspect_drive_endpoint(drive, collection, exclusions)?;
+    if let Some(cause) = remote.name_findings.first() {
+        return Err(ManagerError::PreflightRejected {
+            cause: cause.clone(),
+            next_step: remote
+                .first_name_finding_next_step
+                .filter(|step| step != DRIVE_RENAME_NEXT_STEP)
+                .unwrap_or_default(),
+        });
+    }
+    Ok((
+        EndpointInventory {
+            root: remote.root,
+            classification: remote.classification,
+            item_count: remote.all_items_count,
+            has_valid_marker: remote.has_valid_marker,
+            file_count: remote.file_count,
+            total_bytes: remote.total_bytes,
+        },
+        marker,
+    ))
+}
+
 /// Runs initialization preflight (layout validation, recursive endpoint inventory,
 /// engine metadata qualification, recovery dir creation, marker setup, and frozen
 /// generation artifacts) strictly WITHOUT holding `inner.state` mutex.
@@ -7201,6 +7984,73 @@ fn run_init_preflight_unlocked(
         &mapping.remote_endpoint_kind,
         &mapping.remote_endpoint_value,
     )?;
+    if is_cancelled() {
+        return Ok(None);
+    }
+    if !mapping.archive_folders.is_empty() {
+        setup_archive_journal(&inner.state_dir, mapping).recover(&canonical_local)?;
+    }
+    let mut mapping = mapping.clone();
+    let preview = inspect_mapping_local_inventory(
+        &canonical_local,
+        &mapping.collection,
+        &effective_filters,
+        true,
+    )?;
+    if !preview.name_renames.is_empty() {
+        let renames = preview.name_renames.clone();
+        let local = checked_local_inventory(preview)?;
+        let remote = match &remote_ep {
+            RemoteEndpoint::LocalDir(root) => {
+                inspect_local_endpoint(root, &mapping.collection, &effective_filters)?
+            }
+            RemoteEndpoint::DriveRemote { .. } => {
+                let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
+                let drive = inner
+                    .accounts
+                    .locked_drive(&account.id, &control)
+                    .map_err(drive_error)?;
+                drive_mapping_configuration_matches(
+                    &drive,
+                    &mapping,
+                    &account.remote_root_folder_id,
+                )?;
+                drive
+                    .verify_collection(&mapping.collection)
+                    .map_err(drive_error)?;
+                preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?.0
+            }
+            RemoteEndpoint::OtherRemote { .. } => {
+                return Err(ManagerError::PreflightRejected {
+                    cause: "This remote does not support first sync.".into(),
+                    next_step: "Choose a supported Drive account.".into(),
+                });
+            }
+        };
+        decide_init_direction(&mapping.id, &local, &remote, expected_direction)?;
+        inner.launcher.engine_metadata()?;
+        verify_local_disk()?;
+        if is_cancelled() {
+            return Ok(None);
+        }
+        // Archive choices were checked against the original names and inputs.
+        // Drop affected choices before the journal changes those paths.
+        skip_changed_archive_choices(inner, &mut mapping, &renames)?;
+    }
+    check_name_rename_failures(record_local_name_renames(
+        inner,
+        &mapping.id,
+        &canonical_local,
+        &effective_filters,
+        None,
+        is_cancelled,
+    )?)?;
+    if is_cancelled() {
+        return Ok(None);
+    }
+    effective_filters = mapping.exclusions.iter().cloned().collect();
+    effective_filters.extend(archive_staging_filter(&mapping.archive_folders));
+    let mapping = &mapping;
     if !mapping.archive_folders.is_empty() {
         prepare_confirmed_archives(
             inner,
@@ -7220,8 +8070,12 @@ fn run_init_preflight_unlocked(
     // Inventory the final tree after the ZIPs have replaced the original folders.
     let (direction, engine_meta, expected) = match &remote_ep {
         RemoteEndpoint::LocalDir(remote_root) => {
-            let local_inv =
-                inspect_local_endpoint(&canonical_local, &mapping.collection, &effective_filters)?;
+            let local_inv = checked_local_inventory(inspect_mapping_local_inventory(
+                &canonical_local,
+                &mapping.collection,
+                &effective_filters,
+                false,
+            )?)?;
             if is_cancelled() {
                 return Ok(None);
             }
@@ -7239,13 +8093,11 @@ fn run_init_preflight_unlocked(
             verify_local_disk()?;
             writable_directory_space(&canonical_local)?;
             writable_directory_space(remote_root)?;
-            fs::create_dir_all(&mapping.local_recovery_root).map_err(|err| ManagerError::Io {
-                cause: format!(
-                    "Failed to create local recovery directory `{}`: {err}.",
-                    mapping.local_recovery_root.display()
-                ),
-                next_step: "Verify permissions on the recovery drive and retry.".to_string(),
-            })?;
+            ensure_local_recovery_root(
+                inner.volume_probe.as_ref(),
+                &mapping.local_recovery_root,
+                None,
+            )?;
             let remote_recovery_dir = PathBuf::from(&mapping.cloud_recovery_path);
             fs::create_dir_all(&remote_recovery_dir).map_err(|err| ManagerError::Io {
                 cause: format!(
@@ -7283,24 +8135,14 @@ fn run_init_preflight_unlocked(
             drive
                 .verify_collection(&mapping.collection)
                 .map_err(drive_error)?;
-            let local_inv =
-                inspect_local_endpoint(&canonical_local, &mapping.collection, &effective_filters)?;
-            let (remote, marker) =
-                inspect_drive_endpoint(&drive, &mapping.collection, &effective_filters)?;
-            if let Some(cause) = remote.name_findings.first() {
-                return Err(ManagerError::PreflightRejected {
-                    cause: cause.clone(),
-                    next_step: remote.first_name_finding_next_step.unwrap_or_default(),
-                });
-            }
-            let remote_inv = EndpointInventory {
-                root: remote.root,
-                classification: remote.classification,
-                item_count: remote.all_items_count,
-                has_valid_marker: remote.has_valid_marker,
-                file_count: remote.file_count,
-                total_bytes: remote.total_bytes,
-            };
+            let local_inv = checked_local_inventory(inspect_mapping_local_inventory(
+                &canonical_local,
+                &mapping.collection,
+                &effective_filters,
+                false,
+            )?)?;
+            let (remote_inv, marker) =
+                preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?;
             let direction =
                 decide_init_direction(&mapping.id, &local_inv, &remote_inv, expected_direction)?;
             let engine_meta = inner.launcher.engine_metadata()?;
@@ -7310,11 +8152,11 @@ fn run_init_preflight_unlocked(
 
             verify_local_disk()?;
             writable_directory_space(&canonical_local)?;
-            fs::create_dir_all(&mapping.local_recovery_root).map_err(|err| ManagerError::Io {
-                cause: format!("Failed to create local recovery directory: {err}"),
-                next_step: "Verify permissions on the recovery drive and retry.".into(),
-            })?;
-            verify_recovery_root(inner.volume_probe.as_ref(), &mapping.local_recovery_root)?;
+            ensure_local_recovery_root(
+                inner.volume_probe.as_ref(),
+                &mapping.local_recovery_root,
+                None,
+            )?;
             let recovery = drive_recovery_directory(&drive, mapping, true, is_cancelled)
                 .map_err(drive_error)?;
             if is_cancelled() {
@@ -7853,6 +8695,7 @@ struct PreparedRun {
     is_init: bool,
     expected: Option<RunInventory>,
     is_resume: bool,
+    rename_proposed_filters: Option<BTreeSet<String>>,
     log_file: fs::File,
 }
 
@@ -8065,7 +8908,12 @@ fn prepare_run_locked(
         outcome_kind: None,
         outcome_detail: None,
         conflict_paths: Vec::new(),
-        last_verified_phase: "pre_spawn".to_string(),
+        last_verified_phase: if matches!(purpose, RunPurpose::Bisync(RunMode::Normal)) {
+            NAME_CHECK_PHASE
+        } else {
+            "pre_spawn"
+        }
+        .to_owned(),
         files_checked: 0,
         files_transferred: 0,
         first_sync_total_files: match first_sync {
@@ -8098,6 +8946,7 @@ fn prepare_run_locked(
     guard.active_run = Some(ActiveRunControl {
         mapping_id: mapping.id.clone(),
         run_id: run_id.clone(),
+        bandwidth_limit_mib_s: guard.bandwidth_limit_mib_s,
         stopper: None,
         stop_requested: false,
         volume_lost: false,
@@ -8116,6 +8965,7 @@ fn prepare_run_locked(
         filters_file: generation.filters_file_path.clone(),
         check_filename: ACCESS_MARKER_FILENAME.to_string(),
         max_delete_percent: mapping.max_delete_percent,
+        bandwidth_limit_mib_s: guard.bandwidth_limit_mib_s,
         backup_dir1,
         backup_dir2,
     };
@@ -8132,6 +8982,7 @@ fn prepare_run_locked(
             _ => None,
         },
         is_resume: resume_from.is_some(),
+        rename_proposed_filters: None,
         log_file,
     })
 }
@@ -8593,11 +9444,10 @@ fn archive_owned_resume_partials(
     };
     let io_error = |err: io::Error| ManagerError::Io {
         cause: format!("Could not preserve an interrupted rclone staging file: {err}."),
-        next_step:
-            "Make sure the recovery folder is writable and on the same disk as the destination."
-                .into(),
+        next_step: "Check that the recovery disk is connected, writable, and has space.".into(),
     };
-    reject_symlinks_under_root("resume recovery", recovery_root, backup)?;
+    let backup = reject_symlinks_under_root("resume recovery", recovery_root, backup)?;
+    let recovery_root = recovery_root.canonicalize().map_err(io_error)?;
     let paths = inventory
         .partials
         .into_iter()
@@ -8614,23 +9464,118 @@ fn archive_owned_resume_partials(
                     "An interrupted transfer changed during verification.",
                 ));
             }
-            Ok((source, relative))
+            Ok((source, relative, meta))
         })
         .collect::<Result<Vec<_>, ManagerError>>()?;
-    fs::create_dir_all(backup).map_err(io_error)?;
+    let mut directories = fs::DirBuilder::new();
+    directories.mode(0o700).recursive(true);
+    directories.create(&backup).map_err(io_error)?;
     let archive = backup.join(format!("partials-{}", prepared.run.id));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&archive)
         .map_err(io_error)?;
-    for (source, relative) in paths {
-        let target = archive.join(&relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
-        }
-        fs::rename(source, target).map_err(io_error)?;
+    for (source, relative, metadata) in paths {
+        let target =
+            reject_symlinks_under_root("resume recovery", &archive, &archive.join(relative))?;
+        let parent = target.parent().expect("partial archive file has a parent");
+        directories.create(parent).map_err(io_error)?;
+        preserve_resume_partial(&source, &target, &recovery_root, &metadata).map_err(io_error)?;
     }
     Ok(())
+}
+
+fn preserve_resume_partial(
+    source: &Path,
+    target: &Path,
+    recovery_root: &Path,
+    expected: &fs::Metadata,
+) -> io::Result<()> {
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)?;
+    let changed = || io::Error::new(io::ErrorKind::InvalidData, "staging file changed");
+    let still_matches = |actual: &fs::Metadata| {
+        actual.is_file()
+            && actual.dev() == expected.dev()
+            && actual.ino() == expected.ino()
+            && actual.len() == expected.len()
+            && actual.mtime() == expected.mtime()
+            && actual.mtime_nsec() == expected.mtime_nsec()
+    };
+    if !still_matches(&input.metadata()?) {
+        return Err(changed());
+    }
+
+    let parent = target.parent().expect("partial archive file has a parent");
+    match fs::hard_link(source, target) {
+        Ok(()) => {
+            if !still_matches(&target.symlink_metadata()?) {
+                return Err(changed());
+            }
+            input.sync_all()?;
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::CrossesDevices
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let mut temp = tempfile::Builder::new()
+                .prefix(".foldersync-partial-")
+                .tempfile_in(parent)?;
+            if io::copy(&mut (&mut input).take(expected.len()), temp.as_file_mut())?
+                != expected.len()
+            {
+                return Err(changed());
+            }
+            temp.as_file().sync_all()?;
+            input.rewind()?;
+            temp.as_file_mut().rewind()?;
+            let mut src = [0; 16 * 1024];
+            let mut copy = [0; 16 * 1024];
+            let mut remaining = expected.len();
+            while remaining > 0 {
+                let length = remaining.min(src.len() as u64) as usize;
+                input.read_exact(&mut src[..length])?;
+                temp.as_file_mut().read_exact(&mut copy[..length])?;
+                if src[..length] != copy[..length] {
+                    return Err(changed());
+                }
+                remaining -= length as u64;
+            }
+            if !still_matches(&input.metadata()?) {
+                return Err(changed());
+            }
+            temp.persist_noclobber(target).map_err(|err| err.error)?;
+        }
+        Err(err) => return Err(err),
+    }
+
+    let flush_directory = |directory: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)?
+            .sync_all()
+    };
+    // Publish and durably link the recovery name before removing the source.
+    // An interruption before unlink can leave two copies, both safe to inspect.
+    let recovery_parent = recovery_root.parent().unwrap_or(recovery_root);
+    for directory in parent
+        .ancestors()
+        .take_while(|directory| directory.starts_with(recovery_parent))
+    {
+        flush_directory(directory)?;
+    }
+    if !still_matches(&source.symlink_metadata()?) {
+        return Err(changed());
+    }
+    fs::remove_file(source)?;
+    flush_directory(source.parent().expect("staging file has a parent"))
 }
 
 fn preserve_prior_first_sync_lock(
@@ -8839,6 +9784,31 @@ fn execute_prepared_job(
                 Ok(())
             });
     let verification = verification.and_then(|()| {
+        let proposed = prepared.rename_proposed_filters.as_ref();
+        if prepared.plan.mode != RunMode::Normal
+            || (prepared.mapping.state.intent != Intent::Enabled && proposed.is_none())
+        {
+            return Ok(());
+        }
+        let cancelled = || {
+            let guard = inner.state.lock().unwrap();
+            launch_cancellation(&guard, &prepared.run.id).is_some()
+        };
+        let batch = record_local_name_renames(
+            inner,
+            &prepared.mapping.id,
+            &prepared.generation.config.path1,
+            &prepared.generation.config.effective_filters,
+            proposed,
+            &cancelled,
+        )
+        .map_err(|error| (None, Box::new(error)))?;
+        if proposed.is_some() {
+            check_name_rename_failures(batch).map_err(|error| (None, Box::new(error)))?;
+        }
+        Ok(())
+    });
+    let verification = verification.and_then(|()| {
         if !resume {
             return Ok(None);
         }
@@ -8965,7 +9935,14 @@ fn execute_prepared_job(
             let _ = forwarder.join();
             return;
         }
-        if resume && let Err(err) = guard.store.update_first_sync_progress(&run) {
+        let persist_before_spawn = if run.last_verified_phase == NAME_CHECK_PHASE {
+            guard.store.mark_run_spawn_attempt(&run.id)
+        } else if resume {
+            guard.store.update_first_sync_progress(&run)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = persist_before_spawn {
             drop(prepared_launch);
             drop(line_tx);
             abort_endpoint_check_failed_locked(inner, &mut guard, run, None, err, volume);
@@ -9741,6 +10718,25 @@ mod tests {
                 Some(format!("*{ARCHIVE_PARTIAL_SUFFIX}"))
             );
         }
+    }
+
+    #[test]
+    fn preserve_resume_partial_does_not_replace_recovery_evidence() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("source.partial");
+        let target = scratch.path().join("archived.partial");
+        fs::write(&source, b"interrupted staging bytes").unwrap();
+        fs::write(&target, b"previous evidence").unwrap();
+
+        let metadata = source.symlink_metadata().unwrap();
+        assert_eq!(
+            preserve_resume_partial(&source, &target, scratch.path(), &metadata)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"interrupted staging bytes");
+        assert_eq!(fs::read(&target).unwrap(), b"previous evidence");
     }
 
     #[test]
