@@ -131,8 +131,9 @@ eligible, including the first automatic check after a restart and any check
 with uncertain evidence. **Sync now** requests a full run.
 
 After first sync, use **Change…** under **Recovery locations** in Mapping Detail
-while the mapping is idle. The next run uses the new local folder. Earlier
-copies stay where they were.
+while the mapping is idle. If **Change…** is unavailable, the reason appears
+below the folder. The next run uses the new local folder. Earlier copies stay
+where they were.
 
 Overview and Mapping Detail show reported disk capacity and filesystem.
 Use **Change subfolders…** to review a replacement selection. On an established
@@ -149,10 +150,11 @@ credential helper.
 
 The wizard lists folders directly inside the selected Drive account's shared
 `Data` folder. It explains duplicate and unsupported folder names and lets you
-create a new folder with an unused name. Select a folder to calculate its size
-and file count before choosing subfolder exclusions. FolderSync compares that
-estimate with free space on known volumes and checks the chosen destination
-again during setup. Review the first sync before starting it.
+create a new folder with an unused name. **Creating…** appears while Drive
+creates the folder. FolderSync selects it when it is ready. Select a folder to
+calculate its size and file count before choosing subfolder exclusions.
+FolderSync compares that estimate with free space on known volumes and checks
+the chosen destination again during setup. Review the first sync before starting it.
 
 FolderSync replaces reserved punctuation and control characters with `-` in
 included file and folder names on this Mac. For example, `Meeting 10:30.docx`

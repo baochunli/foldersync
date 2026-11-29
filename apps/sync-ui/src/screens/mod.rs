@@ -12,10 +12,10 @@ pub mod sidebar;
 pub mod welcome;
 pub mod wizard;
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use nsh_base::alert_dialog;
-use nsh_core::prelude::*;
+use nsh_core::{element::Owner, file_dialog::OpenDialog, prelude::*};
 use sync_core::{MappingId, RunId};
 
 use crate::contract::{ScreenRoute, UiCommand, UiSnapshot, WizardCheck, WizardStep};
@@ -95,6 +95,9 @@ pub struct AppController {
     /// True while controlled shutdown is waiting for an active run to finish stopping.
     pub quitting: Signal<bool>,
     pub source: AppDataSource,
+    owner: Owner,
+    picker_open: Signal<bool>,
+    navigation_revision: Signal<u64>,
 }
 
 impl AppController {
@@ -108,6 +111,9 @@ impl AppController {
             schedule_clock: signal(chrono::Utc::now()),
             quitting: signal(false),
             source: AppDataSource::Manager(manager),
+            owner: Owner::current(),
+            picker_open: signal(false),
+            navigation_revision: signal(0),
         }
     }
 
@@ -121,6 +127,9 @@ impl AppController {
             schedule_clock: signal(chrono::Utc::now()),
             quitting: signal(false),
             source: AppDataSource::Demo(demo),
+            owner: Owner::current(),
+            picker_open: signal(false),
+            navigation_revision: signal(0),
         }
     }
 
@@ -154,6 +163,16 @@ impl AppController {
         }
         match &self.source {
             AppDataSource::Manager(mgr) => {
+                if matches!(&cmd, UiCommand::WizardCreateNewFolder(_)) {
+                    self.snapshot.update(|snap| {
+                        if snap.wizard.step == WizardStep::Folder
+                            && snap.wizard.transition_check.is_none()
+                            && !snap.folder_size_pending
+                        {
+                            snap.wizard.transition_check = Some(WizardCheck::creating_folder());
+                        }
+                    });
+                }
                 if let UiCommand::WizardSetStep(step) = &cmd {
                     let allowed = self.snapshot.with_untracked(|snap| {
                         let wizard = &snap.wizard;
@@ -186,16 +205,74 @@ impl AppController {
                 mgr.dispatch(cmd);
             }
             AppDataSource::Demo(demo) => {
+                let previous = demo.pending_folder_creation();
                 let next = demo.dispatch(cmd);
                 self.apply_snapshot(next);
+                if let Some(id) = demo
+                    .pending_folder_creation()
+                    .filter(|id| Some(*id) != previous)
+                {
+                    let ctrl = self.clone();
+                    let demo = demo.clone();
+                    self.owner.run(|| {
+                        spawn(async move {
+                            timer(Duration::from_millis(650)).await;
+                            if let Some(snap) = demo.finish_folder_creation(id) {
+                                ctrl.apply_snapshot(snap);
+                            }
+                        })
+                    });
+                }
             }
         }
+    }
+
+    pub(super) fn pick_path(&self, dialog: OpenDialog, picked: impl FnOnce(PathBuf) + 'static) {
+        if self.picker_open.get_untracked() {
+            return;
+        }
+        self.picker_open.set(true);
+        let ctrl = self.clone();
+        let revision = self.navigation_revision.get_untracked();
+        let wizard_step = (self.route.get_untracked() == ScreenRoute::AddMapping)
+            .then(|| self.snapshot.with_untracked(|snap| snap.wizard.step));
+        self.owner.run(|| {
+            spawn(async move {
+                // AppKit attaches sheets to the visible window even when the app is inactive.
+                // Process the focus request on the main thread before asking for the sheet.
+                #[cfg(target_os = "macos")]
+                nsh_core::element::desktop::main_window().focus();
+                let focused = run_on_main_thread(|| ()).await.is_ok();
+                let current = || {
+                    ctrl.navigation_revision.get_untracked() == revision
+                        && wizard_step.is_none_or(|step| {
+                            ctrl.snapshot
+                                .with_untracked(|snap| snap.wizard.step == step)
+                        })
+                };
+                if focused && current() {
+                    match pick_paths(dialog).await {
+                        Ok(Some(paths)) if current() => {
+                            if let Some(path) = paths.into_iter().next() {
+                                picked(path);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Could not open the file or folder picker: {error}")
+                        }
+                        _ => {}
+                    }
+                }
+                ctrl.picker_open.set(false);
+            })
+        });
     }
 
     /// Navigates to a route in the content area.
     pub fn navigate(&self, route: ScreenRoute) {
         let previous = self.route.get_untracked();
         if route != previous {
+            self.navigation_revision.update(|revision| *revision += 1);
             match previous {
                 ScreenRoute::AddMapping => self.send(UiCommand::WizardLeave),
                 ScreenRoute::MappingDetail(id) => {
@@ -212,6 +289,9 @@ impl AppController {
 
     /// Opens the Add-mapping wizard (resets to a fresh draft).
     pub fn open_wizard(&self) {
+        if self.route.get_untracked() == ScreenRoute::AddMapping {
+            self.navigation_revision.update(|revision| *revision += 1);
+        }
         self.send(UiCommand::WizardReset);
         self.navigate(ScreenRoute::AddMapping);
     }

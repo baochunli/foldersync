@@ -643,6 +643,8 @@ test("Preferences Diagnostics shows engine flags only there and Welcome states r
 
   // Welcome empty state
   await app.press("id:demo-welcome-empty");
+  expect(app.shows("id:sidebar-brand-mark")).toBe(true);
+  expect(app.shows("id:welcome-brand-mark")).toBe(true);
   expect(app.texts()).toContain("Keep the Drive folders you choose on this Mac");
   expect(app.texts()).toContain("Connect Google Drive…");
 });
@@ -803,7 +805,10 @@ test("Deferred UI fixes: resumable draft, new folder, queue order, conflict pres
   await app.press("id:wizard-new-folder-btn");
   await app.type("id:wizard-new-folder-name", "New-Folder");
   await app.press("id:wizard-create-folder-btn");
-  expect(app.texts().join("\n")).toContain("New-Folder");
+  expect(app.texts()).toContain("Creating…");
+  expect(app.enabled("id:wizard-back-btn")).toBe(false);
+  expect(app.enabled("id:wizard-continue-btn")).toBe(false);
+  await app.waitFor("id:wizard-folder-New-Folder");
   await pickDemoFolder(app);
   await app.press("id:wizard-step-6");
   expect(app.texts().join("\n")).toContain("First sync: upload to the cloud");
@@ -935,6 +940,7 @@ test("New folder refuses a duplicate name in Data", async () => {
   expect(app.enabled("id:wizard-create-folder-btn")).toBe(false);
   await app.type("id:wizard-new-folder-name", "Projects");
   await app.press("id:wizard-create-folder-btn");
+  await app.waitFor("id:wizard-create-folder-spinner", { state: "gone" });
   expect(app.texts().join("\n")).toContain("The name `Projects` is already used in Data.");
   await app.press("id:wizard-new-folder-btn");
   expect(app.enabled("id:wizard-create-folder-btn")).toBe(false);

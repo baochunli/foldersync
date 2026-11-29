@@ -2,7 +2,7 @@
 
 use nsh_base::{
     SelectItem, SelectValue, select, table, table_body, table_cell, table_head, table_header,
-    table_row, tooltip,
+    table_row,
 };
 use nsh_core::{
     LineHeight,
@@ -756,23 +756,15 @@ fn render_detail(
     )
     .test_id("detail-change-local-recovery")
     .accessibility_label("Change local recovery folder");
-    let change_recovery =
-        view()
-            .child(change_recovery)
-            .when_some(recovery_blocker, |row, reason| {
-                row.accessibility_description(reason.clone()).tooltip(
-                    tooltip().child(
-                        view()
-                            .bg(p.card)
-                            .border_1()
-                            .border_color(p.border)
-                            .rounded(px(6.0))
-                            .p(px(6.0))
-                            .child(text(reason).text_size(px(S_CAPTION)).text_color(p.fg)),
-                    ),
-                )
-            });
     let mut local_recovery_details = view().flex_col().gap(px(4.0));
+    if let Some(reason) = recovery_blocker {
+        local_recovery_details = local_recovery_details.child(
+            text(reason)
+                .test_id("detail-recovery-change-blocker")
+                .text_size(px(S_SMALL))
+                .text_color(p.muted),
+        );
+    }
     if let Some(recovery) = &m.local_recovery_volume {
         local_recovery_details = local_recovery_details.child(recovery_drive_row(
             &m.volume_id,
@@ -1135,6 +1127,32 @@ mod tests {
     use nsh_testing::Headless;
 
     #[component]
+    fn BusyRecoveryFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let id = MappingId::new("research");
+        ctrl.navigate(ScreenRoute::MappingDetail(id.clone()));
+        detail_view(ctrl, id)
+    }
+
+    #[test]
+    fn detail_shows_recovery_change_blocker_inline() {
+        let mut config = EngineConfig::new(Root::of::<BusyRecoveryFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(
+            !app.screen()
+                .enabled("id:detail-change-local-recovery")
+                .unwrap()
+        );
+        assert!(
+            app.screen()
+                .matches("id:detail-recovery-change-blocker")
+                .unwrap()
+        );
+    }
+
+    #[component]
     fn DetailFixture() -> impl IntoElement {
         let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
         let mapping_id = MappingId::new("documents");
@@ -1153,30 +1171,9 @@ mod tests {
                 });
             }
         });
-        let choose_recovery = |label, path: &str| {
-            let ctrl = ctrl.clone();
-            let mapping_id = mapping_id.clone();
-            let path = path.to_owned();
-            nsh_base::button()
-                .on_press(move || {
-                    ctrl.send(UiCommand::ChangeLocalRecoveryFolder {
-                        mapping_id: mapping_id.clone(),
-                        path: path.clone(),
-                    });
-                })
-                .child(text(label))
-        };
         let reopen = ctrl.clone();
         let reopen_id = mapping_id.clone();
         view()
-            .child(choose_recovery(
-                "Choose connected test folder",
-                "/Volumes/WorkSSD/ChosenRecovery",
-            ))
-            .child(choose_recovery(
-                "Choose disconnected test folder",
-                "/Volumes/PhotoSSD/Recovery",
-            ))
             .child(
                 nsh_base::button()
                     .on_press(move || {
@@ -1205,7 +1202,9 @@ mod tests {
                 .contains("The local recovery folder is on Internal SSD. If that drive fails")
         );
 
-        app.press("text:Choose connected test folder").unwrap();
+        app.on_pick_paths(vec!["/Volumes/WorkSSD/ChosenRecovery".into()])
+            .unwrap();
+        app.press("id:detail-change-local-recovery").unwrap();
         assert!(content(&app).contains("/Volumes/WorkSSD/ChosenRecovery"));
         assert!(content(&app).contains(
             "The local recovery folder is on WorkSSD, a different drive from Internal SSD."
@@ -1215,7 +1214,9 @@ mod tests {
                 .contains("Earlier recovery copies stay in ~/FolderSyncRecovery/Documents")
         );
 
-        app.press("text:Choose disconnected test folder").unwrap();
+        app.on_pick_paths(vec!["/Volumes/PhotoSSD/Recovery".into()])
+            .unwrap();
+        app.press("id:detail-change-local-recovery").unwrap();
         assert!(content(&app).contains("Local recovery folder must be on a connected volume."));
         assert!(content(&app).contains("/Volumes/WorkSSD/ChosenRecovery"));
         app.press("text:Reopen mapping").unwrap();

@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use crate::contract::{IconKind, UiCommand, UiSnapshot};
 use crate::screens::AppController;
 use crate::theme::{
-    BtnKind, Palette, S_LEAD, S_SMALL, W_TITLE, WELCOME_ILLUSTRATION, app_button, page_title_large,
+    BtnKind, Palette, S_LEAD, S_SMALL, W_TITLE, app_button, brand_glyph, page_title_large,
 };
 
 /// Renders either the "No account" Welcome screen or the "Account connected, no mappings" screen.
@@ -23,13 +23,7 @@ pub fn welcome_view(ctrl: AppController, snap: &UiSnapshot) -> View {
             .pt(px(28.0))
             .pb(px(20.0))
             .px(px(16.0))
-            .child(
-                image(WELCOME_ILLUSTRATION)
-                    .w(px(220.0))
-                    .h(px(120.0))
-                    .mb(px(18.0))
-                    .accessible(false),
-            )
+            .child(brand_glyph(120.0).test_id("welcome-brand-mark").mb(px(18.0)))
             .child(page_title_large("Keep the Drive folders you choose on this Mac").mb(px(6.0)))
             .child(
                 text(
@@ -187,4 +181,51 @@ fn step_card(badge: &str, done: bool, title: &str, subtitle: &str) -> View {
                 .text_size(px(S_SMALL))
                 .text_color(p.muted),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{contract::DemoPreset, demo::DemoSource, screens::sidebar::sidebar_view};
+    use nsh_core::{ViewKind, element::Root, platform::ColorScheme};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    #[component]
+    fn BrandMarkFixture() -> impl IntoElement {
+        let demo = std::rc::Rc::new(DemoSource::new(DemoPreset::WelcomeNoAccount));
+        let snap = demo.snapshot();
+        let ctrl = AppController::new_demo(demo);
+        view()
+            .flex_row()
+            .child(sidebar_view(ctrl.clone()))
+            .child(welcome_view(ctrl, &snap))
+    }
+
+    #[test]
+    fn twin_bridge_mark_fits_sidebar_and_welcome_in_both_appearances() {
+        assert_eq!(
+            include_bytes!("../../assets/icons/folder-sync.svg").as_slice(),
+            include_bytes!("../../../../packaging/icon/FolderSync-small.svg").as_slice(),
+        );
+        for appearance in [ColorScheme::Light, ColorScheme::Dark] {
+            let mut config = EngineConfig::new(Root::of::<BrandMarkFixture>());
+            config.viewport = size(px(1120.0), px(800.0));
+            config.environment.color_scheme = appearance;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let nodes = app.screen().layout_nodes();
+            for (test_id, size_pt) in [("sidebar-brand-mark", 22.0), ("welcome-brand-mark", 120.0)]
+            {
+                let mark = nodes
+                    .iter()
+                    .find(|node| node.test_id.as_deref() == Some(test_id))
+                    .unwrap();
+                assert!(nodes.iter().any(|node| node.parent == mark.id
+                    && node.kind == ViewKind::Image
+                    && node.bounds.size == size(px(size_pt), px(size_pt))
+                    && !node.hidden));
+            }
+        }
+    }
 }

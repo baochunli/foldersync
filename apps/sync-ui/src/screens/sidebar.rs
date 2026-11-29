@@ -151,7 +151,7 @@ pub fn sidebar_view(ctrl: AppController) -> impl IntoElement {
                 .px(px(8.0))
                 .pb(px(12.0))
                 .pt(px(4.0))
-                .child(brand_glyph(22.0))
+                .child(brand_glyph(22.0).test_id("sidebar-brand-mark"))
                 .child(
                     text("FolderSync")
                         .text_size(px(S_CARD_TITLE))

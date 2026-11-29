@@ -42,7 +42,8 @@ use sync_manager::{
     NoopFinderNotifier, OperationCanceller, OperationHandle, PreflightPhase, PreparedDraft,
     PreparedFirstSync, RecoveryCopySide, RunRecord, SecretString, SideClassification,
     SkippedCollection, StatusSnapshot, SyncManager, ValidatedFinderAction, WizardInventoryCache,
-    detect_volume_identity, inspect_local_endpoint_detailed,
+    detect_volume_identity, init::inspect_local_endpoint_with_progress,
+    inspect_local_endpoint_detailed,
 };
 
 use crate::{
@@ -612,9 +613,10 @@ struct PendingFolderSize {
     canceled: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum WizardCheckKind {
     Catalog,
+    CreateFolder(String),
     Inventory { save: bool, resume: bool },
     SaveDraft,
     FilterPreview,
@@ -637,6 +639,7 @@ type WizardCatalog = (Vec<CloudFolderCandidate>, Vec<SkippedCollection>);
 
 enum WizardCheckResult {
     Catalog(Result<WizardCatalog, String>),
+    CreateFolder(Result<CollectionCandidate, ManagerError>),
     Inventory(Box<WizardDraft>, Option<Result<PreparedDraft, String>>),
     SaveDraft(Result<PreparedDraft, String>),
     StartFirstSync {
@@ -834,6 +837,7 @@ fn manager_worker_main(
                 refresh_real_catalog(&mut state);
             }
             emit_snapshot(&mut state, None, &ui_slot, &latest_cached);
+            start_wizard_check(&mut state);
         }
         Err(err) => {
             state.action_error = Some(format!("{} {}", err.cause(), err.next_step()));
@@ -909,6 +913,9 @@ fn manager_worker_main(
                         state.wizard.location_check_pending = false;
                         match *result {
                             WizardCheckResult::Catalog(result) => apply_catalog(&mut state, result),
+                            WizardCheckResult::CreateFolder(result) => {
+                                apply_created_folder(&mut state, result);
+                            }
                             WizardCheckResult::Error(error) => state.action_error = Some(error),
                             WizardCheckResult::Inventory(wizard, prepared) => {
                                 apply_checked_wizard(&mut state, *wizard);
@@ -1746,6 +1753,15 @@ fn handle_ui_command(
     state: &mut WorkerState,
     cmd: UiCommand,
 ) -> (Option<ScreenRoute>, Option<(u64, SystemActionRequest)>) {
+    if state
+        .wizard
+        .transition_check
+        .as_ref()
+        .is_some_and(|check| check.creating_folder)
+        && cmd.conflicts_with_folder_creation()
+    {
+        return (None, None);
+    }
     if !matches!(
         cmd,
         UiCommand::WizardLeave
@@ -2408,23 +2424,15 @@ fn handle_ui_command(
         UiCommand::WizardCreateNewFolder(name) => {
             if state.wizard.step == WizardStep::Folder
                 && state.pending_folder_size.is_none()
-                && let Some(mgr) = &state.mgr
+                && state.requested_wizard_check.is_none()
+                && state.mgr.is_some()
             {
-                match mgr.create_collection_folder(&state.wizard.selected_account, name.trim()) {
-                    Ok(candidate) => {
-                        let item = project_drive_candidate(state, candidate);
-                        state.cloud_catalog.push(item.clone());
-                        state.cloud_catalog.sort_by(|a, b| a.name.cmp(&b.name));
-                        select_cloud_folder(state, item);
-                    }
-                    Err(ManagerError::AccountBusy { .. }) => {
-                        let (waiting, _) = waiting_for_account(mgr, &state.wizard.selected_account);
-                        state.status_notice = Some(format!(
-                            "{waiting} Try again when the account is available."
-                        ));
-                    }
-                    Err(err) => state.action_error = Some(manager_error_text(err)),
-                }
+                request_wizard_check(
+                    state,
+                    WizardCheckKind::CreateFolder(name),
+                    WizardStep::Folder,
+                    "Creating…",
+                );
             }
             (None, None)
         }
@@ -3742,19 +3750,19 @@ fn request_wizard_check(
             .requested_wizard_check
             .as_ref()
             .expect("inventory request exists");
-        kind = request.kind;
+        kind = request.kind.clone();
         previous_step = request.previous_step;
     } else {
         cancel_wizard_check(state);
     }
     state.next_wizard_check += 1;
-    state.requested_wizard_check = Some(RequestedWizardCheck {
-        generation: state.next_wizard_check,
-        kind,
-        previous_step,
-    });
+    let creating_folder = matches!(kind, WizardCheckKind::CreateFolder(_));
     if !coalesce {
-        state.wizard.transition_check = Some(WizardCheck::new(label));
+        state.wizard.transition_check = Some(if creating_folder {
+            WizardCheck::creating_folder()
+        } else {
+            WizardCheck::new(label)
+        });
     }
     state.wizard.location_check_pending = matches!(
         kind,
@@ -3762,18 +3770,28 @@ fn request_wizard_check(
     );
     if let Some(check) = &mut state.wizard.transition_check {
         check.saving_draft = matches!(kind, WizardCheckKind::SaveDraft);
-        check.keep_content = !check.saving_draft
-            && (coalesce
-                || previous_step == state.wizard.step
-                || state.wizard.step == WizardStep::Subfolders)
-            && matches!(
-                state.wizard.step,
-                WizardStep::Location | WizardStep::Subfolders
-            );
+        let rechecking_recovery = state.wizard.step == WizardStep::Recovery
+            && previous_step == WizardStep::Recovery
+            && matches!(kind, WizardCheckKind::Inventory { .. });
+        check.keep_content = creating_folder
+            || rechecking_recovery
+            || (!check.saving_draft
+                && (coalesce
+                    || previous_step == state.wizard.step
+                    || state.wizard.step == WizardStep::Subfolders)
+                && matches!(
+                    state.wizard.step,
+                    WizardStep::Location | WizardStep::Subfolders
+                ));
     }
     if matches!(kind, WizardCheckKind::Catalog) {
         clear_cloud_catalog(state);
     }
+    state.requested_wizard_check = Some(RequestedWizardCheck {
+        generation: state.next_wizard_check,
+        kind,
+        previous_step,
+    });
 }
 
 fn wizard_check_matches(state: &WorkerState, generation: u64) -> bool {
@@ -3821,7 +3839,7 @@ fn start_wizard_check(state: &mut WorkerState) {
         return;
     };
     let generation = request.generation;
-    let kind = request.kind;
+    let kind = request.kind.clone();
     let id = wizard_mapping_id(state);
     let mut wizard = state.wizard.clone();
     wizard.transition_check = None;
@@ -3875,6 +3893,9 @@ fn start_wizard_check(state: &mut WorkerState) {
                     );
                     Ok(WizardCheckResult::Catalog(wizard_check_result(result)?))
                 }
+                WizardCheckKind::CreateFolder(ref name) => Ok(WizardCheckResult::CreateFolder(
+                    mgr.create_collection_folder(&wizard.selected_account, name.trim()),
+                )),
                 WizardCheckKind::Inventory { .. } | WizardCheckKind::StartFirstSync => {
                     let mut checked = wizard.clone();
                     recompute_wizard_inventory(
@@ -4160,29 +4181,12 @@ fn clear_cloud_catalog(state: &mut WorkerState) {
 }
 
 fn refresh_real_catalog(state: &mut WorkerState) {
-    clear_cloud_catalog(state);
-    if !state
-        .local_account_parents
-        .contains_key(&state.wizard.selected_account)
-    {
-        request_wizard_check(
-            state,
-            WizardCheckKind::Catalog,
-            state.wizard.step,
-            "Loading folders from the account…",
-        );
-        return;
-    }
-    let result = read_wizard_catalog(
-        state.mgr.as_deref(),
-        &state.wizard,
-        state
-            .local_account_parents
-            .get(&state.wizard.selected_account)
-            .map(PathBuf::as_path),
-        &ProcessControl::default(),
+    request_wizard_check(
+        state,
+        WizardCheckKind::Catalog,
+        state.wizard.step,
+        "Loading folders from the account…",
     );
-    apply_catalog(state, result.map_err(manager_error_text));
 }
 
 fn apply_catalog(state: &mut WorkerState, result: Result<WizardCatalog, String>) {
@@ -4224,12 +4228,15 @@ fn read_wizard_catalog(
             next_step: "Check that the account folder is accessible.".to_owned(),
         });
     };
-    let mut items = Vec::new();
-    for entry in entries.flatten() {
+    let check_canceled = || {
         control.check().map_err(|error| ManagerError::Io {
             cause: error.to_string(),
             next_step: String::new(),
-        })?;
+        })
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        check_canceled()?;
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -4246,7 +4253,11 @@ fn read_wizard_catalog(
             folder_id: format!("local-col-Data_{name}"),
             ancestor_ids: vec!["local-root".to_owned()],
         };
-        let inv = inspect_local_endpoint_detailed(&path, &dummy_col, &BTreeSet::new()).ok();
+        let inv =
+            inspect_local_endpoint_with_progress(&path, &dummy_col, &BTreeSet::new(), &mut |_| {
+                check_canceled()
+            })
+            .ok();
         let used_by_other = path.join(ACCESS_MARKER_FILENAME).is_file();
         let on_this_mac = existing_mappings
             .iter()
@@ -4277,11 +4288,27 @@ fn read_wizard_catalog(
     Ok((items, Vec::new()))
 }
 
-fn project_drive_candidate(
-    state: &WorkerState,
-    candidate: CollectionCandidate,
-) -> CloudFolderCandidate {
-    drive_candidate(state.mgr.as_deref(), &state.wizard, candidate)
+fn apply_created_folder(
+    state: &mut WorkerState,
+    result: Result<CollectionCandidate, ManagerError>,
+) {
+    match result {
+        Ok(candidate) => {
+            let item = drive_candidate(state.mgr.as_deref(), &state.wizard, candidate);
+            state.cloud_catalog.push(item.clone());
+            state.cloud_catalog.sort_by(|a, b| a.name.cmp(&b.name));
+            select_cloud_folder(state, item);
+        }
+        Err(ManagerError::AccountBusy { .. }) => {
+            if let Some(mgr) = &state.mgr {
+                let (waiting, _) = waiting_for_account(mgr, &state.wizard.selected_account);
+                state.status_notice = Some(format!(
+                    "{waiting} Try again when the account is available."
+                ));
+            }
+        }
+        Err(err) => state.action_error = Some(manager_error_text(err)),
+    }
 }
 
 fn drive_candidate(

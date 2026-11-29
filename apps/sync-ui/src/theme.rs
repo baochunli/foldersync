@@ -54,8 +54,8 @@ pub const TRAY_ICON: ImageAsset = asset!("icons/tray.svg");
 /// Bundled tray template icon (attention variant with "!" shape).
 pub const TRAY_ATTENTION_ICON: ImageAsset = asset!("icons/tray-attention.svg");
 
-/// Bundled Welcome illustration SVG.
-pub const WELCOME_ILLUSTRATION: ImageAsset = asset!("icons/welcome.svg");
+/// Bundled Twin Bridge mark used in the app window.
+const BRAND_MARK: ImageAsset = asset!("icons/folder-sync.svg");
 
 /// Returns the active font family name for Paper Mono (from the bundled asset).
 pub const fn mono_font_family() -> &'static str {
@@ -618,21 +618,11 @@ pub fn progress_bar(
         })
 }
 
-/// Small gradient app glyph (the ONLY gradient in the app per §4).
+/// Square Twin Bridge mark at the requested display size.
 pub fn brand_glyph(size_pt: f32) -> View {
     view()
         .w(px(size_pt))
         .h(px(size_pt))
-        .rounded(px((size_pt * 0.27).round()))
-        .bg_linear(deg(140.0))
-        .gradient_from(AdaptiveColor::rgb(0x4f86f7, 0x4f86f7))
-        .gradient_to(AdaptiveColor::rgb(0x2f62d9, 0x2f62d9))
-        .items_center()
-        .justify_center()
         .flex_none()
-        .child(icon(
-            IconKind::Sync,
-            (size_pt * 0.64).round(),
-            AdaptiveColor::rgb(0xffffff, 0xffffff),
-        ))
+        .child(image(BRAND_MARK).w_full().h_full().accessible(false))
 }
