@@ -86,7 +86,7 @@ class FakeRunner:
         elif verb in ("pause", "resume"):
             self.mappings[client.name, args[1]]["status"]["intent"] = "Paused" if verb == "pause" else "Enabled"
         elif verb in ("init", "run-once"):
-            return self.sync(client, args[1])
+            return self.sync(client, args[1], "init_path1" if verb == "init" else "normal")
         else:
             raise AssertionError(args)
         return 0, ""
@@ -100,17 +100,45 @@ class FakeRunner:
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(data)
 
-    def terminal(self, client, mapping, outcome, kind, workdir=None):
+    def terminal(self, client, mapping, outcome, kind, mode="normal"):
         self.run_id += 1
         run_id = f"run-{self.run_id}"
+        ready = outcome.startswith("Success") or outcome == "Stopped"
+        run_status = "completed" if outcome.startswith("Success") else kind
         mapping["status"].update({
             "last_run_id": run_id, "last_run_outcome": outcome,
-            "readiness": "Ready" if outcome.startswith("Success") else "RecoveryRequired",
+            "readiness": "Ready" if ready else "RecoveryRequired",
+            "execution": "Idle",
+            "counters": {"open_recovery_cases": int(not ready)},
         })
-        self.runs[run_id] = {"outcome_kind": kind, "workdir_path": workdir}
+        row = {"id": run_id, "mode": mode, "status": run_status, "outcome_kind": kind}
+        self.runs[run_id] = row
+        if mapping["key"] == "interrupt":
+            workdir = client.state / "mappings" / mapping["status"]["id"] / "bisync"
+            workdir.mkdir(parents=True, exist_ok=True)
+            for side in ("path1", "path2"):
+                workdir.joinpath(f"fixture.{side}.lst").touch()
+            run_dir = client.state / "runs" / run_id
+            run_dir.mkdir(parents=True)
+            log = run_dir / "output.ndjson"
+            log.touch(mode=0o600)
+            if kind == "stopped":
+                log.write_text(json.dumps({"msg": "Signal received: interrupt"}) + "\n")
+            artifacts = {
+                "outcome.json": {"run_id": run_id, "status": run_status, "outcome_kind": kind},
+                "argv.json": {
+                    "run_id": run_id, "mode": mode,
+                    "argv": ["bisync", "--workdir", str(workdir), "--resilient", "--recover"],
+                },
+            }
+            for name, value in artifacts.items():
+                path = run_dir / name
+                path.touch(mode=0o600)
+                path.write_text(json.dumps(value))
+            row.update(workdir_path=str(workdir), log_path=str(log))
         return run_id
 
-    def sync(self, client, key):
+    def sync(self, client, key, mode="normal"):
         mapping = self.mappings[client.name, key]
         status = mapping["status"]
         if status["intent"] == "Paused" or status["readiness"] == "RecoveryRequired":
@@ -152,7 +180,7 @@ class FakeRunner:
             client.data(key).joinpath(name).unlink()
         self.write_files(client.data(key), result)
         mapping["last"] = result
-        self.terminal(client, mapping, "SuccessWithConflicts" if conflict else "Success", "success")
+        self.terminal(client, mapping, "SuccessWithConflicts" if conflict else "Success", "success", mode)
         return 0, ""
 
     def cloud(self, client, *args):
@@ -266,10 +294,7 @@ class FakeRunner:
         _, remote = self.folders[mapping["folder_id"]]
         for path in sorted(batch)[:2]:
             remote[path] = client.data(key).joinpath(path).read_bytes()
-        workdir = client.root / "workdir"
-        workdir.mkdir()
-        workdir.joinpath("baseline").touch()
-        run_id = self.terminal(client, mapping, "Interrupted", "interrupted", workdir)
+        run_id = self.terminal(client, mapping, "Stopped", "stopped")
         return {
             "signaled_run": run_id, "returncode": 1,
             "transferred_before_signal": 1, "transferred_after_signal": 2,
@@ -329,7 +354,7 @@ class DriveScenarioTests(unittest.TestCase):
         only=None, peer_wins_overlap=False, overlap_recovery_problem=None,
     ):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             clients = [Client(f"client-{name}", root / name, account_b if name == "b" and account_b else "drive-a")
                        for name in ("a", "b", "c")]
             for client in clients:
@@ -438,11 +463,60 @@ class DriveScenarioTests(unittest.TestCase):
         self.assertTrue(any(":conflict:" in loc for row in conflict.hash_accounting for loc in row["locations"]))
         self.assertEqual(len(guard.outcomes["checkpoints"]), 3)
         self.assertEqual(interrupted.outcomes["downloaded_after_exit"], 2)
+        self.assertEqual(interrupted.outcomes["outcome"], "Stopped")
+        self.assertEqual(interrupted.outcomes["readiness"], "Ready")
+        self.assertTrue(interrupted.outcomes["workdir_preserved"])
+        self.assertTrue(interrupted.outcomes["run_log_shows_sigint"])
+        checkpoints = interrupted.outcomes["checkpoints"]
+        self.assertEqual([row["name"] for row in checkpoints], [
+            "baseline", "after-signal", "continuation-1", "continuation-2",
+        ])
+        self.assertTrue(all(row["verified"] for row in checkpoints))
+        continuations = interrupted.outcomes["continuations"]
+        self.assertEqual(len(continuations), 2)
+        self.assertTrue(all(run["workdir_reused"] and run["recover_flags"] for run in continuations))
+        for checkpoint in checkpoints[-2:]:
+            self.assertEqual(checkpoint["file_counts"]["drive"], 5)
+            self.assertEqual(checkpoint["file_counts"]["client-a"], 5)
         self.assertTrue(any("drive-recovery:recovery:device-b/" in loc
                             for row in cross_account.hash_accounting for loc in row["locations"]))
         self.assertEqual([len(results[i].outcomes["checkpoints"]) for i in range(7, 13)], [3, 3, 3, 4, 4, 3])
         self.assertEqual(len(results[-1].outcomes["recorded_fixture_ids"]), 14)
         self.assertEqual(len(results[-1].outcomes["drive_trash"]), 14)
+
+    def test_interruption_rejects_wrong_continuation_flags_workdir_and_hashes(self):
+        normal_run_error = "did not complete a normal --resilient --recover run"
+        original_sync = FakeRunner.sync
+        for fault, message in (
+            ("missing-recover", normal_run_error),
+            ("different-workdir", normal_run_error),
+            ("wrong-drive-hash", "continuation-1: drive unexpected seed-00.txt"),
+            ("wrong-local-hash", "continuation-1: client-a unexpected seed-00.txt"),
+        ):
+            def sync_with_fault(runner, client, key, mode):
+                mapping = runner.mappings[client.name, key]
+                after_stop = mapping["status"].get("last_run_outcome") == "Stopped"
+                result = original_sync(runner, client, key, mode)
+                if not after_stop:
+                    return result
+                row = runner.runs[mapping["status"]["last_run_id"]]
+                if fault == "missing-recover":
+                    argv_path = Path(row["log_path"]).with_name("argv.json")
+                    invocation = json.loads(argv_path.read_text())
+                    invocation["argv"].remove("--recover")
+                    argv_path.write_text(json.dumps(invocation))
+                elif fault == "different-workdir":
+                    row["workdir_path"] = str(client.state / "other-bisync")
+                elif fault == "wrong-drive-hash":
+                    runner.folders[mapping["folder_id"]][1]["seed-00.txt"] = b"wrong bytes"
+                else:
+                    client.data("interrupt").joinpath("seed-00.txt").write_bytes(b"wrong bytes")
+                return result
+
+            with self.subTest(fault=fault), patch.object(FakeRunner, "sync", sync_with_fault):
+                _, evidence, _ = self.run_suite(only={"interrupt"})
+                self.assertEqual(evidence.effective_status(), "FAIL")
+                self.assertIn(message, evidence.conclusion)
 
     def test_failed_trash_keeps_the_run_from_passing(self):
         results = self.run_suite(deny_trash=True)
@@ -466,7 +540,7 @@ class DriveScenarioTests(unittest.TestCase):
             copied = json.dumps({"object": "batch/a", "msg": "Copied (new)"})
             listing = json.dumps({"object": "batch/b", "msg": "Listed"})
             unrelated = json.dumps({"object": "elsewhere", "msg": "Copied (new)"})
-            log.write_text("\n".join([copied, copied, listing, unrelated, '{"broken']))
+            log.write_bytes("\n".join([copied, copied, listing, unrelated]).encode() + b'\n{"broken\xff')
             self.assertEqual(transfer_progress(log, {"batch/a", "batch/b"}), 1)
 
     def test_export_refuses_non_drive_and_different_shared_parents(self):

@@ -990,7 +990,7 @@ def run_interruption_scenarios(
         pb_outcome = read_run_artifact(pb_client.state_dir, pb_run_id, "outcome.json")
         pb_log = pb_client.state_dir / "runs" / (pb_run_id or "") / "output.ndjson"
         pb_log_shows_sigint = pb_log.is_file() and (
-            "signal received: interrupt" in pb_log.read_text(encoding="utf-8").lower()
+            "signal received: interrupt" in pb_log.read_text(encoding="utf-8", errors="replace").lower()
         )
         pb_stopped_ready = (
             pb_run_id != pb_initial_run["id"] and is_stopped_ready(pb_status_after, pb_run, pb_outcome)

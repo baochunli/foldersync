@@ -206,7 +206,7 @@ independent clients and omits cross-account recovery.
 | Edit versus delete | The competing edit survives and the pre-delete bytes remain recoverable. |
 | Offline return | A stale client preserves its competing edit without resurrecting an unrelated deletion. |
 | Deletion guard | Four local deletions stop the mapping and preserve the Drive inventory. |
-| Interruption | Confirm an externally signaled SIGINT landed mid-transfer and check the partial batch and preserved workdir. The Drive runner currently checks for the recovery-hold branch. |
+| Interruption | Confirm SIGINT reached the active child while the batch was partially transferred and that the batch was still incomplete after exit. Verify `Stopped`, readiness `Ready`, and a preserved workdir. Both normal `--resilient --recover` runs must reuse that workdir and match the complete truth set by path and SHA-256 on Drive and locally. The second run must finish cleanly. |
 | Rename versus edit | The renamed baseline and the edited version both survive. |
 | Drive-side edit | An upload through the connected account, outside a client, propagates and preserves the earlier bytes. |
 | Delayed upload | Either edit can become the live file on Drive and both clients. The evidence records the winner and where to find the overwritten version. |
