@@ -102,8 +102,15 @@ again before launch.
 - **Live local evidence:** The existing per-volume APFS stream drives a
   45-second quiet period capped at five minutes. The pre-run fence preserves
   ambiguous events during bisync, so a download can cause a coalesced
-  follow-up. Shared drives and unsupported volumes use the fallback schedule.
-  The 24-hour full check and all endpoint and deletion guards still apply.
+  follow-up.
+- **Periodic safety checks:** An eligible mapping uses an hourly cadence
+  while its local journal is healthy and the account has fresh, valid Drive
+  change evidence. If that evidence or the journal becomes unavailable, the
+  configured fallback interval (five minutes by default) applies. Shared
+  drives, network volumes, and non-Drive remotes always use the configured
+  interval. A watched check that skips bisync reuses the account poll.
+  The 24-hour full-check deadline and all endpoint and deletion guards for
+  actual syncs still apply.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
   bounded, nonblocking `SyncSender::try_send` with drop accounting. Recognized

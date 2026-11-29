@@ -111,12 +111,15 @@ Drive edits normally start syncing in about two minutes once Drive reports
 them. Queued work and transfer size can add time. Watching pauses while your
 Mac sleeps or is offline.
 
-Choose the **Fallback schedule** in Mapping Detail. The default is five minutes.
-Shared drives and network volumes use that schedule. Detail shows change notices
-and recent check times. Overview and Detail show the estimated next check or
-retry. Activity shows the queue and why a change-triggered sync started.
-A fallback check can skip a full scan when both sides are unchanged. Detail
-and Activity show the skipped check and the last full check.
+When live watching is working on both sides, FolderSync runs a safety check
+once an hour. If watching becomes unavailable, the **Fallback schedule** in
+Mapping Detail applies right away. It defaults to five minutes and also applies
+to shared drives and network volumes. Detail shows the cadence, recent check
+times, and why watching is unavailable. Overview and Detail show the estimated
+next check or retry. Activity shows the queue and why a change-triggered sync
+started. Checks that find no changes can skip a full scan. Recent skips appear
+in the diagnostics export. Activity omits them and **Last run** keeps its
+previous time.
 
 After **Stop**, local and Drive edits wait for the next scheduled continuation,
 which checks both folders. For a stopped regular sync, **Sync now** can start

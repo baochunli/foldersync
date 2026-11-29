@@ -3922,6 +3922,8 @@ fn make_mapping(
             local_checked_at: Some(chrono::Utc::now()),
             drive_checked_at: Some(chrono::Utc::now()),
         }),
+        change_watch_unavailable_reason: (id == "family")
+            .then(|| "Google Drive changes can't be watched for shared drives.".to_owned()),
         scheduling_enabled: state.readiness() == Readiness::Ready,
         filter_migration_held: false,
         volume_issue: None,

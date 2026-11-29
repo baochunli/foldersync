@@ -34,6 +34,7 @@ pub(super) struct DriveWatch {
     next: Option<DateTime<Utc>>,
     resume_poll_until: Option<DateTime<Utc>>,
     pub last_checked: Option<DateTime<Utc>>,
+    bearer_valid_until: Option<DateTime<Utc>>,
     failures: u32,
     pub unsupported: bool,
 }
@@ -47,6 +48,7 @@ impl DriveWatch {
             next: None,
             resume_poll_until: None,
             last_checked: None,
+            bearer_valid_until: None,
             failures: 0,
             unsupported: false,
         }
@@ -71,6 +73,39 @@ impl DriveWatch {
                 .is_some_and(|at| now >= at && now - at < ROOT_PROOF_INTERVAL)
     }
 
+    fn fresh_through(
+        &self,
+        store: &SqliteStateStore,
+        now: DateTime<Utc>,
+        grace: TimeDelta,
+    ) -> Result<bool, ManagerError> {
+        Ok(self.failures == 0
+            && !self.unsupported
+            && self.cursor.is_some()
+            && self.proof.root_at.is_some()
+            && self.bearer_valid_until.is_some_and(|until| now < until)
+            && self
+                .last_checked
+                .is_some_and(|at| now >= at && now - at <= WATCH_POLL_INTERVAL + grace)
+            && self.cursor == store.drive_change_cursor(&self.account.id)?)
+    }
+
+    // A healthy poll and the scheduler tick both land near the 90-second
+    // boundary. Give the account poll one tick to renew before admitting
+    // mapping fallbacks. Failed polls never get this turn.
+    pub fn renewal_due(
+        &self,
+        guard: &SharedState,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ManagerError> {
+        Ok(self.next.is_some_and(|next| now >= next)
+            && self.fresh_through(
+                &guard.store,
+                now,
+                TimeDelta::from_std(SCHEDULE_TICK).expect("schedule tick fits in TimeDelta"),
+            )?)
+    }
+
     pub fn expire_bearer(&mut self, now: DateTime<Utc>) {
         if self
             .proof
@@ -85,9 +120,14 @@ impl DriveWatch {
     fn finish(&mut self, now: DateTime<Utc>, result: &WatchObservation) {
         self.resume_poll_until = None;
         match result {
-            Ok(_) => {
+            Ok((_, dirty)) => {
                 self.failures = 0;
-                self.last_checked = Some(now);
+                self.last_checked = dirty.is_some().then_some(now);
+                self.bearer_valid_until = self
+                    .proof
+                    .token
+                    .as_ref()
+                    .and_then(|token| bearer_valid_until(token.expiry()));
                 self.unsupported = false;
                 self.next = Some(now + WATCH_POLL_INTERVAL);
             }
@@ -105,8 +145,14 @@ impl DriveWatch {
 }
 
 fn usable(expiry: &str, now: DateTime<Utc>) -> bool {
+    bearer_valid_until(expiry).is_some_and(|until| now < until)
+}
+
+fn bearer_valid_until(expiry: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(expiry)
-        .is_ok_and(|expiry| expiry.with_timezone(&Utc) > now + TOKEN_MARGIN)
+        .ok()?
+        .with_timezone(&Utc)
+        .checked_sub_signed(TOKEN_MARGIN)
 }
 
 fn poll(
@@ -461,6 +507,59 @@ pub(super) fn watch_candidate(guard: &SharedState, mapping: &MappingRecord) -> b
             .is_some_and(|volume| volume.filesystem.eq_ignore_ascii_case("apfs"))
 }
 
+pub(super) fn fallback_reason(
+    guard: &SharedState,
+    mapping: &MappingRecord,
+    now: DateTime<Utc>,
+    has_recovery: bool,
+) -> Result<Option<&'static str>, ManagerError> {
+    if mapping.remote_endpoint_kind != "drive_remote" {
+        return Ok(Some("Live watching is available for Google Drive folders."));
+    }
+    if !guard.live_online {
+        return Ok(Some("This Mac is offline."));
+    }
+    if !watch_candidate(guard, mapping) {
+        return Ok(Some("Changes on this disk can't be watched."));
+    }
+    if has_recovery {
+        return Ok(Some("Review the sync recovery details to resume watching."));
+    }
+    if let Some(watch) = guard.drive_watches.get(&mapping.account_id)
+        && guard.store.get_account(&mapping.account_id)?.as_ref() == Some(&watch.account)
+    {
+        if watch.unsupported {
+            return Ok(Some(
+                "Google Drive changes can't be watched for shared drives.",
+            ));
+        }
+        if watch.fresh_through(&guard.store, now, TimeDelta::zero())? {
+            let local = guard
+                .schedules
+                .get(&mapping.id)
+                .filter(|s| s.local_checked_at.is_some())
+                .and_then(|s| s.local.as_ref());
+            if let Some(local) = local {
+                // A replaced stream is healthy for new events, but a sync
+                // must cover the gap before we can extend the fallback.
+                if guard
+                    .skip_baselines
+                    .get(&mapping.id)
+                    .is_some_and(|baseline| {
+                        mapping.active_generation_id.as_ref() == Some(&baseline.generation_id)
+                            && baseline.local.same_watch(local)
+                    })
+                {
+                    return Ok(None);
+                }
+                return Ok(Some("A sync is needed to start watching this folder."));
+            }
+            return Ok(Some("Changes on this Mac can't be watched right now."));
+        }
+    }
+    Ok(Some("Google Drive changes can't be watched right now."))
+}
+
 pub(super) fn watch_account(
     inner: &ManagerInner,
     account: &AccountRecord,
@@ -611,28 +710,19 @@ pub(super) fn watch_account(
     Ok(true)
 }
 
-fn remote_version(
+fn fresh_remote_version(
     inner: &ManagerInner,
     drive: &LockedDrive<'_>,
     mapping_id: &MappingId,
 ) -> Result<Option<i64>, ManagerError> {
+    let guard = inner.state.lock().unwrap();
+    if let Some(watch) = guard.drive_watches.get(&drive.account.id)
+        && watch.account == drive.account
+        && watch.fresh_through(&guard.store, inner.clock.now_utc(), TimeDelta::zero())?
     {
-        let guard = inner.state.lock().unwrap();
-        if let Some(watch) = guard.drive_watches.get(&drive.account.id) {
-            let now = inner.clock.now_utc();
-            let fresh = watch.account == drive.account
-                && watch.failures == 0
-                && watch.is_watching(now)
-                && watch
-                    .last_checked
-                    .is_some_and(|at| now >= at && now - at <= WATCH_POLL_INTERVAL)
-                && watch.cursor == guard.store.drive_change_cursor(&drive.account.id)?;
-            if fresh {
-                return guard.store.drive_change_version(mapping_id).map(Some);
-            }
-        }
+        return guard.store.drive_change_version(mapping_id).map(Some);
     }
-    Ok(observe_remote(inner, drive, mapping_id))
+    Ok(None)
 }
 
 pub(super) fn full_run_remote_version(
@@ -640,8 +730,9 @@ pub(super) fn full_run_remote_version(
     drive: &LockedDrive<'_>,
     mapping_id: &MappingId,
 ) -> Option<i64> {
-    match remote_version(inner, drive, mapping_id) {
-        Ok(version) => version,
+    match fresh_remote_version(inner, drive, mapping_id) {
+        Ok(Some(version)) => Some(version),
+        Ok(None) => observe_remote(inner, drive, mapping_id),
         Err(error) => {
             eprintln!("Could not read Drive change evidence: {error}");
             None
@@ -809,13 +900,22 @@ pub(super) fn try_skip(
     };
     if drive.request.engine().sha256() != baseline.engine_sha256
         || rclone_adapter::verify_binary_integrity(drive.request.engine()).is_err()
-        || verify_drive_generation(&drive, &mapping, &generation).is_err()
+        || verify_drive_generation_configuration(&drive, &mapping, &generation).is_err()
     {
         return Ok(());
     }
-    if remote_version(inner, &drive, &mapping.id)? != Some(baseline.remote_version)
-        || !local_clean()
-    {
+    let version = match fresh_remote_version(inner, &drive, &mapping.id)? {
+        // The account poll already checked the root and committed every
+        // mapping's change version. No remote preflight is needed to do no work.
+        Some(version) => Some(version),
+        None => {
+            if verify_drive_generation(&drive, &mapping, &generation).is_err() {
+                return Ok(());
+            }
+            observe_remote(inner, &drive, &mapping.id)
+        }
+    };
+    if version != Some(baseline.remote_version) || !local_clean() {
         return Ok(());
     }
     let current_volume = observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding);

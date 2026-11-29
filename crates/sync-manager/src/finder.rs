@@ -654,6 +654,7 @@ mod tests {
             next_poll_at: None,
             retry_at: None,
             change_watch: None,
+            change_watch_unavailable_reason: None,
             active_generation_id: None,
             active_generation_fingerprint: None,
             last_run_id: None,

@@ -572,7 +572,7 @@ fn render_detail(
     let current_sched_val = m.schedule_minutes.to_string();
     let sched_label = format!("Every {} minutes", m.schedule_minutes);
     let sched_select = select()
-        .accessibility_label("Schedule interval")
+        .accessibility_label("Fallback schedule")
         .items(vec![
             SelectItem::new("5", "Every 5 minutes"),
             SelectItem::new("15", "Every 15 minutes"),
@@ -646,23 +646,38 @@ fn render_detail(
             .text_color(p.fg)
             .into_element()
     };
-    let watch_rows = if scheduling == "Automatic sync on" {
-        m.change_watch.as_ref().map(|watch| {
-            let status = if let Some(due) = watch.pending_at {
-                let clock = ctrl.schedule_clock;
-                dynamic(move || {
-                    let remaining = (due - clock.get()).num_seconds().max(0);
-                    let label = if remaining == 0 {
-                        "Change noticed — waiting to sync".to_owned()
-                    } else {
-                        format!("Change noticed — syncing in {remaining} s")
-                    };
-                    text(label).text_color(p.fg).into_element()
-                })
-                .into_element()
-            } else {
-                text("Watching for changes").text_color(p.fg).into_element()
-            };
+    let watch = m.change_watch.as_ref();
+    let fallback_reason = m.change_watch_unavailable_reason.as_ref();
+    let watch_rows = if scheduling == "Automatic sync on"
+        && (watch.is_some() || fallback_reason.is_some())
+    {
+        let pending = watch.and_then(|watch| watch.pending_at).map(|due| {
+            let clock = ctrl.schedule_clock;
+            dynamic(move || {
+                let remaining = (due - clock.get()).num_seconds().max(0);
+                let label = if remaining == 0 {
+                    "Change noticed — waiting to sync".to_owned()
+                } else {
+                    format!("Change noticed — syncing in {remaining} s")
+                };
+                text(label).text_color(p.fg).into_element()
+            })
+            .into_element()
+        });
+        let cadence = match fallback_reason {
+            Some(reason) => view()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(format!("Safety check every {} min", m.schedule_minutes)).text_color(p.fg),
+                )
+                .child(text(reason.clone()).text_color(p.muted))
+                .into_element(),
+            None => text("Watching for changes · safety check every hour")
+                .text_color(p.fg)
+                .into_element(),
+        };
+        let check_times = watch.map(|watch| {
             let check_label = |at: Option<chrono::DateTime<chrono::Utc>>| {
                 at.map(|at| {
                     at.with_timezone(&chrono::Local)
@@ -674,7 +689,6 @@ fn render_detail(
             view()
                 .flex_col()
                 .gap(px(KV_ROW_GAP))
-                .child(kv_row("Changes", status))
                 .child(kv_row(
                     "Last check on this Mac",
                     text(check_label(watch.local_checked_at))
@@ -688,7 +702,22 @@ fn render_detail(
                         .into_element(),
                 ))
                 .into_element()
-        })
+        });
+        Some(
+            view()
+                .flex_col()
+                .gap(px(KV_ROW_GAP))
+                .child(kv_row(
+                    "Changes",
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(pending)
+                        .child(cadence),
+                ))
+                .children(check_times)
+                .into_element(),
+        )
     } else {
         None
     };
@@ -696,7 +725,19 @@ fn render_detail(
         .flex_1()
         .child(card_title("Schedule"))
         .child(view().flex_col().gap(px(KV_ROW_GAP))
-        .child(kv_row("Fallback schedule", sched_select.into_element()))
+        .child(kv_row(
+            "Fallback schedule",
+            view()
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
+                .child(sched_select)
+                .child(
+                    text("Used when live watching is unavailable.")
+                        .text_size(px(S_SMALL))
+                        .text_color(p.muted),
+                ),
+        ))
         .child(kv_row(
             "Automatic sync",
             text(scheduling)
