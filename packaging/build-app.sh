@@ -6,7 +6,7 @@ set -euo pipefail
 #       at Contents/Helpers/rclone, plus its SHA-256 manifest at Contents/Resources/rclone-manifest.json
 #   (b) the Finder Sync extension at Contents/PlugIns/FolderSyncFinder.appex
 #   (c) verbatim third-party license/NOTICE files at Contents/Resources/Notices/
-#   (d) an optional application icon at Contents/Resources/AppIcon.icns
+#   (d) the application icon at Contents/Resources/AppIcon.icns
 # Then sign strictly inner -> outer (default ad hoc "-"; --sign <identity> for Developer ID)
 # and verify with `codesign --verify --deep --strict`.
 #
@@ -39,8 +39,9 @@ Options:
                       non-"-" enables --options runtime --timestamp)
   --arch <arch>       Target architecture: arm64 or x86_64 (default: host arch)
   --nsh-bin <path>    Path to pinned NSH 0.6.1 CLI (default: \$HOME/.local/bin/nsh)
-  --icon <path>       Optional PNG (at least 512x512) or .icns outside the repo,
-                      e.g. /path/to/FolderSync-icon.png (default: \$FOLDERSYNC_ICON)
+  --icon <path>       Override the app icon with a PNG (at least 512x512) or .icns
+                      outside the repo. Defaults to \$FOLDERSYNC_ICON if set,
+                      otherwise uses the bundled Twin Bridge icon.
   --dev-shared-dir    Create a fresh disposable state directory under <repo>/target/
                       with an absolute-path temporary exception for its finder/ child
   -h, --help          Show this help
@@ -143,14 +144,23 @@ PY
 validate_contained_in_target "target" "${REPO_ROOT}/target"
 validate_contained_in_target "--out" "$OUT_DIR"
 
-if [[ -n "$ICON_SOURCE" ]]; then
-  ICON_SOURCE="$(python3 - "$REPO_ROOT" "$ICON_SOURCE" <<'PY'
+ICON_SOURCE="$(python3 - "$REPO_ROOT" "$ICON_SOURCE" <<'PY'
 import sys
 from pathlib import Path
 
-repo, source = map(Path, sys.argv[1:])
+repo = Path(sys.argv[1])
+source = sys.argv[2]
+if not source:
+    packaging = repo / "packaging"
+    icon_dir = packaging / "icon"
+    icon = icon_dir / "FolderSync.icns"
+    if any(path.is_symlink() for path in (packaging, icon_dir, icon)) or not icon.is_file():
+        sys.exit("Error: bundled icon must be a regular file at packaging/icon/FolderSync.icns with no symlinked components.")
+    print(icon)
+    sys.exit(0)
+
 try:
-    icon = source.resolve(strict=True)
+    icon = Path(source).resolve(strict=True)
 except OSError as error:
     sys.exit(f"Error: cannot resolve icon input: {error}")
 if (not icon.is_file() or icon.is_relative_to(repo)
@@ -161,7 +171,6 @@ if icon.suffix.lower() not in {".png", ".icns"}:
 print(icon)
 PY
 )"
-fi
 
 if [[ ! -x "$NSH_BIN" ]]; then
   echo "Error: pinned NSH binary not found or not executable at $NSH_BIN" >&2
@@ -303,11 +312,9 @@ for notice_file in \
   fi
 done
 
-if [[ -n "$ICON_SOURCE" ]]; then
-  echo "==> Embedding application icon at Contents/Resources/AppIcon.icns"
-  cp "$BUNDLE_ICON" "${STAGED_APP}/Contents/Resources/AppIcon.icns"
-  plutil -replace CFBundleIconFile -string AppIcon "$APP_PLIST"
-fi
+echo "==> Embedding application icon at Contents/Resources/AppIcon.icns"
+cp "$BUNDLE_ICON" "${STAGED_APP}/Contents/Resources/AppIcon.icns"
+plutil -replace CFBundleIconFile -string AppIcon "$APP_PLIST"
 
 SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 SIGN_MODE="adhoc"

@@ -2318,6 +2318,7 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
         if measure_projects || projects_upload {
             // Synthetic nested folders in the Projects fixture (for example a/build/x.o).
             for (pattern, folder_count, file_count, bytes) in [
+                (".git/**", 1, 24, 20_000_000),
                 ("build/**", 28, DEMO_BUILD_FILES, DEMO_BUILD_BYTES),
                 ("Pods/**", 4, 111, 600_000_000),
                 (".venv/**", 1, 1, 100_000_000),

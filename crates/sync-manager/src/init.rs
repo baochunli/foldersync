@@ -808,6 +808,9 @@ pub(crate) fn archive_excluded(path: &str, exclusions: &BTreeSet<String>) -> boo
 }
 
 fn archive_pattern_excluded(path: &str, pattern: &str) -> bool {
+    if pattern == ".git/**" {
+        return matches_exclusion_pattern(path, pattern);
+    }
     let matches = |pattern: &str, path: &str| match pattern.strip_prefix('/') {
         Some(pattern) => rclone_glob_match(pattern, path),
         None => {
@@ -817,7 +820,7 @@ fn archive_pattern_excluded(path: &str, pattern: &str) -> bool {
                     .any(|(i, _)| rclone_glob_match(pattern, &path[i + 1..]))
         }
     };
-    // Preserve repository internals inside included project folders.
+    // Keep unrelated exclusions from stripping individual Git internals.
     let git_root = path
         .contains(".git")
         .then(|| {

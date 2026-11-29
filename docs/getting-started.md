@@ -37,7 +37,7 @@ Start with one small folder.**
    ```
 
 2. From the checkout, download and verify the pinned sync engine, then
-   build the app.
+   build the app with its bundled Twin Bridge icon.
 
    ```sh
    scripts/fetch-rclone.sh
@@ -121,11 +121,12 @@ them to Git.
    If both folders contain files, use a new empty destination and keep both
    existing copies while you decide which files to sync.
 
-   In **Choose what to include**, check
-   **Left out of Google Drive: build and cache folders**.
-   Matching build and cache folders, such as `build/` or `.venv/`, are checked
-   by default and left out of Google Drive. Clear a checkbox to upload that
-   folder type, or use the heading checkbox to change all suggestions.
+   In **Choose what to include**, review **Suggested exclusions**. Matching
+   folders such as `.git/`, `build/`, and `.venv/` start checked and are left out
+   of sync. Untick `.git/` to keep Git history, including in any ZIPs created
+   during setup. Standalone `.git` files used by worktrees or submodules stay
+   included under this rule. Use the heading checkbox to change all suggestions.
+   Existing mappings keep their saved exclusions until you change them.
    **Review** shows the file count and size of each suggestion still left out.
    Add custom patterns separated by spaces, commas, or new lines with **Add**
    or Return. While FolderSync checks a step, it shows what it is checking and

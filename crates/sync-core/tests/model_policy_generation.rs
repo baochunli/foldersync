@@ -10,9 +10,9 @@ use sync_core::{
     CloudCollection, ComparePolicy, ConfigGeneration, ConflictLoserNaming, ConflictPolicy,
     ConflictResolution, DEFAULT_ACTIVE_SCHEDULE_INTERVAL, DEFAULT_EXCLUSIONS,
     DEFAULT_MAX_DELETE_PERCENT, DeviceId, EngineCompatibility, GenerationId, Intent, LocalBinding,
-    Mapping, MappingId, MaxDeletePercent, RecoveryPolicy, RunId, SUPPORTED_FILE_POLICY_TABLE,
-    SupportedItemKind, SupportedTypesPolicy, ValidationErrorKind, VolumeIdentity, VolumeKind,
-    default_exclusion_patterns,
+    Mapping, MappingId, MaxDeletePercent, RecoveryPolicy, RunId, SUGGESTED_EXCLUSIONS,
+    SUPPORTED_FILE_POLICY_TABLE, SupportedItemKind, SupportedTypesPolicy, ValidationErrorKind,
+    VolumeIdentity, VolumeKind, default_exclusion_patterns,
 };
 
 fn sample_generation() -> ConfigGeneration {
@@ -122,6 +122,16 @@ fn policy_defaults_and_labels_match_plan() {
     assert!(supported.skip_drive_shortcuts);
     assert!(!supported.follow_symlinks);
     assert!(!supported.sync_empty_dirs);
+}
+
+#[test]
+fn git_directory_exclusion_is_suggested_but_optional() {
+    assert!(
+        SUGGESTED_EXCLUSIONS
+            .iter()
+            .any(|rule| rule.pattern == ".git/**")
+    );
+    assert!(!default_exclusion_patterns().contains(".git/**"));
 }
 
 #[test]
