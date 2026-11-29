@@ -2695,19 +2695,23 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
         .and_then(|id| snap.mapping(id))
         && let crate::contract::StatusModifier::StoppedFirstSync(stopped) = &mapping.modifier
     {
-        let mut status = card().child(card_title(stopped.status_text()));
+        let presented = mapping.presented_status(snap.active_run.as_ref(), snap.scheduling_paused);
+        let mut status = card().child(card_title(presented.status_line));
         if let Some(cause) = draft.first_sync_error.as_ref().or(stopped.cause.as_ref()) {
             status = status.child(text(cause.clone()).text_color(p.muted));
+        }
+        if mapping.uses_manual_first_sync_resume() {
+            status = status.child(super::stopped_first_sync_actions(
+                &ctrl,
+                &mapping.id,
+                &mapping.display_name,
+            ));
         }
         return view()
             .flex_col()
             .gap(px(14.0))
             .child(page_title(format!("First sync · {}", mapping.display_name)))
-            .child(status.child(super::stopped_first_sync_actions(
-                &ctrl,
-                &mapping.id,
-                &mapping.display_name,
-            )))
+            .child(status)
             .child(link_button("Back to Overview", S_SMALL, move || {
                 c_done.navigate(ScreenRoute::Overview)
             }));

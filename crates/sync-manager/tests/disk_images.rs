@@ -1170,7 +1170,7 @@ fn cross_volume_local_recovery_preserves_staging_and_pinned_rclone_backups() {
     manager.wait_until_idle(DEADLINE).unwrap();
     let id = MAPPING.into();
     let stopped = manager.list_runs(&id).unwrap().remove(0);
-    assert_eq!(stopped.outcome_kind.as_deref(), Some("first_sync_stopped"));
+    assert_eq!(stopped.outcome_kind.as_deref(), Some("stopped"));
     assert!(!fixture.local.join(name).exists());
     assert!(original.starts_with(&fragment));
     // Graceful Stop removes the partial. Restore the observed fragment to
@@ -1337,9 +1337,9 @@ fn unplug_case(phase: UnplugPhase) {
     );
     let state = &snapshot.mappings[0];
     assert_eq!(state.last_run_id.as_ref(), Some(&active.id));
-    assert_eq!(state.last_run_outcome, Some(RunOutcome::Interrupted));
-    assert_eq!(state.execution, Execution::Interrupted);
-    assert_eq!(state.readiness, Readiness::RecoveryRequired);
+    assert_eq!(state.last_run_outcome, Some(RunOutcome::Stopped));
+    assert_eq!(state.execution, Execution::Idle);
+    assert_eq!(state.readiness, Readiness::VolumeUnavailable);
     assert_eq!(finished.workdir_path, workdir);
     assert!(finished.workdir_path.is_dir() && finished.run_dir.join("outcome.json").is_file());
     assert!(finished.finished_at.is_some());
@@ -1365,21 +1365,7 @@ fn unplug_case(phase: UnplugPhase) {
         report.identity_check_detail
     );
     assert!(!report.workdir_files.is_empty());
-    assert_eq!(report.open_cases.len(), 1);
-    let case = &report.open_cases[0].case;
-    assert_eq!(case.reason_kind, "volume_disconnected");
-    assert_eq!(case.run_id.as_ref(), Some(&active.id));
-    assert_eq!(case.workdir_path.as_ref(), Some(&workdir));
-    let count = manager.list_runs(&mapping_id).unwrap().len();
-    assert!(
-        manager.run_now(MAPPING).is_err(),
-        "reconnect cleared the recovery hold"
-    );
-    assert_eq!(manager.list_runs(&mapping_id).unwrap().len(), count);
-    eprintln!(
-        "{UNPLUG}: persisted case={} workdir entries={:?}",
-        case.id, report.workdir_files
-    );
+    assert!(report.open_cases.is_empty());
 
     let inspection_dir = images.root.join("inspected");
     fs::create_dir(&inspection_dir).unwrap();
@@ -1416,7 +1402,7 @@ fn unplug_case(phase: UnplugPhase) {
         };
         preserve_partials(source, target, &inspection_dir, &names);
     }
-    manager.complete_recovery(MAPPING, true).unwrap();
+    manager.run_now(MAPPING).unwrap();
     let needs_review = assert_success_with_review(&manager, &names);
     fixture.verify("reviewed recovery");
     if needs_review {

@@ -579,10 +579,14 @@ fn mapping_row(
                 .tabular_nums(),
         )
         .child(if m.last_completed_label != "Never" {
-            text("last completed")
-                .text_size(px(S_SMALL))
-                .text_color(p.muted)
-                .into_element()
+            text(if m.was_stopped() {
+                "last run"
+            } else {
+                "last completed"
+            })
+            .text_size(px(S_SMALL))
+            .text_color(p.muted)
+            .into_element()
         } else {
             view().into_element()
         });
@@ -598,10 +602,7 @@ fn mapping_row(
         .justify_end()
         .gap(px(6.0));
 
-    if matches!(
-        m.modifier,
-        crate::contract::StatusModifier::StoppedFirstSync(_)
-    ) {
+    if m.uses_manual_first_sync_resume() {
         col_actions = col_actions.child(super::stopped_first_sync_actions(
             &ctrl,
             &m.id,
@@ -689,7 +690,7 @@ fn mapping_row(
             )
             .test_id(&format!("force-stop-{}", m.id)),
         );
-    } else {
+    } else if !m.was_stopped() || m.state.readiness() != Readiness::NeedsInitialization {
         let ctrl_sync = ctrl.clone();
         let id_sync = m.id.clone();
         col_actions = col_actions.child(

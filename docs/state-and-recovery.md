@@ -7,9 +7,11 @@ directory after an interrupted run and keep recovery copies separate from live
 sync trees.
 
 After a crash or disconnect, revalidate endpoints and volume identity before
-continuing. A missing or damaged work directory, a deletion-guard abort, an
-interrupted run, or a change to a mapping's identity requires an explicit
-recovery decision. Initialization and resync are deliberate actions.
+continuing. An app-requested stop can continue on schedule once the child
+has exited and state checks pass. A failed continuation, damaged state
+without a safe continuation path, or a deletion-guard abort requires review.
+Identity changes must be resolved before another run. A new initialization or
+resync requires a deliberate decision.
 
 ## Implemented state dimensions (`sync-core`)
 
@@ -27,18 +29,18 @@ as three separate dimensions:
 | Action | Implemented transition |
 | --- | --- |
 | `CloseWindow` | No mapping state change; manager continues running. |
-| `Pause` | Sets `Intent::Paused`; cancels a `Queued` run to `Idle` but lets a `Running` or `Stopping` run finish. |
+| `Pause` | Sets `Intent::Paused`, cancels a `Queued` run to `Idle`, and moves a `Running` run to `Stopping` with a graceful stop request. |
 | `Resume` | Sets `Intent::Enabled` and requests an automatic check when the mapping is eligible. |
 | `RunNow` | Transitions `Idle` to `Queued` (`ScheduleRun`) only when `Ready` and `Enabled`. |
 | `StopRun` | Moves `Running` to `Stopping` (`RequestGracefulStop`) or `Queued` to `Idle`. |
-| `ForceStop` | Moves `Running` or `Stopping` to `Execution::Interrupted` and `Readiness::RecoveryRequired` (`ForceTerminateChild`). |
+| `ForceStop` | Requests immediate child termination (`ForceTerminateChild`) and waits for confirmed exit before another run can start. |
 | `QuitRequested` | Stops scheduling (`StopScheduling`); moves `Running` to `Stopping` (`StopSchedulingAndRequestGracefulStop`) and drops `Queued` back to `Idle` without altering `Intent`. |
 
 ## Observed outcomes and recovery invariants
 
 | Outcome (`RunOutcome`) | Implemented transition |
 | --- | --- |
-| `Success`, `SuccessWithConflicts`, `RetryableFailure` | `Execution::Idle`; preserves current `Readiness` and `Intent`. |
+| `Success`, `SuccessWithConflicts`, `RetryableFailure`, `Stopped` | Returns to `Execution::Idle` and preserves current `Readiness` and `Intent`. |
 | `AuthenticationFailure` | `Execution::Idle`; activates the `AuthenticationRequired` hold while preserving other unresolved holds. |
 | `VolumeMismatch` | `Execution::Idle`; activates only the `VolumeUnavailable` hold (reconnecting the verified known volume clears it without extra endpoint approval). |
 | `EndpointMismatch` | `Execution::Idle`; always activates the `EndpointChanged` hold (even while `VolumeUnavailable` is active); only `EndpointValidated` clears it. |
@@ -52,6 +54,45 @@ Key enforced invariants:
 - No transition clears `Intent::Paused` except `UserAction::Resume`.
 - Once `Readiness::RecoveryRequired` is set, no user action or other event clears it except `ObservedEvent::RecoveryCompleted`.
 - `status_text` reports explicit household status (`"Waiting for <volume>"`, `"Scanning <name>"`, `"Last completed at HH:MM"`, `"Completed with conflicts"`, `"Recovery required"`) and never claims `"Everything is up to date"`.
+
+## Stopping and continuing a sync
+
+**Stop** requests a graceful exit. **Force stop** terminates the child when
+waiting for that exit is impractical. A run stopped by FolderSync records
+`stopped` after the child exits. Stop preserves the mapping's enabled or paused
+intent. **Pause** requests the same graceful stop and holds that mapping
+until **Resume**. Mapping Detail shows **Stopped — will continue at**
+followed by the next scheduled time when one is available. **Sync now** can
+start a stopped regular sync immediately if the mapping is eligible.
+
+After a stop, the manager can remove a stale bisync lock only after confirming
+that it belonged to the exact child and that the child has exited. It preserves
+a copy of the lock. Regular syncs use `--resilient --recover` on the next run
+after the usual endpoint and volume checks. FolderSync opens a recovery case if
+the run fails in a way that needs review or there is no safe way to resume from
+the preserved work directory.
+
+In rclone 1.76.0, bisync compares fresh listings against the last usable
+baseline. After an abrupt exit, if a current listing is missing, `--recover`
+validates and restores both `.lst-old` files when available. This fallback
+is triggered by missing listings, so corrupt current listings can still
+prevent continuation. The new scan writes fresh `.lst-new` staging files.
+An abrupt stop can leave a lock that bisync rejects on the next run.
+If rclone is forced to exit while writing a file, it can also leave a
+temporary `.partial` file in the destination. The normal continuation can
+see that file as a new file and copy it to the other folder. This is a
+limitation of forced stops during an unfinished write.
+[Bisync recovery](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/operations.go#L295-L345),
+[listing generation](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/march.go#L26-L71),
+[lock handling](https://github.com/rclone/rclone/blob/e982ff36668f5130d94b4f70409babb3d964df42/cmd/bisync/lockfile.go#L27-L61).
+
+A stopped first sync uses the existing resume path at the next scheduled
+time. It revalidates the original setup and checks files already copied
+before continuing. Manual pause and other readiness holds still apply.
+
+On startup, FolderSync closes legacy graceful-interruption cases for regular
+syncs when the current listings pass validation and no bisync lock remains.
+It records the note `Closed automatically: graceful stop, work folder healthy`.
 
 ## Durable state layout and exclusive locking (`sync-manager`)
 
@@ -168,11 +209,10 @@ the real application directory.
   back to the worker; tests and demo mode inject `RecordingSystemActions`.
 - **Single controlled-stop Quit:** Tray Quit, ⌘Q, and `on_quit_request` share
   one handler that prompts when a run is active, displays an honest `"Stopping…"`
-  state, pauses scheduling, requests graceful stop, waits up to the bounded
-  timeout, persists `Interrupted` / `RecoveryRequired` (`shutdown_timeout`) if
-  the child does not exit before timeout (blocking new jobs on restart while
-  that child remains alive), and delivers `QuitReady` without blocking on a
-  hung child thread.
+  state, suspends scheduling for shutdown, and requests a graceful stop.
+  If the bounded wait expires, FolderSync keeps the unfinished run and
+  delivers `QuitReady`. Startup reconciliation checks the child's identity
+  and whether it exited before scheduling another run.
 
 ## Run records, crash recovery, and orphan reconciliation
 
@@ -187,7 +227,7 @@ the real application directory.
    and again immediately before launch. The worker then checks the active run
    identity and cancellation under the mutex and holds it through spawn and
    the child identity commit. When **Stop** or **Force stop** cancels a claimed
-   run before launch, the manager records the interruption and starts the
+   run before launch, the manager records the stop and starts the
    next polling interval when the run is marked finished.
 2. **Post-spawn child identity:** Immediately after spawn, `sync-manager`
    commits `child_pid`, OS process start time (`proc_pidinfo(PROC_PIDTBSDINFO)`
@@ -199,8 +239,8 @@ the real application directory.
 3. **Startup reconciliation:** On every `SyncManager::open`, unfinished `runs`
    rows (`starting` or `running`) are reconciled against live OS processes,
    writing `outcome.json` and committing atomically in one SQLite transaction
-   (run terminal status + mapping hold + recovery case), and rewriting any
-   missing `outcome.json` on previously committed terminal rows:
+   for the terminal run status and any required mapping hold or recovery case.
+   It rewrites missing `outcome.json` files on previously committed terminal rows.
    - **Missing PID (crash between spawn and PID record):** Investigates
      surviving processes referencing the run's exact workdir and workdir `.lck`
      evidence, recording `orphan_ambiguous` (`reconciled_ambiguous`) and
@@ -210,15 +250,15 @@ the real application directory.
      `orphan_pid`), blocking the **global** worker from launching any second
      job on any mapping. FolderSync never kills processes by name.
    - **PID alive with different start time or conclusively different executable
-     (reused PID):** The reused PID is ignored and never signaled
-     (`reconciled_pid_reused`); the mapping enters `RecoveryRequired` with
-     `orphan_pid = None`.
+     (reused PID):** FolderSync leaves the unrelated process alone and checks
+     the preserved workdir as it would for a child that has exited.
    - **Inconclusive probe or identity comparison (e.g. permission denied,
      ` (deleted)` executable suffix, or canonicalization failure):** Treated as
      possibly alive (`orphan_still_alive = None`, `orphan_ambiguous`) and
      continues to block the global worker.
-   - **PID gone:** Run is marked interrupted (`reconciled_exited`), preserving
-     the workdir and opening a recovery case.
+   - **PID gone:** A healthy workdir allows the run to be recorded as stopped
+     and the mapping to continue on schedule. Damaged state that cannot be
+     resumed safely goes to recovery.
 4. **Durable holds and intent:** `Pause`, `Resume`, `StopRun`, `ForceStop`, and
    run outcomes (including deletion-guard aborts, recorded as
    `deletion_guard_aborted` recovery cases) commit to SQLite **before**
@@ -251,11 +291,12 @@ device-number bindings need setup review before another run.
   keeps the saved path until the user reviews setup.
 - The manager rechecks mounts every three seconds, including while rclone
   runs. It probes outside the state mutex and compares the current binding and
-  generation before applying the result. It records a disk loss before requesting a graceful stop. If a child
-  was running when the loss was detected, the run enters recovery even if
-  rclone reports success. The manager preserves the workdir and logs.
-  Reconnect revalidates the saved roots and markers. Manual pause and recovery
-  holds persist independently of disk availability.
+  generation before applying the result. It records a disk loss before
+  requesting a graceful stop and preserves the workdir and logs. If the child
+  already exited when FolderSync detects the loss, a healthy, unlocked
+  baseline allows automatic continuation. Reconnect revalidates the saved
+  roots and markers. Manual pause and recovery holds persist independently of
+  disk availability.
 - Launch requires the saved local binding marker, the collection's
   `RCLONE_TEST` access marker, writable local directories, and at least
   **100 MiB available** on the sync volume and each local recovery
@@ -347,11 +388,12 @@ rename it by hand. The next sync can apply the change again.
 
 ## Automatic scheduling
 
-The manager schedules verified mappings when they are Ready and Enabled. Active
-mappings default to a five-minute scan interval. For large archival mappings,
-start with the 15-minute archive preset and increase to 30 or 60 minutes if scans
-take a significant part of the interval. The interval is configurable from one
-minute to 24 hours.
+The manager schedules regular syncs when mappings are Ready and Enabled. A
+stopped first sync can also be scheduled through its checked resume path.
+Active mappings default to a five-minute scan interval. For large archival
+mappings, start with the 15-minute archive preset and increase to 30 or 60
+minutes if scans take a significant part of the interval. The interval is
+configurable from one minute to 24 hours.
 
 FSEvents on macOS and inotify on Linux supply local change hints. The manager
 waits for two quiet seconds after the latest hint and at least 30 seconds after the
@@ -367,11 +409,12 @@ The mapping snapshot exposes `next_poll_at` for its regular poll or
 `retry_at` during backoff. Times are available for eligible idle mappings.
 Local change hints can queue a run before its regular poll.
 
-Global **Pause scheduling** survives restart, holds automatic work, and leaves
-**Sync now** available for enabled mappings. Per-mapping **Pause** survives
-restart and reconnect and also blocks **Sync now** for that mapping. Neither
-pause stops the active job. SQLite schema 3 enables scheduling for existing
-generations with a recorded successful initialization.
+Global **Pause scheduling** survives restart and holds automatic work.
+Active runs can finish, and **Sync now** stays available for enabled mappings.
+Per-mapping **Pause** requests a graceful stop for that mapping's active run
+and holds both manual and automatic runs across restart and reconnect.
+SQLite schema 3 enables scheduling for existing generations with a
+recorded successful initialization.
 
 ## Changing exclusions
 

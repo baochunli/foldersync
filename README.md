@@ -99,13 +99,14 @@ and its [OFL-1.1 license](apps/sync-ui/assets/fonts/OFL.txt).
 
 Overview paths use a single line with a middle ellipsis when space is tight.
 The full path remains available in the accessibility label and mapping detail.
-Automatic scheduling starts after FolderSync verifies a mapping’s first sync.
-If it stops partway through, **Resume first sync** checks the files already
-copied and continues with the original folder selection. Keep the destination
-folder unchanged while the first sync is running.
-Choose its polling interval in the mapping’s **Schedule** section. Pause
-scheduling in the sidebar or menu bar. **Sync now** requests an on-demand run
-while scheduling is paused.
+Regular scheduling starts after FolderSync verifies a mapping’s first sync.
+If you stop the first sync, FolderSync checks the files already copied and
+continues with the original folder selection at the next scheduled time.
+Keep the destination folder unchanged until the first sync finishes.
+Choose its polling interval in the mapping’s **Schedule** section. Use
+**Pause scheduling** in the sidebar or menu bar to hold automatic runs.
+**Sync now** still works for eligible mappings. Use a mapping’s **Pause**
+button to stop its active run and hold the mapping until you resume it.
 Activity shows the pending run order. Overview and Mapping Detail show the
 estimated next check or retry when one is scheduled. Local changes can prompt
 an earlier check.

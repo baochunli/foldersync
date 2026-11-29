@@ -187,12 +187,23 @@ fn recovery_location_validates_overlap_symlinks_and_disconnected_volumes() {
 #[test]
 fn recovery_location_is_held_during_active_sync_and_recovery() {
     let fixture = Fixture::new();
-    let (manager, probe) = open_with_fixture_disk(&fixture);
+    let (manager, _) = open_with_fixture_disk(&fixture);
     let id = MappingId::new("notes");
     let (entered, running) = mpsc::channel();
+    let (exit, done) = mpsc::channel();
+    let done = Mutex::new(done);
     fixture.launcher.push_script(FakeLaunchScript {
-        wait_for_stop: true,
-        on_wait: Some(Arc::new(move || entered.send(()).unwrap())),
+        exit_status: rclone_adapter::ExitStatusInfo {
+            code: None,
+            signal: Some(9),
+        },
+        on_wait: Some(Arc::new(move || {
+            entered.send(()).unwrap();
+            done.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        })),
         ..Default::default()
     });
     manager.run_now(id.clone()).unwrap();
@@ -202,7 +213,7 @@ fn recovery_location_is_held_during_active_sync_and_recovery() {
     let busy_blocker = manager.snapshot().mappings[0]
         .recovery_change_blocker
         .clone();
-    probe.set(Mount::Missing);
+    exit.send(()).unwrap();
     manager.wait_until_idle(Duration::from_secs(10)).unwrap();
     assert_eq!(busy.unwrap_err().cause(), busy_blocker.unwrap());
     let held_blocker = manager.snapshot().mappings[0]
@@ -612,7 +623,7 @@ fn watcher_restores_a_verified_volume_without_clearing_manual_pause() {
 }
 
 #[test]
-fn watcher_stops_active_child_once_and_preserves_recovery_even_on_exit_zero() {
+fn watcher_stops_active_child_once_and_waits_for_the_bound_disk() {
     use std::sync::mpsc;
 
     let fixture = Fixture::new();
@@ -643,11 +654,11 @@ fn watcher_stops_active_child_once_and_preserves_recovery_even_on_exit_zero() {
     let snapshot = manager.wait_until_idle(Duration::from_secs(8)).unwrap();
     assert_eq!(fixture.launcher.stop_calls(), 1);
     assert_eq!(fixture.launcher.force_stop_calls(), 0);
-    assert_eq!(snapshot.mappings[0].execution, Execution::Interrupted);
-    assert_eq!(snapshot.mappings[0].readiness, Readiness::RecoveryRequired);
+    assert_eq!(snapshot.mappings[0].execution, Execution::Idle);
+    assert_eq!(snapshot.mappings[0].readiness, Readiness::VolumeUnavailable);
     assert_eq!(
         snapshot.mappings[0].last_run_outcome,
-        Some(RunOutcome::Interrupted)
+        Some(RunOutcome::Stopped)
     );
     let run = manager.get_run(&run_id).unwrap().unwrap();
     assert_eq!(run.workdir_path, before.workdir_path);
@@ -656,8 +667,8 @@ fn watcher_stops_active_child_once_and_preserves_recovery_even_on_exit_zero() {
 
     probe.set(Mount::Connected);
     let snapshot = wait_for_snapshot(&manager, |s| s.mappings[0].volume_space.is_some());
-    assert_eq!(snapshot.mappings[0].readiness, Readiness::RecoveryRequired);
-    assert!(manager.run_now("notes").is_err());
+    assert_eq!(snapshot.mappings[0].readiness, Readiness::Ready);
+    assert_eq!(snapshot.mappings[0].counters.open_recovery_cases, 0);
 }
 
 #[test]
@@ -688,12 +699,17 @@ fn verified_resume_clears_a_first_sync_volume_loss_before_the_next_poll() {
     probe.set(Mount::Missing);
     let stopped = manager.wait_until_idle(Duration::from_secs(12)).unwrap();
     assert!(!stopped.mappings[0].scheduling_enabled);
+    assert_eq!(
+        stopped.mappings[0].last_run_outcome,
+        Some(RunOutcome::Stopped)
+    );
+    assert_eq!(stopped.mappings[0].readiness, Readiness::VolumeUnavailable);
+    assert_eq!(stopped.mappings[0].next_poll_at, None);
     assert!(
         stopped.mappings[0]
             .stopped_first_sync
             .as_ref()
-            .and_then(|stopped| stopped.cause.as_deref())
-            .is_some_and(|cause| cause.contains("disk disconnected"))
+            .is_some_and(|stopped| stopped.cause.is_none())
     );
 
     // Keep the watcher from clearing the gate. The resume worker can see the

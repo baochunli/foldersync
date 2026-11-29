@@ -11,7 +11,7 @@ use std::sync::Arc;
 use sync_core::archive::ArchiveCandidate;
 use sync_core::{
     AccountId, AvailableAction, CloudCollection, DEFAULT_EXCLUSIONS, Execution, Intent,
-    LastRunSummary, MappingId, MappingState, Readiness, RunId, SUGGESTED_EXCLUSIONS,
+    LastRunSummary, MappingId, MappingState, Readiness, RunId, RunOutcome, SUGGESTED_EXCLUSIONS,
     VolumeIdentity, VolumeKind, available_actions, status_text,
 };
 use sync_manager::{
@@ -20,6 +20,9 @@ use sync_manager::{
 };
 
 use sync_manager::StoppedFirstSync;
+
+pub(crate) const STOPPED_RUN_MESSAGE: &str =
+    "Stopped. Nothing was lost — the next sync picks up where this one stopped.";
 
 pub(crate) const SYNC_ALL_NOW_LABEL: &str = "Sync all now";
 
@@ -547,6 +550,17 @@ impl StatusLink {
 }
 
 impl MappingSnapshot {
+    pub(crate) fn was_stopped(&self) -> bool {
+        self.last_run
+            .is_some_and(|run| run.outcome == RunOutcome::Stopped)
+    }
+
+    pub(crate) fn uses_manual_first_sync_resume(&self) -> bool {
+        matches!(self.modifier, StatusModifier::StoppedFirstSync(_))
+            && (!self.was_stopped()
+                || (self.next_check.is_none() && self.state.intent == Intent::Enabled))
+    }
+
     pub(crate) fn recovery_change_blocker(&self) -> Option<&str> {
         self.recovery_change_blocker.as_deref().or(
             match (self.state.execution, self.state.readiness()) {
@@ -723,7 +737,7 @@ impl MappingSnapshot {
                 .unwrap_or_else(|| format!("{core_text} · 1m 04s"));
 
             let status_line = if intent == Intent::Paused {
-                format!("{run_line} · pauses after this run")
+                format!("{run_line} · pause requested")
             } else {
                 run_line
             };
@@ -737,6 +751,43 @@ impl MappingSnapshot {
                 secondary_link: None,
                 sync_now_enabled: false,
                 show_stop: true,
+                show_force_stop: false,
+                show_pause: intent == Intent::Enabled,
+                show_resume: intent == Intent::Paused,
+                is_draft: false,
+                needs_init: false,
+                sync_now_tooltip: None,
+            };
+        }
+
+        let first_sync = readiness == Readiness::NeedsInitialization
+            && matches!(&self.modifier, StatusModifier::StoppedFirstSync(stopped) if stopped.cause.is_none());
+        if self.was_stopped()
+            && execution == Execution::Idle
+            && (readiness == Readiness::Ready || first_sync)
+        {
+            let status_line = if intent == Intent::Paused {
+                "Stopped · paused by you".to_owned()
+            } else if let Some(check) = self.next_check.filter(|_| !scheduling_paused) {
+                format!(
+                    "Stopped — will continue at {}",
+                    check.at.with_timezone(&chrono::Local).format("%H:%M")
+                )
+            } else {
+                "Stopped".to_owned()
+            };
+            return PresentedStatus {
+                pill_label: Some("Stopped".to_owned()),
+                pill_tone: Tone::Neutral,
+                icon: IconKind::Stop,
+                status_line,
+                why_line: Some(STOPPED_RUN_MESSAGE.to_owned()),
+                secondary_link: self
+                    .unreviewed_conflicts
+                    .as_ref()
+                    .map(|_| StatusLink::ShowConflicts),
+                sync_now_enabled: actions.contains(&AvailableAction::RunNow),
+                show_stop: false,
                 show_force_stop: false,
                 show_pause: intent == Intent::Enabled,
                 show_resume: intent == Intent::Paused,
