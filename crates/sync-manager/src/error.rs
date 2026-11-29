@@ -90,7 +90,21 @@ pub enum ManagerError {
     #[error(
         "Engine qualification failed: {0}. Next step: Run scripts/fetch-rclone.sh or reinstall FolderSync."
     )]
-    Qualification(#[from] QualificationError),
+    Qualification(QualificationError),
+}
+
+impl From<QualificationError> for ManagerError {
+    fn from(error: QualificationError) -> Self {
+        if matches!(error, QualificationError::BundleSignature { .. }) {
+            eprintln!("{error}");
+            return Self::Engine {
+                cause: "The installed FolderSync app is damaged or was copied over an older copy."
+                    .into(),
+                next_step: "Quit FolderSync, move it to the Trash, and install it again.".into(),
+            };
+        }
+        Self::Qualification(error)
+    }
 }
 
 fn format_validation_errors(errors: &[ValidationError]) -> String {
@@ -161,4 +175,22 @@ impl ManagerError {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sync_t37_signature_preflight_uses_plain_reinstall_copy() {
+    let error = ManagerError::from(QualificationError::BundleSignature {
+        path: "/Applications/FolderSync.app".into(),
+        reason: "a sealed resource is missing or invalid".into(),
+    });
+    assert_eq!(
+        error.cause(),
+        "The installed FolderSync app is damaged or was copied over an older copy."
+    );
+    assert_eq!(
+        error.next_step(),
+        "Quit FolderSync, move it to the Trash, and install it again."
+    );
+    assert!(!error.to_string().contains("sealed resource"));
 }

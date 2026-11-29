@@ -117,6 +117,17 @@ fn render_overview(ctrl: AppController, snap: &UiSnapshot) -> View {
                 ),
         );
 
+    if !snap.queue_order.is_empty() {
+        root = root.child(
+            text(format!("{} queued", snap.queue_order.len()))
+                .test_id("overview-queued")
+                .text_color(p.muted),
+        );
+    }
+    if snap.checking_folders {
+        root = root.child(text("Checking folders…").text_color(p.muted));
+    }
+
     // Scheduling paused banner (§5.2 variant + D1)
     if snap.scheduling_paused {
         let ctrl_resume_sched = ctrl.clone();

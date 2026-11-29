@@ -399,7 +399,7 @@ impl ArchiveJournal {
             ));
         }
         ensure_vacant(&root, &names.final_name)?;
-        check_space(&row.root, estimated_bytes)?;
+        check_space(&row.root, estimated_bytes, "the sync disk")?;
         check_stop(cancel)?;
         let holding = checked_holding(&row.root, &root, &row.original.path, folder, true)?
             .ok_or_else(|| reject("Could not create the archived originals folder"))?;
@@ -734,7 +734,7 @@ impl ArchiveJournal {
         if let Some(holding) = checked_holding(&root_path, &root, holding_path, subfolder, false)? {
             ensure_vacant(&holding, subfolder)?;
         }
-        check_space(&root_path, estimated_bytes)?;
+        check_space(&root_path, estimated_bytes, "the sync disk")?;
         let mut records = self.load()?;
         if records.contains_key(subfolder) {
             return Err(reject(format!(
@@ -1020,15 +1020,65 @@ fn same_volume(root: Identity, other: Identity) -> Result<(), ManagerError> {
     Ok(())
 }
 
-fn check_space(root: &Path, estimate: u64) -> Result<(), ManagerError> {
+/// Estimated temporary space needed and free space observed on the archive volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSpace {
+    pub required_bytes: u64,
+    pub free_bytes: u64,
+    pub volume_name: String,
+}
+
+impl ArchiveSpace {
+    pub fn shortage(&self) -> Option<String> {
+        (self.required_bytes > self.free_bytes).then(|| {
+            format!(
+                "Not enough space on {}: needs about {}, {} free.",
+                self.volume_name,
+                format_bytes(self.required_bytes),
+                format_bytes(self.free_bytes)
+            )
+        })
+    }
+}
+
+/// One safety margin covers the private ZIP and staging overhead for the batch.
+pub fn archive_space_required(zip_bytes: u64) -> u64 {
+    zip_bytes.saturating_add(SPACE_MARGIN)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    const TB: f64 = 1_000_000_000_000.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn check_space(
+    root: &Path,
+    estimate: u64,
+    volume_name: &str,
+) -> Result<(), ManagerError> {
     let (space, _) = crate::platform::space_and_writability(root)
         .map_err(|e| io_error("check space for the archive", e))?;
-    let required = estimate.saturating_add(SPACE_MARGIN);
-    if space.free_bytes < required {
-        return Err(reject(format!(
-            "The archive needs {required} bytes free ({estimate} estimated ZIP bytes and {SPACE_MARGIN} bytes of margin). There are {} bytes available",
-            space.free_bytes
-        )));
+    let budget = ArchiveSpace {
+        required_bytes: archive_space_required(estimate),
+        free_bytes: space.free_bytes,
+        volume_name: volume_name.into(),
+    };
+    if let Some(reason) = budget.shortage() {
+        return Err(reject(reason));
     }
     Ok(())
 }

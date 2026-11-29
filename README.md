@@ -59,11 +59,15 @@ With the same Developer ID signing identity and bundle ID, Keychain
 **Always Allow** and the **FolderSync Finder** setting normally carry over.
 
 Before replacing the app, choose **Pause scheduling**, let active runs
-finish, then choose **Quit FolderSync**. Move the old app to the Trash and
-copy the new bundle to Applications.
+finish, then choose **Quit FolderSync**. Moving the old bundle to the Trash
+keeps leftover files from invalidating the new app’s signature.
 
 ```sh
-ditto target/package/FolderSync.app /Applications/FolderSync.app
+if [ -e /Applications/FolderSync.app ] || [ -L /Applications/FolderSync.app ]; then
+  old_app_dir="$(mktemp -d "$HOME/.Trash/FolderSync-old.XXXXXX")" &&
+    mv /Applications/FolderSync.app "$old_app_dir/"
+fi &&
+  ditto target/package/FolderSync.app /Applications/FolderSync.app
 ```
 
 See the [release guide](docs/release.md) for interactive credential setup and
@@ -108,8 +112,9 @@ On a watched APFS mapping to a My Drive folder, local edits usually start a
 sync about 45 seconds after editing stops, with a five-minute cap if edits
 keep coming. FolderSync checks Google Drive about every 90 seconds per account.
 Drive edits normally start syncing in about two minutes once Drive reports
-them. Queued work and transfer size can add time. Watching pauses while your
-Mac sleeps or is offline.
+them. **Sync all now** queues ready folders immediately. Overview shows when
+FolderSync is checking folders and which ones are waiting their turn. Watching
+pauses while your Mac sleeps or is offline.
 
 When live watching is working on both sides, FolderSync runs a safety check
 once an hour. If watching becomes unavailable, the **Fallback schedule** in

@@ -102,6 +102,7 @@ struct TestRunner {
     runs: AtomicUsize,
     root_lists: AtomicUsize,
     drive_calls: AtomicUsize,
+    marker_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     next_token_config: Mutex<Option<Vec<u8>>>,
     bisync_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
@@ -131,17 +132,33 @@ impl ProcessRunner for TestRunner {
                             directory("Recovery", "recovery-id"),
                         ]
                     }
-                    "household:Data" => vec![directory("Research", "research-id")],
-                    "household:Recovery" => {
-                        vec![directory("research-id", "collection-recovery-id")]
-                    }
-                    "household:Recovery/research-id" => {
+                    "household:Data" => (0..9)
+                        .map(|i| {
+                            let suffix = if i == 0 { String::new() } else { i.to_string() };
+                            directory(
+                                &format!("Research{suffix}"),
+                                &format!("research-id{suffix}"),
+                            )
+                        })
+                        .collect(),
+                    "household:Recovery" => (0..9)
+                        .map(|i| {
+                            let suffix = if i == 0 { String::new() } else { i.to_string() };
+                            directory(
+                                &format!("research-id{suffix}"),
+                                &format!("collection-recovery-id{suffix}"),
+                            )
+                        })
+                        .collect(),
+                    path if path.starts_with("household:Recovery/research-id") => {
                         vec![directory("test-device", "device-recovery-id")]
                     }
-                    "household:Data/Research" => vec![serde_json::json!({
-                        "Name": ACCESS_MARKER_FILENAME, "Path": ACCESS_MARKER_FILENAME,
-                        "IsDir": false, "ID": "marker-id", "Size": self.marker.len(),
-                    })],
+                    path if path.starts_with("household:Data/Research") => {
+                        vec![serde_json::json!({
+                            "Name": ACCESS_MARKER_FILENAME, "Path": ACCESS_MARKER_FILENAME,
+                            "IsDir": false, "ID": "marker-id", "Size": self.marker.len() + 2 * path.trim_start_matches("household:Data/Research").len(),
+                        })]
+                    }
                     path => panic!("Unexpected fixture listing: {path}"),
                 };
                 script.lines.push(OutputLine {
@@ -152,11 +169,30 @@ impl ProcessRunner for TestRunner {
             }
             "copyto" => {
                 self.drive_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some((started, proceed)) = self.marker_gate.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 let source = args
                     .iter()
-                    .position(|arg| arg == "household:Data/Research/RCLONE_TEST")
+                    .position(|arg| {
+                        arg.to_str().is_some_and(|arg| {
+                            arg.starts_with("household:Data/Research")
+                                && arg.ends_with("/RCLONE_TEST")
+                        })
+                    })
                     .unwrap();
-                fs::write(&args[source + 1], &self.marker).unwrap();
+                let folder = args[source].to_str().unwrap();
+                let suffix = folder
+                    .trim_start_matches("household:Data/Research")
+                    .trim_end_matches("/RCLONE_TEST");
+                fs::write(
+                    &args[source + 1],
+                    self.marker
+                        .replace("research-id", &format!("research-id{suffix}"))
+                        .replace("Data/Research", &format!("Data/Research{suffix}")),
+                )
+                .unwrap();
             }
             "bisync" => {
                 let flag_path = |flag: &str| {
@@ -351,6 +387,7 @@ impl Fixture {
                 runs: AtomicUsize::new(0),
                 root_lists: AtomicUsize::new(0),
                 drive_calls: AtomicUsize::new(0),
+                marker_gate: Mutex::new(None),
                 next_token_config: Mutex::new(None),
                 bisync_gate: Mutex::new(None),
             }),
@@ -409,6 +446,57 @@ impl Fixture {
         )
         .unwrap();
         fs::read(encrypted).unwrap()
+    }
+
+    fn add_mappings(&self, count: usize) -> Vec<MappingId> {
+        let store = SqliteStateStore::open(&self.state.join("state.sqlite")).unwrap();
+        let template = store.get_mapping(&self.mapping).unwrap().unwrap();
+        let generation_template = active_generation(&store, &template).unwrap().unwrap();
+        let mut ids = vec![self.mapping.clone()];
+        for i in 1..count {
+            let mut mapping = template.clone();
+            let mut generation = generation_template.clone();
+            mapping.id = MappingId::new(format!("fixture-mapping-{i}"));
+            mapping.collection.display_path = format!("Data/Research{i}");
+            mapping.collection.folder_id = format!("research-id{i}");
+            mapping.local_binding.relative_dir = format!("local-{i}").into();
+            mapping.local_recovery_root = self.root.join(format!("recovery-{i}"));
+            mapping.remote_endpoint_value = format!("household:Data/Research{i}");
+            mapping.cloud_recovery_path = format!("household:Recovery/research-id{i}");
+            generation.id = GenerationId::new(format!("fixture-generation-{i}"));
+            generation.mapping_id = mapping.id.clone();
+            mapping.active_generation_id = Some(generation.id.clone());
+            generation.config.path1 = mapping.local_binding.resolved_path();
+            generation.config.path2 = mapping.remote_endpoint_value.clone();
+            generation.config.selected_folder_id = mapping.collection.folder_id.clone();
+            generation.config.local_binding = mapping.local_binding.clone();
+            generation.fingerprint = generation.config.fingerprint().to_hex();
+            let generation_root = self
+                .state
+                .join("mappings")
+                .join(mapping.id.as_str())
+                .join("generation-1");
+            generation.workdir_path = generation_root.join("bisync");
+            generation.filters_file_path = generation_root.join("filters.txt");
+            for dir in [
+                &generation.config.path1,
+                &mapping.local_recovery_root,
+                &generation.workdir_path,
+            ] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            fs::write(&generation.filters_file_path, "").unwrap();
+            fs::write(
+                generation.config.path1.join(ACCESS_MARKER_FILENAME),
+                AccessMarker::from_collection(&mapping.collection).format(),
+            )
+            .unwrap();
+            store.insert_mapping(&mapping).unwrap();
+            store.insert_generation(&generation).unwrap();
+            write_binding_marker(&self.state, &generation).unwrap();
+            ids.push(mapping.id);
+        }
+        ids
     }
 
     fn open(&mut self, drive_feed: DriveFeed) {
@@ -1085,6 +1173,121 @@ fn review2_sync_all_cancels_a_live_poll_before_endpoint_preflight() {
     assert!(
         matches!(outcome, CommandOutcome::ReadyMappingsQueued { mapping_ids } if mapping_ids.len() == 1)
     );
+}
+
+#[test]
+fn sync_t37_sync_all_queues_nine_before_drive_checks() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let ids = fx.add_mappings(9);
+    let (feed, requests) = server(&[]);
+    fx.open(feed);
+    let inner = &fx.manager().inner;
+    let control = ProcessControl::default();
+    let held = inner.accounts.locked_drive(&fx.account, &control).unwrap();
+    let accepted = fx.manager().sync_ready_mappings().unwrap();
+    assert_eq!(accepted.snapshot.queue_order, ids);
+    assert!(
+        accepted
+            .snapshot
+            .mappings
+            .iter()
+            .all(|row| row.execution == Execution::Queued)
+    );
+    assert_eq!(fx.runner.drive_calls.load(Ordering::SeqCst), 0);
+    drop(held);
+    fx.idle();
+    assert_successful_queue(&fx, &ids);
+    assert_eq!(fx.runner.drive_calls.load(Ordering::SeqCst), 7 * ids.len());
+    assert!(requests.join().unwrap().is_empty());
+}
+
+#[test]
+fn sync_t37_scheduled_and_dirty_jobs_wait_for_another_marker_check() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let ids = fx.add_mappings(3);
+    let (feed, requests) = server(&[(200, ROOT), (200, CLEAN)]);
+    fx.open(feed);
+    fx.seed_live();
+    fx.manager()
+        .set_schedule_interval(fx.mapping.clone(), 60)
+        .unwrap();
+    assert!(fx.poll_live());
+    let inner = &fx.manager().inner;
+    let (started, marker_started) = mpsc::channel();
+    let (release_marker, proceed) = mpsc::channel();
+    *fx.runner.marker_gate.lock().unwrap() = Some((started, proceed));
+    thread::scope(|scope| {
+        let checking = scope.spawn(|| read_mapping_check(inner, &fx.mapping, false).unwrap());
+        marker_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mut guard = inner.state.lock().unwrap();
+            for id in &ids[1..] {
+                guard
+                    .schedules
+                    .get_mut(id)
+                    .unwrap()
+                    .notice(fx.clock.now_utc(), ChangeCause::Local);
+            }
+        }
+        fx.advance(TimeDelta::seconds(61));
+        fx.tick();
+        let queued = {
+            let guard = inner.state.lock().unwrap();
+            guard
+                .job_queue
+                .iter()
+                .map(|job| job.change_cause)
+                .collect::<Vec<_>>()
+        };
+        let while_checking = fx.manager().wait_until_idle(Duration::from_millis(300));
+        release_marker.send(()).unwrap();
+        assert!(checking.join().unwrap().endpoints.unwrap().is_ok());
+        assert_eq!(
+            queued,
+            [None, Some(ChangeCause::Local), Some(ChangeCause::Local)]
+        );
+        assert!(
+            while_checking.is_err(),
+            "the jobs drained while the marker owned the account: {while_checking:?}"
+        );
+    });
+    fx.idle();
+    assert_successful_queue(&fx, &ids);
+    assert_eq!(requests.join().unwrap().len(), 2);
+}
+
+fn assert_successful_queue(fx: &Fixture, ids: &[MappingId]) {
+    let results = {
+        let guard = fx.manager().inner.state.lock().unwrap();
+        ids.iter()
+            .map(|id| {
+                (
+                    guard.store.list_runs_for_mapping(id).unwrap(),
+                    guard.schedules[id].retry_at,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (id, (rows, retry_at)) in ids.iter().zip(results) {
+        assert_eq!(rows.len(), 1, "{id}: {rows:?}");
+        assert_eq!(
+            rows[0].outcome_kind.as_deref(),
+            Some("success"),
+            "{id}: {rows:?}"
+        );
+        assert!(retry_at.is_none());
+    }
+    let started = fx
+        .manager()
+        .recent_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ManagerEvent::RunStarted { mapping_id, .. } => Some(mapping_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started, ids);
+    assert_eq!(fx.runs(), ids.len());
 }
 
 #[test]

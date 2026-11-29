@@ -23,6 +23,7 @@ pub struct ArchiveLaterReview {
     fingerprint: String,
     original_bytes: u64,
     pub name_repairs: Vec<NameRename>,
+    pub space: crate::ArchiveSpace,
 }
 
 fn archive_error(cause: impl Into<String>) -> ManagerError {
@@ -176,6 +177,11 @@ fn local_review(
         fingerprint,
         original_bytes: inputs.original_bytes,
         name_repairs,
+        space: crate::ArchiveSpace {
+            required_bytes: crate::archive_space_required(estimated_zip_size(&inputs.files)),
+            free_bytes: volume.space.free_bytes,
+            volume_name: volume.display_name.clone(),
+        },
     })
 }
 
@@ -1094,6 +1100,7 @@ fn apply_archive(
     migration: &Migration<'_>,
     journal: &ArchiveJournal,
     restore: bool,
+    lock: QueuedAccountLock,
 ) -> Result<Option<(String, u64)>, ManagerError> {
     let mut pending = current_pending(journal)?;
     let folder = pending.original.subfolder.clone();
@@ -1135,7 +1142,29 @@ fn apply_archive(
         journal.finish_later(&folder, false)?;
         return Ok(None);
     }
-    let drive = migration.open_drive(&mapping, &generation)?;
+    let reviewed = if pending.data.zip_sha256.is_none() {
+        let reviewed = local_review(
+            migration.inner,
+            &mapping,
+            &mappings,
+            &generation,
+            &folder,
+            pending.data.chosen_root.as_deref(),
+            migration.control,
+        )?;
+        if reviewed.fingerprint != pending.data.fingerprint
+            || reviewed.holding_path != pending.original.path
+        {
+            return Err(changed(&folder));
+        }
+        if let Some(reason) = reviewed.space.shortage() {
+            return Err(archive_error(reason));
+        }
+        Some(reviewed)
+    } else {
+        None
+    };
+    let drive = migration.open_drive(&mapping, &generation, lock)?;
     let local_runner = ControlledProcessRunner {
         runner: migration.inner.accounts.process_runner(),
         control: migration.control,
@@ -1171,21 +1200,7 @@ fn apply_archive(
     } else {
         None
     };
-    if pending.data.zip_sha256.is_none() {
-        let reviewed = local_review(
-            migration.inner,
-            &mapping,
-            &mappings,
-            &generation,
-            &folder,
-            pending.data.chosen_root.as_deref(),
-            migration.control,
-        )?;
-        if reviewed.fingerprint != pending.data.fingerprint
-            || reviewed.holding_path != pending.original.path
-        {
-            return Err(changed(&folder));
-        }
+    if let Some(reviewed) = reviewed {
         let catch_up = migration.prepare(&generation.id, RunPurpose::Bisync(RunMode::Normal))?;
         let checked = (|| {
             if let Some(proof) = &pending.data.repair_proof {
@@ -1405,11 +1420,11 @@ fn apply_archive(
     Ok(Some((folder, pending.data.original_files)))
 }
 
-pub(super) fn run(migration: &Migration<'_>, restore: bool) {
+pub(super) fn run(migration: &Migration<'_>, restore: bool, lock: QueuedAccountLock) {
     let inner = migration.inner;
     let id = migration.mapping_id;
     let journal = ArchiveJournal::new(&inner.state_dir, id);
-    let result = apply_archive(migration, &journal, restore);
+    let result = apply_archive(migration, &journal, restore, lock);
     let stopped = migration.control.check().is_err();
     let now = inner.clock.now_rfc3339();
     let mut guard = inner.state.lock().unwrap();

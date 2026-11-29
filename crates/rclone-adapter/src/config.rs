@@ -418,6 +418,13 @@ pub struct AccountConfigLock {
     _in_process_guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
+/// Result of a nonblocking attempt to acquire an account configuration lock.
+pub enum AccountLockAttempt {
+    Acquired(AccountConfigLock),
+    InProcess,
+    External,
+}
+
 impl fmt::Debug for AccountConfigLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AccountConfigLock")
@@ -429,15 +436,29 @@ impl fmt::Debug for AccountConfigLock {
 impl AccountConfigLock {
     /// Acquires the blocking exclusive lock on `lock_path` (`accounts/<id>/config.lock`).
     pub fn acquire(lock_path: &Path) -> Result<Self, ConfigError> {
-        Self::acquire_inner(lock_path, false).map(|lock| lock.expect("blocking account lock"))
+        match Self::acquire_inner(lock_path, false)? {
+            AccountLockAttempt::Acquired(lock) => Ok(lock),
+            _ => unreachable!("blocking account lock"),
+        }
     }
 
     /// Attempts the same lock without waiting on a different account operation.
     pub fn try_acquire(lock_path: &Path) -> Result<Option<Self>, ConfigError> {
+        Ok(match Self::try_acquire_with_owner(lock_path)? {
+            AccountLockAttempt::Acquired(lock) => Some(lock),
+            _ => None,
+        })
+    }
+
+    /// Distinguishes an operation in this process from an external file lock.
+    pub fn try_acquire_with_owner(lock_path: &Path) -> Result<AccountLockAttempt, ConfigError> {
         Self::acquire_inner(lock_path, true)
     }
 
-    fn acquire_inner(lock_path: &Path, nonblocking: bool) -> Result<Option<Self>, ConfigError> {
+    fn acquire_inner(
+        lock_path: &Path,
+        nonblocking: bool,
+    ) -> Result<AccountLockAttempt, ConfigError> {
         if !lock_path.is_absolute() {
             return Err(ConfigError::InvalidInput {
                 field: "lock_path",
@@ -477,7 +498,9 @@ impl AccountConfigLock {
                 match (*ptr).try_lock() {
                     Ok(guard) => guard,
                     Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Ok(AccountLockAttempt::InProcess);
+                    }
                 }
             } else {
                 (*ptr).lock().unwrap_or_else(|e| e.into_inner())
@@ -512,7 +535,7 @@ impl AccountConfigLock {
             if ret != 0 {
                 let source = std::io::Error::last_os_error();
                 if nonblocking && source.kind() == std::io::ErrorKind::WouldBlock {
-                    return Ok(None);
+                    return Ok(AccountLockAttempt::External);
                 }
                 return Err(ConfigError::Io {
                     path: lock_path.to_path_buf(),
@@ -521,7 +544,7 @@ impl AccountConfigLock {
             }
         }
 
-        Ok(Some(Self {
+        Ok(AccountLockAttempt::Acquired(Self {
             file,
             lock_path: lock_path.to_path_buf(),
             _in_process_mutex: per_path_mutex,
@@ -1656,6 +1679,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_account_lock_distinguishes_other_threads_from_external_flock() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = sandbox.path().join("config.lock");
+        let local = AccountConfigLock::acquire(&path).unwrap();
+        assert!(matches!(
+            AccountConfigLock::try_acquire_with_owner(&path).unwrap(),
+            AccountLockAttempt::InProcess
+        ));
+        drop(local);
+
+        // A separate file description bypasses the adapter's in-process
+        // mutex and exercises the same flock conflict as another process.
+        let external = File::open(&path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        assert!(matches!(
+            AccountConfigLock::try_acquire_with_owner(&path).unwrap(),
+            AccountLockAttempt::External
+        ));
+        drop(external);
+        assert!(matches!(
+            AccountConfigLock::try_acquire_with_owner(&path).unwrap(),
+            AccountLockAttempt::Acquired(_)
+        ));
     }
 
     #[test]

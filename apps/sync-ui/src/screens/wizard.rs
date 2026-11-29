@@ -2665,6 +2665,7 @@ fn render_step_review(
     if !draft.name_renames.is_empty() || !draft.found_name_issues.is_empty() {
         root = root.child(card().child(render_name_checks(draft, show_all_name_renames)));
     }
+    let archive_space = draft.archive_space();
     if draft.selected_archives().next().is_some() {
         let mut archives = card().child(card_title("Upload as archives"));
         let (files, bytes) = draft.selected_archives().fold((0_u64, 0_u64), |acc, item| {
@@ -2682,6 +2683,14 @@ fn render_step_review(
             archives = archives.child(text(format!("{}.zip{choice}", item.name)).text_color(p.fg));
         }
         archives = archives.child(text(archive_file_summary(files, bytes)).text_color(p.fg));
+        if let Some(space) = &archive_space {
+            archives = archives.child(text(format!(
+                "Needs about {} free · {} free on {}",
+                crate::contract::format_bytes(space.required_bytes),
+                crate::contract::format_bytes(space.free_bytes),
+                space.volume_name,
+            )));
+        }
         archives = archives.child(text(
             "Each folder is replaced by one .zip in this folder and in Google Drive, so every Mac gets the same .zip. After first sync, you can move or delete the originals in Finder."
         ).text_color(p.muted))
@@ -2689,10 +2698,14 @@ fn render_step_review(
         root = root.child(archives);
     }
     root = root.child(details);
-    if draft.download_exceeds_free_space() {
+    if draft.first_sync_exceeds_free_space() {
         root = root.child(
             accented_card(p.err_bd)
-                .child(card_title("The selection exceeds available space"))
+                .child(card_title(
+                    archive_space
+                        .and_then(|space| space.shortage())
+                        .unwrap_or_else(|| "The selection exceeds available space".into()),
+                ))
                 .child(
                     text("Leave out more subfolders or choose a volume with more free space.")
                         .text_color(p.fg),
@@ -3240,7 +3253,7 @@ fn render_wizard_footer(
                 Some("Fix the failing location checks first")
             } else if !draft.recovery_valid() {
                 Some("Fix the failing recovery location checks first")
-            } else if draft.download_exceeds_free_space() {
+            } else if draft.first_sync_exceeds_free_space() {
                 Some("Leave out more subfolders or choose another volume")
             } else if !draft.archives_reviewed() {
                 Some("Resolve the archive checks first")

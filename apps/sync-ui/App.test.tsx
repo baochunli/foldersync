@@ -4,6 +4,14 @@ import { expect, open, test } from "nsh/test";
 
 const DESKTOP = { width: 1120, height: 760, platform: "macos" as const };
 
+test("Sync all shows queued folders immediately on Overview", async () => {
+  const app = await open(".", DESKTOP);
+  expect(app.shows("id:overview-queued")).toBe(false);
+  await app.press("id:sync-ready-btn");
+  expect(app.shows("id:overview-queued")).toBe(true);
+  expect(app.texts()).toContain("Queued");
+});
+
 test("Detail explains the watched safety check and the configured fallback", async () => {
   const app = await open(".", DESKTOP);
   await app.press("id:open-detail-documents");
@@ -261,6 +269,9 @@ test("Archive suggestions are selected individually and listed on Review", async
   await app.press("id:wizard-archive-untick-all");
   expect(app.texts()).toContain("No folders selected for archiving");
   await app.press("id:wizard-archive-tick-suggested");
+  await app.press("id:wizard-step-6");
+  expect(app.texts().join("\n")).toContain("Needs about 13.2 GB free");
+  await app.press("id:wizard-step-4");
   await app.press("id:subfolder-field-data");
   expect(app.shows("id:wizard-archive-Field-Data")).toBe(false);
   await app.press("id:subfolder-field-data");
@@ -269,6 +280,7 @@ test("Archive suggestions are selected individually and listed on Review", async
   await app.press("id:wizard-step-6");
   const review = app.texts().join("\n");
   expect(review).toContain("Upload as archives");
+  expect(review).toContain("Needs about 9.9 GB free");
   expect(review).toContain("Field-Data.zip");
   expect(review).not.toContain("Reports.zip");
   expect(review).toContain("4,000 files · 9.8 GB");

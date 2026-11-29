@@ -1423,24 +1423,7 @@ impl FolderSize {
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1_000.0;
-    const MB: f64 = 1_000_000.0;
-    const GB: f64 = 1_000_000_000.0;
-    const TB: f64 = 1_000_000_000_000.0;
-    let b = bytes as f64;
-    if b >= TB {
-        format!("{:.2} TB", b / TB)
-    } else if b >= GB {
-        format!("{:.1} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub use sync_manager::format_bytes;
 
 pub(crate) fn archive_progress_label(folder: &str, bytes: u64, total: u64) -> String {
     const GB: f64 = 1_000_000_000.0;
@@ -1576,6 +1559,7 @@ pub struct WizardDraft {
     pub archive_candidates: Vec<ArchiveCandidate>,
     pub archive_choices: ArchiveChoices,
     pub checked_archives: ArchiveChoices,
+    pub archive_required_bytes: u64,
     pub archive_holding_folder: Option<PathBuf>,
     pub archived_originals_root: Option<PathBuf>,
     pub archive_errors: Vec<String>,
@@ -1761,6 +1745,7 @@ impl WizardDraft {
         self.archive_candidates.clear();
         self.archive_choices.clear();
         self.checked_archives.clear();
+        self.archive_required_bytes = 0;
         self.archive_holding_folder = None;
         self.archived_originals_root = None;
         self.archive_errors.clear();
@@ -1956,12 +1941,34 @@ impl WizardDraft {
         true
     }
 
-    pub fn download_exceeds_free_space(&self) -> bool {
-        self.review_scenario == ReviewScenario::CloudToLocal
-            && self
-                .cloud_total_bytes
-                .zip(self.volume_free_bytes)
-                .is_some_and(|(needed, free)| needed > free)
+    pub fn archive_space(&self) -> Option<sync_manager::ArchiveSpace> {
+        if self.selected_archives().next().is_none() || self.archive_required_bytes == 0 {
+            return None;
+        }
+        Some(sync_manager::ArchiveSpace {
+            required_bytes: self.first_sync_required_bytes(),
+            free_bytes: self.volume_free_bytes?,
+            volume_name: self.volume_name.clone(),
+        })
+    }
+
+    fn first_sync_required_bytes(&self) -> u64 {
+        let download = if self.review_scenario == ReviewScenario::CloudToLocal {
+            self.cloud_total_bytes.unwrap_or(0)
+        } else {
+            0
+        };
+        let archive = if self.selected_archives().next().is_some() {
+            self.archive_required_bytes
+        } else {
+            0
+        };
+        download.saturating_add(archive)
+    }
+
+    pub fn first_sync_exceeds_free_space(&self) -> bool {
+        self.volume_free_bytes
+            .is_some_and(|free| self.first_sync_required_bytes() > free)
     }
 
     /// Whether the Start first sync button may be enabled.
@@ -1969,7 +1976,7 @@ impl WizardDraft {
         self.location_valid()
             && self.recovery_valid()
             && self.review_scenario != ReviewScenario::BothPopulated
-            && !self.download_exceeds_free_space()
+            && !self.first_sync_exceeds_free_space()
             && self.archives_reviewed()
             && self.no_other_sync_confirmed
     }
@@ -2069,6 +2076,7 @@ pub struct ArchiveSuggestions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveReviewDetails {
+    pub space: sync_manager::ArchiveSpace,
     pub candidate: ArchiveCandidate,
     pub holding_path: PathBuf,
     pub name_repair_count: usize,
@@ -2091,6 +2099,7 @@ pub struct UiSnapshot {
     /// Actual ordered queue of waiting mapping IDs (front first, #6).
     pub queue_order: Vec<MappingId>,
     pub active_job_mapping_id: Option<MappingId>,
+    pub checking_folders: bool,
     pub attention_items: Vec<AttentionItem>,
     pub recent_events: Vec<ActivityEvent>,
     pub raw_log: Vec<String>,

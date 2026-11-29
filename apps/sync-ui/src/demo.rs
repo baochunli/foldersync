@@ -186,6 +186,7 @@ impl DemoSource {
                     .map(|candidate| ArchiveSuggestion {
                         candidate: candidate.clone(),
                         fingerprint: "demo-archive-fingerprint".into(),
+                        required_bytes: sync_manager::archive_space_required(candidate.bytes),
                     });
                 snap.archive_suggestions = Some(ArchiveSuggestions {
                     mapping_id,
@@ -227,6 +228,19 @@ impl DemoSource {
                 folder,
                 originals,
             } => {
+                let space = snap
+                    .mapping(&mapping_id)
+                    .and_then(|mapping| {
+                        snap.volumes
+                            .iter()
+                            .find(|volume| volume.identity == mapping.volume_id)
+                    })
+                    .map(|volume| {
+                        (
+                            volume.display_name.clone(),
+                            volume.free_bytes.unwrap_or_default(),
+                        )
+                    });
                 if let Some(view) = snap
                     .archive_suggestions
                     .as_mut()
@@ -238,7 +252,13 @@ impl DemoSource {
                         .cloned()
                 {
                     view.reviewing = Some(folder.clone());
+                    let (volume_name, free_bytes) = space.unwrap_or_default();
                     view.review = Some(ArchiveReviewDetails {
+                        space: sync_manager::ArchiveSpace {
+                            required_bytes: sync_manager::archive_space_required(candidate.bytes),
+                            free_bytes,
+                            volume_name,
+                        },
                         candidate,
                         name_repair_count: 0,
                         holding_path: PathBuf::from(
@@ -2595,6 +2615,7 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
         demo_recovery_volume(&draft.local_path, &snap.volumes).map(|volume| volume.identity);
     draft.local_recovery_volume = demo_recovery_volume(&draft.local_recovery_path, &snap.volumes);
     draft.archive_candidates.clear();
+    draft.archive_required_bytes = 0;
     draft.archive_holding_folder = None;
     draft.archive_errors.clear();
     if !draft.changing_subfolders && projects_upload {
@@ -2641,6 +2662,12 @@ fn recompute_wizard_checks(snap: &mut UiSnapshot) {
             archive_candidate(folder.to_owned(), file_count, bytes, changed, now)
         })
         .collect();
+        let selected_bytes = draft
+            .selected_archives()
+            .fold(0_u64, |total, item| total.saturating_add(item.bytes));
+        if selected_bytes > 0 {
+            draft.archive_required_bytes = sync_manager::archive_space_required(selected_bytes);
+        }
         let volume_root = if draft.volume_kind == VolumeKind::Internal {
             PathBuf::from("/")
         } else {
@@ -2951,6 +2978,7 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         archive_candidates: Vec::new(),
         archive_choices: ArchiveChoices::new(),
         checked_archives: ArchiveChoices::new(),
+        archive_required_bytes: 0,
         archive_holding_folder: None,
         archived_originals_root: None,
         archive_errors: Vec::new(),
@@ -3184,6 +3212,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             device_id: "studio-mac".to_owned(),
             scheduling_paused: false,
             active_job_mapping_id: None,
+            checking_folders: false,
             demo_preset: preset,
             accounts: Vec::new(),
             volumes,
@@ -3221,6 +3250,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             device_id: "studio-mac".to_owned(),
             scheduling_paused: false,
             active_job_mapping_id: None,
+            checking_folders: false,
             demo_preset: preset,
             accounts: vec![AccountSnapshot {
                 id: AccountId::new("household"),
@@ -3977,6 +4007,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         device_id: "studio-mac".to_owned(),
         scheduling_paused: false,
         active_job_mapping_id: active_run.as_ref().map(|r| r.mapping_id.clone()),
+        checking_folders: false,
         demo_preset: preset,
         accounts,
         volumes,

@@ -392,7 +392,7 @@ impl Migration<'_> {
         drive: Option<&LockedDrive<'_>>,
     ) -> Result<(), ManagerError> {
         let id = prepared.run.id.clone();
-        execute_prepared_job(self.inner, prepared, drive, false);
+        execute_prepared_job(self.inner, prepared, drive, false, Ok(None));
         self.check_cancelled()?;
         let guard = self.inner.state.lock().unwrap();
         let run = guard
@@ -424,16 +424,14 @@ impl Migration<'_> {
         &self,
         mapping: &MappingRecord,
         generation: &GenerationRecord,
+        lock: QueuedAccountLock,
     ) -> Result<Option<LockedDrive<'_>>, ManagerError> {
         self.check_cancelled()?;
         self.verify_base(mapping, generation)?;
         if mapping.remote_endpoint_kind != "drive_remote" {
             return Ok(None);
         }
-        let drive = self
-            .inner
-            .accounts
-            .locked_drive(&mapping.account_id, self.control)
+        let drive = open_queued_drive(self.inner, &mapping.account_id, self.control, lock)
             .map_err(drive_error)?;
         verify_drive_generation(&drive, mapping, generation).map_err(|(_, err)| *err)?;
         Ok(Some(drive))
@@ -473,18 +471,26 @@ impl Migration<'_> {
         &self,
         generation_id: GenerationId,
         exclusions: Vec<String>,
+        lock: QueuedAccountLock,
     ) -> Result<(), ManagerError> {
+        let (mapping, old) = {
+            let guard = self.inner.state.lock().unwrap();
+            let mapping = lookup_mapping(&guard.store, self.mapping_id)?;
+            let old = guard
+                .store
+                .get_generation(&generation_id)?
+                .ok_or_else(|| rejected("The previous setup generation is missing."))?;
+            (mapping, old)
+        };
+        let drive = self.open_drive(&mapping, &old, lock)?;
         let mut prepared = self.prepare(&generation_id, RunPurpose::Bisync(RunMode::Normal))?;
         prepared.rename_proposed_filters = Some(exclusions.iter().cloned().collect());
-        let mapping = prepared.mapping.clone();
-        let old = prepared.generation.clone();
         let gate_plan = prepared.plan.clone();
-        self.bisync(prepared, "Catch-up sync", None)?;
+        self.bisync(prepared, "Catch-up sync", drive.as_ref())?;
 
         self.phase(FilterMigrationPhase::Checking)?;
         let filters =
             temporary_filters(&render_filters_file(&exclusions.iter().cloned().collect()))?;
-        let drive = self.open_drive(&mapping, &old)?;
         self.check_trees(gate_plan.clone(), filters.path(), drive.as_ref())?;
         if let Some(drive) = drive.as_ref() {
             let (manifest, inventory) =
@@ -573,7 +579,7 @@ impl Migration<'_> {
         Ok((MigrationManifest { exclusions, files }, inventory))
     }
 
-    fn recover(&self, restore: bool) -> Result<(), ManagerError> {
+    fn recover(&self, restore: bool, lock: QueuedAccountLock) -> Result<(), ManagerError> {
         let (mapping, old, original) = {
             let guard = self.inner.state.lock().unwrap();
             let mapping = lookup_mapping(&guard.store, self.mapping_id)?;
@@ -614,7 +620,7 @@ impl Migration<'_> {
             serde_json::from_reader(manifest_file).map_err(|err| {
                 rejected(format!("Could not read the exclusion move manifest: {err}"))
             })?;
-        let drive = self.open_drive(&mapping, &old)?.ok_or_else(|| {
+        let drive = self.open_drive(&mapping, &old, lock)?.ok_or_else(|| {
             rejected("The held migration requires its original Google Drive account.")
         })?;
         let filters = if restore {
@@ -1123,6 +1129,7 @@ pub(super) fn run_job(
     mapping_id: MappingId,
     job: FilterJob,
     control: ProcessControl,
+    account_lock: QueuedAccountLock,
 ) {
     let migration = Migration {
         inner,
@@ -1130,16 +1137,16 @@ pub(super) fn run_job(
         control: &control,
     };
     if let FilterJob::Archive { restore } = job {
-        archive_later::run(&migration, restore);
+        archive_later::run(&migration, restore, account_lock);
         return;
     }
     let result = match job {
         FilterJob::Apply {
             generation_id,
             exclusions,
-        } => migration.apply(generation_id, exclusions),
-        FilterJob::Finish => migration.recover(false),
-        FilterJob::Restore => migration.recover(true),
+        } => migration.apply(generation_id, exclusions, account_lock),
+        FilterJob::Finish => migration.recover(false, account_lock),
+        FilterJob::Restore => migration.recover(true, account_lock),
         FilterJob::Archive { .. } => unreachable!(),
     };
     let mut guard = inner.state.lock().unwrap();

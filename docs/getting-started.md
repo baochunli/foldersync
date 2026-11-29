@@ -53,11 +53,17 @@ Start with one small folder.**
    can build and install it without an Apple account. Each rebuild changes
    the ad hoc signature, so expect macOS to ask for Keychain access again.
 
-3. Install the bundle in Applications and open it from there.
+3. Quit any running copy of FolderSync, then install the bundle in Applications
+   and open it. Moving the old bundle to the Trash first keeps leftover files
+   from invalidating the new app’s signature.
 
    ```sh
-   ditto target/package/FolderSync.app /Applications/FolderSync.app
-   open /Applications/FolderSync.app
+   if [ -e /Applications/FolderSync.app ] || [ -L /Applications/FolderSync.app ]; then
+     old_app_dir="$(mktemp -d "$HOME/.Trash/FolderSync-old.XXXXXX")" &&
+       mv /Applications/FolderSync.app "$old_app_dir/"
+   fi &&
+     ditto target/package/FolderSync.app /Applications/FolderSync.app &&
+     open /Applications/FolderSync.app
    ```
 
 ## Google sign-in
@@ -227,9 +233,8 @@ folder.
    **Quit FolderSync** from the menu bar.
 2. Update your checkout. From the repository root, run
    `scripts/fetch-rclone.sh` and then `packaging/build-app.sh` again.
-3. After the build succeeds, move the old `/Applications/FolderSync.app` to
-   the Trash. Repeat the `ditto` and `open` commands above to install the
-   rebuilt app.
+3. After the build succeeds, repeat the install block above to move the old
+   bundle to the Trash and open the rebuilt app.
 4. If macOS asks for Keychain access again, choose **Always Allow**. Check
    your mappings, then choose **Resume scheduling** when you're ready.
 

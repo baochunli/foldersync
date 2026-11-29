@@ -228,7 +228,7 @@ enum WorkerCmd {
 
 enum ArchiveDetailResult {
     List(ArchiveFolderListing),
-    Review(ArchiveLaterReview),
+    Review(Box<ArchiveLaterReview>),
 }
 
 enum ArchiveDetailRequest {
@@ -931,10 +931,11 @@ fn manager_worker_main(
                                 Ok(ArchiveDetailResult::Review(review)) => {
                                     view.review = Some(ArchiveReviewDetails {
                                         candidate: review.candidate.clone(),
+                                        space: review.space.clone(),
                                         holding_path: review.holding_path.clone(),
                                         name_repair_count: review.name_repairs.len(),
                                     });
-                                    state.archive_review = Some(review);
+                                    state.archive_review = Some(*review);
                                 }
                                 Err(message) => view.message = Some(message),
                             }
@@ -3218,7 +3219,7 @@ fn first_sync_check_error(wizard: &WizardDraft) -> Option<&'static str> {
             "Folder contents or settings changed since you confirmed. Review the updated plan and confirm again.",
         );
     }
-    if wizard.download_exceeds_free_space() {
+    if wizard.first_sync_exceeds_free_space() {
         return Some(
             "This selection exceeds available space. Leave out more subfolders or choose a volume with more free space.",
         );
@@ -4274,7 +4275,7 @@ fn start_archive_suggestions(state: &mut WorkerState) {
                     originals.as_deref(),
                     &scan_control,
                 )
-                .map(ArchiveDetailResult::Review),
+                .map(|review| ArchiveDetailResult::Review(Box::new(review))),
         };
         inbox.push_cmd(WorkerCmd::ArchiveDetailChecked(
             result.map_err(|error| error.cause()),
@@ -4912,6 +4913,7 @@ fn recompute_inventory_with_archives(
     wizard.location_check_pending = false;
     wizard.archive_errors.clear();
     wizard.checked_archives.clear();
+    wizard.archive_required_bytes = 0;
     wizard.archive_holding_folder = None;
     wizard.volume_identity = None;
     wizard.local_recovery_volume = None;
@@ -4981,6 +4983,7 @@ fn recompute_inventory_with_archives(
                 layout_err = preview.layout_error;
                 wizard.archive_errors = preview.archive_errors;
                 wizard.checked_archives = preview.checked_archives;
+                wizard.archive_required_bytes = preview.archive_required_bytes;
                 wizard.archive_holding_folder = preview.archive_holding_folder;
                 local_inv_res = Some(preview.local_inventory);
                 remote_inv_res = Some(preview.remote_inventory);
@@ -5310,10 +5313,11 @@ fn project_ui_snapshot(
         return s;
     };
 
-    let mgr_snap = match explicit_snap {
-        Some(s) => s.clone(),
-        None => (*mgr.snapshot()).clone(),
-    };
+    let latest = mgr.snapshot();
+    let mgr_snap = explicit_snap
+        .filter(|s| s.sequence >= latest.sequence)
+        .unwrap_or(&latest)
+        .clone();
     let accounts_raw = mgr.list_accounts().unwrap_or_default();
 
     // Refresh cached recent runs ONLY when dirty (never on every log line, HIGH #14).
@@ -5630,6 +5634,7 @@ fn project_ui_snapshot(
         archive_suggestions: state.archive_suggestions.clone(),
         queue_order: mgr_snap.queue_order,
         active_job_mapping_id: mgr_snap.active_job_mapping_id,
+        checking_folders: mgr_snap.checking_folders,
         attention_items,
         recent_events: state.recent_events.clone(),
         raw_log: state.raw_log.clone(),
@@ -6093,6 +6098,7 @@ fn default_real_wizard() -> WizardDraft {
         archive_candidates: Vec::new(),
         archive_choices: ArchiveChoices::new(),
         checked_archives: ArchiveChoices::new(),
+        archive_required_bytes: 0,
         archive_holding_folder: None,
         archived_originals_root: None,
         archive_errors: Vec::new(),
@@ -6163,6 +6169,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
         archive_suggestions: None,
         queue_order: Vec::new(),
         active_job_mapping_id: None,
+        checking_folders: false,
         attention_items: Vec::new(),
         recent_events: Vec::new(),
         raw_log: Vec::new(),
