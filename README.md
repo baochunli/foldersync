@@ -111,13 +111,16 @@ Drive edits normally start syncing in about two minutes once Drive reports
 them. Queued work and transfer size can add time. Watching pauses while your
 Mac sleeps or is offline.
 
-Choose the **Fallback schedule** in Mapping Detail. The default is five minutes.
-Shared drives and network volumes use that schedule. Overview and Detail show
-**Change noticed — syncing shortly** when a detected change is waiting to sync.
-Detail shows recent check times. Estimated next checks and retries use minute
-estimates. Activity shows the queue and why a change-triggered sync started.
-A fallback check can skip a full scan when both sides are unchanged. Detail
-and Activity show the skipped check and the last full check.
+When live watching is working on both sides, FolderSync runs a safety check
+once an hour. If watching becomes unavailable, the **Fallback schedule** in
+Mapping Detail applies right away. It defaults to five minutes and also applies
+to shared drives and network volumes. Detail shows the cadence, recent check
+times, and why watching is unavailable. Overview and Detail show **Change
+noticed — syncing shortly** when a detected change is waiting to sync, and the
+estimated next check or retry otherwise. Activity shows the queue and why a
+change-triggered sync started. Checks that find no changes can skip a full
+scan. Recent skips appear in the diagnostics export. Activity omits them and
+**Last run** keeps its previous time.
 
 After **Stop**, local and Drive edits wait for the next scheduled continuation,
 which checks both folders. For a stopped regular sync, **Sync now** can start
@@ -180,6 +183,13 @@ changes. **Originals move to** shows the destination, which defaults to
 another folder on that disk, outside synced folders and recovery locations.
 After first sync, you can move or delete the originals in Finder. Other Macs
 receive the same verified ZIPs through ordinary two-way sync.
+
+After setup, open a synced folder's page to see **Archive suggestions** for
+top-level folders that meet the same file count and age rule. **Not now** hides
+a suggestion until its included files change. Choose **Archive this folder…**
+to review the files, size, and destinations before creating a ZIP. FolderSync
+moves the Mac originals to **Archived Originals** and the Drive copies to the
+mapping's **Recovery** folder.
 [Using FolderSync](docs/household-guide.md)
 
 ## Development

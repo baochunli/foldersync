@@ -52,6 +52,10 @@ impl StoppedFirstSync {
 /// Immutable per-mapping view published in [`StatusSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingStatusSnapshot {
+    #[serde(default)]
+    pub archive_move_held: bool,
+    #[serde(default)]
+    pub archive_move_cause: Option<String>,
     pub id: MappingId,
     pub display_name: String,
     pub account_id: AccountId,
@@ -85,6 +89,8 @@ pub struct MappingStatusSnapshot {
     pub retry_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub change_watch: Option<ChangeWatchSnapshot>,
+    #[serde(default)]
+    pub change_watch_unavailable_reason: Option<String>,
     pub active_generation_id: Option<GenerationId>,
     pub active_generation_fingerprint: Option<String>,
     pub last_run_id: Option<RunId>,
@@ -254,6 +260,21 @@ pub enum ManagerEvent {
     },
     NameRenamesRecorded {
         mapping_id: MappingId,
+    },
+    ArchiveCompleted {
+        mapping_id: MappingId,
+        folder: String,
+        files: u64,
+        timestamp: String,
+    },
+    ArchiveStarted {
+        mapping_id: MappingId,
+        folder: String,
+        timestamp: String,
+    },
+    ArchiveStopped {
+        mapping_id: MappingId,
+        timestamp: String,
     },
     RecoveryOpened {
         mapping_id: MappingId,

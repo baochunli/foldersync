@@ -17,10 +17,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sync_core::MappingId;
+use sync_core::{GenerationId, MappingId, RunId};
 
 use crate::{
     ManagerError,
+    name_transaction::NameRename,
     platform::{
         ensure_private_dir_under, reject_symlinks_under_root, write_private_file_atomic_under,
     },
@@ -127,6 +128,52 @@ enum Phase {
         holding_parent: Identity,
     },
     Completed,
+    // Older readers fail closed on this variant. A finished later archive is
+    // written as the original Completed variant.
+    Later(Box<LaterArchive>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArchiveMoveFile {
+    pub path: String,
+    pub id: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArchiveRepairProof {
+    pub renames: Vec<NameRename>,
+    pub hashes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LaterArchive {
+    pub generation: GenerationId,
+    pub chosen_root: Option<PathBuf>,
+    pub fingerprint: String,
+    stage: String,
+    stage_id: Option<Identity>,
+    holding_id: Option<Identity>,
+    zip: Option<Stamp>,
+    pub zip_sha256: Option<String>,
+    pub files: Vec<ArchiveMoveFile>,
+    pub original_files: u64,
+    pub move_run: Option<RunId>,
+    pub recovery_id: Option<String>,
+    pub remote_verified: bool,
+    pub remote_zip_id: Option<String>,
+    pub next_generation: Option<GenerationId>,
+    #[serde(default)]
+    pub restoring: bool,
+    #[serde(default)]
+    pub repair_proof: Option<ArchiveRepairProof>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLaterArchive {
+    pub original: ArchivedOriginal,
+    pub root: PathBuf,
+    pub data: LaterArchive,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,11 +289,336 @@ impl ArchiveJournal {
         Ok(originals)
     }
 
+    pub(crate) fn pending_later(&self) -> Result<Option<PendingLaterArchive>, ManagerError> {
+        let mut pending = None;
+        for (folder, row) in self.load()? {
+            if let Phase::Later(data) = row.phase {
+                if pending.is_some() || folder != row.original.subfolder {
+                    return Err(reject("The archive journal has conflicting operations"));
+                }
+                Names::new(&folder)?;
+                component(&data.stage)?;
+                pending = Some(PendingLaterArchive {
+                    original: row.original,
+                    root: row.root,
+                    data: *data,
+                });
+            }
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn record_later(
+        &self,
+        root: &Path,
+        original: ArchivedOriginal,
+        generation: GenerationId,
+        chosen_root: Option<PathBuf>,
+        fingerprint: String,
+    ) -> Result<(), ManagerError> {
+        let mut records = self.load()?;
+        let folder = &original.subfolder;
+        if records.contains_key(folder)
+            || records
+                .values()
+                .any(|row| !matches!(row.phase, Phase::Completed))
+        {
+            return Err(reject("An archive already exists or is still in progress"));
+        }
+        let (root, dir) = checked_root(root)?;
+        let source = check_source(&dir, folder)?.id;
+        records.insert(
+            folder.clone(),
+            Record {
+                original,
+                root,
+                root_id: identity(&dir)?,
+                source,
+                timestamp: None,
+                phase: Phase::Later(Box::new(LaterArchive {
+                    generation,
+                    chosen_root,
+                    fingerprint,
+                    stage: format!(".foldersync-archive-{}", uuid::Uuid::new_v4()),
+                    stage_id: None,
+                    holding_id: None,
+                    zip: None,
+                    zip_sha256: None,
+                    files: Vec::new(),
+                    original_files: 0,
+                    move_run: None,
+                    recovery_id: None,
+                    remote_verified: false,
+                    remote_zip_id: None,
+                    next_generation: None,
+                    restoring: false,
+                    repair_proof: None,
+                })),
+            },
+        );
+        self.save(&records)
+    }
+
+    pub(crate) fn update_later(
+        &self,
+        folder: &str,
+        update: impl FnOnce(&mut LaterArchive),
+    ) -> Result<(), ManagerError> {
+        let mut records = self.load()?;
+        let row = records
+            .get_mut(folder)
+            .ok_or_else(|| reject("The pending archive is missing"))?;
+        let Phase::Later(later) = &mut row.phase else {
+            return Err(reject("The archive is already complete"));
+        };
+        update(later);
+        self.save(&records)
+    }
+
+    /// Builds a private ZIP on the mapping volume and records the verified file
+    /// identity before letting the worker move anything in Drive.
+    pub(crate) fn stage_later(
+        &self,
+        folder: &str,
+        estimated_bytes: u64,
+        files: Vec<ArchiveMoveFile>,
+        cancel: &dyn Fn() -> bool,
+        build: impl FnOnce(&mut File) -> Result<String, ManagerError>,
+    ) -> Result<(), ManagerError> {
+        let records = self.load()?;
+        let (row, later) = later_row(&records, folder)?;
+        if later.zip.is_some() || later.move_run.is_some() {
+            return Err(reject("The archive already has a verified ZIP"));
+        }
+        let root = verified_later_root(row)?;
+        let names = Names::new(folder)?;
+        let source = check_source(&root, folder)?;
+        if source.id != row.source {
+            return Err(reject(
+                "The folder changed while it was being archived — nothing was changed",
+            ));
+        }
+        ensure_vacant(&root, &names.final_name)?;
+        check_space(&row.root, estimated_bytes)?;
+        check_stop(cancel)?;
+        let holding = checked_holding(&row.root, &root, &row.original.path, folder, true)?
+            .ok_or_else(|| reject("Could not create the archived originals folder"))?;
+        ensure_vacant(&holding, folder)?;
+        let holding_id = identity(&holding)?;
+        let stage_name = later.stage.clone();
+        let stage = if let Some(stage_id) = later.stage_id {
+            if later.holding_id != Some(holding_id) {
+                return Err(reject("The archived originals folder changed"));
+            }
+            let stage = open_child_dir(&holding, OsStr::new(&stage_name))?;
+            if identity(&stage)? != stage_id {
+                return Err(reject("The private archive folder changed"));
+            }
+            if let Some(owned) = entry(&stage, &names.final_name)? {
+                remove_partial(&stage, &names.final_name, owned.identity())?;
+            }
+            stage
+        } else {
+            mkdir(&holding, OsStr::new(&stage_name))?;
+            sync_dir(&holding)?;
+            open_child_dir(&holding, OsStr::new(&stage_name))?
+        };
+        let stage_id = identity(&stage)?;
+        self.update_later(folder, |later| {
+            later.stage_id = Some(stage_id);
+            later.holding_id = Some(holding_id);
+        })?;
+        let mut file = create_partial(&stage, &names.final_name)?;
+        let digest = build(&mut file)?;
+        check_stop(cancel)?;
+        set_verified_zip_metadata(&file, Some(ArchiveTimestamp::choose(source, None)?))?;
+        let zip =
+            Stamp::for_file(&file).map_err(|err| io_error("identify the verified ZIP", err))?;
+        sync_dir(&stage)?;
+        self.update_later(folder, |later| {
+            later.zip = Some(zip);
+            later.zip_sha256 = Some(digest);
+            later.files = files;
+            later.repair_proof = None;
+        })
+    }
+
+    /// Verifies the local source and returns the private or published ZIP.
+    pub(crate) fn later_zip(&self, folder: &str) -> Result<(PathBuf, bool), ManagerError> {
+        self.with_verified_later(folder, |row, data, root, holding, stage, names| {
+            let source = entry(root, folder)?;
+            let held = entry(holding, folder)?;
+            let original = |value: &Option<Entry>| {
+                value
+                    .as_ref()
+                    .is_some_and(|object| object.is_dir && object.identity() == row.source)
+            };
+            let final_zip = entry(root, &names.final_name)?;
+            let staged = entry(stage, &names.final_name)?;
+            let zip = |e: &Option<Entry>| {
+                e.as_ref()
+                    .is_some_and(|object| object.is_file && Some(object.stamp) == data.zip)
+            };
+            if original(&source) && held.is_none() && final_zip.is_none() && zip(&staged) {
+                Ok((
+                    row.original
+                        .path
+                        .with_file_name(&data.stage)
+                        .join(&names.final_name),
+                    false,
+                ))
+            } else if source.is_none() && original(&held) && final_zip.is_none() && zip(&staged) {
+                Ok((
+                    row.original
+                        .path
+                        .with_file_name(&data.stage)
+                        .join(&names.final_name),
+                    true,
+                ))
+            } else if source.is_none() && original(&held) && staged.is_none() && zip(&final_zip) {
+                Ok((row.root.join(&names.final_name), true))
+            } else {
+                Err(reject(
+                    "The original or ZIP could not be identified for archive recovery",
+                ))
+            }
+        })
+    }
+
+    pub(crate) fn publish_later(&self, folder: &str) -> Result<(), ManagerError> {
+        self.later_zip(folder)?;
+        self.with_verified_later(folder, |row, data, root, holding, stage, names| {
+            if !data.remote_verified {
+                return Err(reject(
+                    "The Drive originals have not been verified in Recovery",
+                ));
+            }
+            if let Some(source) = entry(root, folder)? {
+                if !source.is_dir || source.identity() != row.source {
+                    return Err(reject("The original changed before moving"));
+                }
+                rename_exclusive(root, folder, holding, folder)?;
+                sync_dir(holding)?;
+                sync_dir(root)?;
+            }
+            if entry(root, &names.final_name)?.is_none() {
+                rename_exclusive(stage, &names.final_name, root, &names.final_name)?;
+                sync_dir(stage)?;
+                sync_dir(root)?;
+            }
+            Ok(())
+        })?;
+        self.later_zip(folder)?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_later_local(&self, folder: &str) -> Result<(), ManagerError> {
+        self.later_zip(folder)?;
+        self.with_verified_later(folder, |row, data, root, holding, stage, names| {
+            if let Some(final_zip) = entry(root, &names.final_name)? {
+                if !final_zip.is_file || Some(final_zip.stamp) != data.zip {
+                    return Err(reject("The published ZIP changed and was left in place"));
+                }
+                rename_exclusive(root, &names.final_name, stage, &names.final_name)?;
+                sync_dir(stage)?;
+                sync_dir(root)?;
+            }
+            if let Some(held) = entry(holding, folder)? {
+                if !held.is_dir || held.identity() != row.source {
+                    return Err(reject(
+                        "The original folder could not be identified for restoration",
+                    ));
+                }
+                rename_exclusive(holding, folder, root, folder)?;
+                sync_dir(root)?;
+                sync_dir(holding)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn with_verified_later<T>(
+        &self,
+        folder: &str,
+        f: impl FnOnce(&Record, &LaterArchive, &File, &File, &File, &Names) -> Result<T, ManagerError>,
+    ) -> Result<T, ManagerError> {
+        let records = self.load()?;
+        let (row, data) = later_row(&records, folder)?;
+        let root = verified_later_root(row)?;
+        let holding = checked_holding(&row.root, &root, &row.original.path, folder, false)?
+            .ok_or_else(|| reject("The archived originals folder is missing"))?;
+        let stage = open_child_dir(&holding, OsStr::new(&data.stage))?;
+        if data.holding_id != Some(identity(&holding)?)
+            || data.stage_id != Some(identity(&stage)?)
+            || data.zip.is_none()
+        {
+            return Err(reject("The archive staging folder or ZIP changed"));
+        }
+        f(row, data, &root, &holding, &stage, &Names::new(folder)?)
+    }
+
+    pub(crate) fn finish_later(&self, folder: &str, completed: bool) -> Result<(), ManagerError> {
+        let mut records = self.load()?;
+        let (row, data) = later_row(&records, folder)?;
+        let row = row.clone();
+        let data = data.clone();
+        if completed {
+            self.later_zip(folder)?;
+            records.get_mut(folder).expect("checked row").phase = Phase::Completed;
+            self.save(&records)?;
+        }
+        let root = verified_later_root(&row)?;
+        // Before remote verification the source was never moved into holding.
+        // The owned stage can be discarded even when the source has vanished.
+        if !completed && data.remote_verified && check_source(&root, folder)?.id != row.source {
+            return Err(reject(
+                "The original folder changed while restoring the archive",
+            ));
+        }
+        if let Some(stage_id) = data.stage_id {
+            let holding = checked_holding(&row.root, &root, &row.original.path, folder, false)?
+                .ok_or_else(|| reject("The archive staging folder is missing"))?;
+            if data.holding_id != Some(identity(&holding)?) {
+                return Err(reject("The archive staging parent changed"));
+            }
+            if let Some(existing) = entry(&holding, &data.stage)? {
+                if !existing.is_dir || existing.identity() != stage_id {
+                    return Err(reject("The archive staging folder changed"));
+                }
+                let stage = open_child_dir(&holding, OsStr::new(&data.stage))?;
+                let zip_name = Names::new(folder)?.final_name;
+                if let Some(owned) = entry(&stage, &zip_name)? {
+                    remove_partial(
+                        &stage,
+                        &zip_name,
+                        data.zip.map_or(owned.identity(), |zip| zip.id),
+                    )?;
+                }
+                let name = cstr(OsStr::new(&data.stage))?;
+                // SAFETY: the directory descriptor and checked owned component are valid.
+                if unsafe { libc::unlinkat(holding.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                    != 0
+                {
+                    return Err(io_error(
+                        "remove the empty private archive folder",
+                        io::Error::last_os_error(),
+                    ));
+                }
+                sync_dir(&holding)?;
+            }
+        }
+        if !completed {
+            records.remove(folder);
+            self.save(&records)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn recover(&self, root: &Path) -> Result<(), ManagerError> {
         let mut records = self.load()?;
         if records
             .values()
-            .all(|row| matches!(row.phase, Phase::Completed))
+            .all(|row| matches!(row.phase, Phase::Completed | Phase::Later(_)))
         {
             return Ok(());
         }
@@ -254,7 +626,7 @@ impl ArchiveJournal {
         let root_id = identity(&root)?;
         let mut remove = Vec::new();
         for (subfolder, row) in &mut records {
-            if matches!(row.phase, Phase::Completed) {
+            if matches!(row.phase, Phase::Completed | Phase::Later(_)) {
                 continue;
             }
             if row.root != root_path
@@ -274,7 +646,7 @@ impl ArchiveJournal {
                 let partial = match row.phase {
                     Phase::Writing { partial } => partial,
                     Phase::Verified { partial, .. } => partial.id,
-                    Phase::Completed => unreachable!(),
+                    Phase::Completed | Phase::Later(_) => unreachable!(),
                 };
                 // The original was never moved, or has already been rolled back.
                 remove_partial(&root, &names.partial, partial)?;
@@ -467,6 +839,29 @@ impl ArchiveJournal {
         }
         operation
     }
+}
+
+fn later_row<'a>(
+    records: &'a Records,
+    folder: &str,
+) -> Result<(&'a Record, &'a LaterArchive), ManagerError> {
+    let row = records
+        .get(folder)
+        .ok_or_else(|| reject("The pending archive is missing"))?;
+    let Phase::Later(data) = &row.phase else {
+        return Err(reject("The archive is already complete"));
+    };
+    Ok((row, data))
+}
+
+fn verified_later_root(row: &Record) -> Result<File, ManagerError> {
+    let (path, root) = checked_root(&row.root)?;
+    if path != row.root || identity(&root)? != row.root_id {
+        return Err(reject(
+            "The archive belongs to a different local folder or volume",
+        ));
+    }
+    Ok(root)
 }
 
 struct Names {

@@ -91,8 +91,11 @@ again before launch.
   continues to use `config redacted`.
 - **Live change polling:** An idle account normally uses one `changes.list`
   request per 90-second interval. Each bounded poll holds the same account
-  lock as rclone. The in-memory bearer is reused until its expiry margin or
-  rejection. The account-root check is reused for up to 30 minutes. It is
+  lock as rclone. If the next poll would outlast the bearer's safe request
+  window, FolderSync schedules a poll near expiry so rclone can renew it.
+  An ordinary renewal can defer mapping fallbacks for up to 60 seconds
+  after the usual poll deadline. An unsuccessful poll ends that grace
+  immediately. The account-root check is reused for up to 30 minutes. It is
   repeated after wake, network return, or account maintenance, on HTTP
   401/403/404, and when a batch touches the account root, a mapping root, or
   a known ancestor. A bisync still verifies its full endpoints before launch.
@@ -102,8 +105,15 @@ again before launch.
 - **Live local evidence:** The existing per-volume APFS stream drives a
   45-second quiet period capped at five minutes. The pre-run fence preserves
   ambiguous events during bisync, so a download can cause a coalesced
-  follow-up. Shared drives and unsupported volumes use the fallback schedule.
-  The 24-hour full check and all endpoint and deletion guards still apply.
+  follow-up.
+- **Periodic safety checks:** An eligible mapping uses an hourly cadence
+  while its local journal is healthy and the account has fresh, valid Drive
+  change evidence. If that evidence or the journal becomes unavailable, the
+  configured fallback interval (five minutes by default) applies. Shared
+  drives, network volumes, and non-Drive remotes always use the configured
+  interval. A watched check that skips bisync reuses the account poll.
+  The 24-hour full-check deadline and all endpoint and deletion guards for
+  actual syncs still apply.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
   bounded, nonblocking `SyncSender::try_send` with drop accounting. Recognized

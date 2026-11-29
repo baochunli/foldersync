@@ -1,6 +1,7 @@
 //! Read-only ZIP input and independent verification of the staged archive.
 
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, Write},
@@ -12,6 +13,7 @@ use std::{
 };
 
 use chrono::{DateTime, Datelike, Timelike};
+use sha2::{Digest, Sha256};
 use sync_core::archive::ArchiveFile;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::FullFileOptions};
 
@@ -43,6 +45,9 @@ pub(crate) fn write_zip(
     let mut completed = 0;
     for file in files {
         on_progress(completed)?;
+        if file.path.contains(['\\', ':']) {
+            return Err(invalid_data(format!("Invalid archive path {}", file.path)));
+        }
         let mut input = open_beneath(&root, &file.path).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -67,6 +72,15 @@ pub(crate) fn write_zip(
 pub(crate) fn verify_zip(
     input: impl Read + Seek,
     files: &[ArchiveFile],
+    on_progress: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    verify_zip_contents(input, files, None, on_progress)
+}
+
+pub(crate) fn verify_zip_contents(
+    input: impl Read + Seek,
+    files: &[ArchiveFile],
+    hashes: Option<&BTreeMap<String, String>>,
     mut on_progress: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
     on_progress(0)?;
@@ -91,20 +105,104 @@ pub(crate) fn verify_zip(
             )));
         }
         // Reading through EOF checks the entry's CRC, including empty entries.
-        copy_exact(
-            &mut entry,
-            io::sink(),
-            file.size,
-            &mut completed,
-            &mut on_progress,
-        )?;
+        if let Some(hashes) = hashes {
+            let mut digest = Sha256::new();
+            copy_exact(
+                &mut entry,
+                &mut digest,
+                file.size,
+                &mut completed,
+                &mut on_progress,
+            )?;
+            if hashes.get(&file.path) != Some(&format!("{:x}", digest.finalize())) {
+                return Err(invalid_data(format!(
+                    "The contents of {} changed before archiving",
+                    file.path
+                )));
+            }
+        } else {
+            copy_exact(
+                &mut entry,
+                io::sink(),
+                file.size,
+                &mut completed,
+                &mut on_progress,
+            )?;
+        }
     }
     on_progress(completed)
 }
 
+pub(crate) fn archive_digest(
+    mut input: impl Read,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; COPY_BUFFER_SIZE];
+    loop {
+        if cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(format!("{:x}", digest.finalize()));
+        }
+        digest.update(&buffer[..count]);
+    }
+}
+
+pub(crate) fn verify_source_contents(
+    root: &Path,
+    files: &[ArchiveFile],
+    hashes: &BTreeMap<String, String>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    if files.len() != hashes.len() {
+        return Err(invalid_data("The archive file list changed"));
+    }
+    for file in files {
+        let mut input = open_beneath(&root, &file.path)?;
+        check_metadata(&input, file)?;
+        let digest = archive_digest(&mut input, &cancelled)?;
+        check_metadata(&input, file)?;
+        if hashes.get(&file.path) != Some(&digest) {
+            return Err(invalid_data(format!(
+                "The contents of {} changed",
+                file.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn source_content_digests(
+    root: &Path,
+    files: &[ArchiveFile],
+    cancelled: impl Fn() -> bool,
+) -> io::Result<BTreeMap<String, String>> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    files
+        .iter()
+        .map(|file| {
+            let mut input = open_beneath(&root, &file.path)?;
+            check_metadata(&input, file)?;
+            let digest = archive_digest(&mut input, &cancelled)?;
+            check_metadata(&input, file)?;
+            Ok((file.path.clone(), digest))
+        })
+        .collect()
+}
+
 fn open_beneath(root: &File, path: &str) -> io::Result<File> {
     let mut names = path.split('/').peekable();
-    if path.contains(['\\', ':']) || !path.contains('/') {
+    if !path.contains('/') {
         return Err(invalid_data(format!("Invalid archive path {path}")));
     }
     let mut directory = None;

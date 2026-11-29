@@ -315,6 +315,49 @@ fn preserves_a_pending_batch_on_cancellation_and_escapes_control_characters() {
 }
 
 #[test]
+fn replayed_archive_name_repairs_match_the_reviewed_fingerprint() {
+    use crate::archive_setup::{ArchiveNameRepairs, archive_inputs, archive_inputs_with_repairs};
+    use sync_core::archive::archive_input_fingerprint;
+
+    let (_temp, root, state, mapping) = fixture();
+    let folder = "Finished";
+    fs::create_dir_all(root.join("Finished/Reports:2025")).unwrap();
+    fs::write(root.join("Finished/Reports:2025/Note:2025.txt"), b"notes").unwrap();
+    let exclusions = BTreeSet::new();
+    let root_fd = open_absolute_dir(&root).unwrap();
+    let pending = start(&root_fd, &[&exclusions], &|| false).unwrap();
+    let renames: Vec<_> = pending.steps.iter().map(|step| step.pair.clone()).collect();
+    let projected = ArchiveNameRepairs::for_folder(folder, &renames);
+    let reviewed =
+        archive_inputs_with_repairs(&root, folder, &exclusions, &projected, &|| false).unwrap();
+    let journal = batches_dir(&state, &mapping).unwrap().join("pending.json");
+    save_record(&state, &journal, &pending).unwrap();
+    let fixed_child = root.join("Finished/Reports:2025/Note-2025.txt");
+    assert!(
+        finish(&root, &root_fd, &pending, &[&exclusions], &|| fixed_child
+            .exists())
+        .unwrap()
+        .is_none()
+    );
+    assert!(fixed_child.exists());
+    assert!(!root.join("Finished.zip").exists());
+
+    let replay = apply(&root, &state, &mapping, &exclusions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.renamed.len(), 2);
+    let repaired = archive_inputs(&root, folder, &exclusions, &|| false).unwrap();
+    assert_eq!(
+        repaired.files[0].path,
+        "Finished/Reports-2025/Note-2025.txt"
+    );
+    assert_eq!(
+        archive_input_fingerprint(&repaired.files, repaired.original_bytes),
+        archive_input_fingerprint(&reviewed.files, reviewed.original_bytes)
+    );
+}
+
+#[test]
 fn a_file_only_filter_does_not_exclude_a_same_named_directory() {
     let exclusions = BTreeSet::from(["Nested:scope".into(), "/Private:area/**".into()]);
     assert!(is_excluded("Nested:scope", false, &exclusions));

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -11,6 +12,9 @@ use crate::validation::{ValidationError, ValidationErrorKind};
 
 /// Default percentage deletion guard (`10%` of tracked files).
 pub const DEFAULT_MAX_DELETE_PERCENT: u8 = 10;
+
+/// Periodic check interval when both live change sources are healthy.
+pub const WATCHED_SAFETY_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Minimum number of included files in a suggested subfolder archive.
 pub const ARCHIVE_MIN_FILES: u64 = 100;

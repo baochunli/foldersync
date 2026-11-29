@@ -24,9 +24,11 @@ impl LocalCheckpoint {
     }
 
     pub(crate) fn same_tree(&self, later: &Self) -> bool {
-        self.tree == later.tree
-            && self.journal_id == later.journal_id
-            && self.revision == later.revision
+        self.same_watch(later) && self.revision == later.revision
+    }
+
+    pub(crate) fn same_watch(&self, later: &Self) -> bool {
+        self.tree == later.tree && self.journal_id == later.journal_id
     }
 }
 

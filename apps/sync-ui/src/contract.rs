@@ -15,8 +15,9 @@ use sync_core::{
     VolumeIdentity, VolumeKind, available_actions, status_text,
 };
 use sync_manager::{
-    ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveStatus, ExclusionMatch,
-    FilterMigrationPhase, NameRename, NameRenameBatch, init::SuggestedFolderInventory,
+    ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveStatus, ArchiveSuggestion,
+    ExclusionMatch, FilterMigrationPhase, NameRename, NameRenameBatch,
+    init::SuggestedFolderInventory,
 };
 
 use sync_manager::StoppedFirstSync;
@@ -479,11 +480,14 @@ pub struct MappingSnapshot {
     pub available_actions: Vec<AvailableAction>,
     pub scheduling_enabled: bool,
     pub filter_migration_held: bool,
+    pub archive_move_held: bool,
+    pub archive_move_cause: Option<String>,
     pub volume_issue: Option<String>,
     pub schedule_minutes: u32,
     pub next_check_label: String,
     pub next_check: Option<ScheduledCheck>,
     pub change_watch: Option<sync_manager::snapshot::ChangeWatchSnapshot>,
+    pub change_watch_unavailable_reason: Option<String>,
     pub included_subfolders: usize,
     pub total_subfolders: usize,
     pub included_size_label: String,
@@ -2052,6 +2056,24 @@ pub enum DemoPreset {
     WelcomeNoMappings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSuggestions {
+    pub mapping_id: MappingId,
+    pub checking: bool,
+    pub suggestions: Vec<ArchiveSuggestion>,
+    pub message: Option<String>,
+    pub eligible: Vec<ArchiveCandidate>,
+    pub reviewing: Option<String>,
+    pub review: Option<ArchiveReviewDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveReviewDetails {
+    pub candidate: ArchiveCandidate,
+    pub holding_path: PathBuf,
+    pub name_repair_count: usize,
+}
+
 /// Immutable snapshot delivered from the manager (or demo source) to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiSnapshot {
@@ -2065,6 +2087,7 @@ pub struct UiSnapshot {
     pub active_run: Option<ActiveRunSnapshot>,
     pub active_bandwidth_limit_mib_s: Option<u32>,
     pub archives: Vec<ArchiveStatus>,
+    pub archive_suggestions: Option<ArchiveSuggestions>,
     /// Actual ordered queue of waiting mapping IDs (front first, #6).
     pub queue_order: Vec<MappingId>,
     pub active_job_mapping_id: Option<MappingId>,
@@ -2221,6 +2244,27 @@ pub enum UiCommand {
     },
     DismissRecoveryChangeError(MappingId),
     RefreshArchivedOriginals(MappingId),
+    CheckArchiveSuggestions {
+        mapping_id: MappingId,
+        refresh: bool,
+    },
+    CancelArchiveSuggestionCheck(MappingId),
+    DismissArchiveSuggestion {
+        mapping_id: MappingId,
+        folder: String,
+        fingerprint: String,
+    },
+    ReviewArchive {
+        mapping_id: MappingId,
+        folder: String,
+        originals: Option<String>,
+    },
+    CancelArchiveReview(MappingId),
+    StartArchive(MappingId),
+    ResolveArchive {
+        mapping_id: MappingId,
+        restore: bool,
+    },
     PreviewFilterChange,
     ApplyFilterChange,
     AddSuggestedExclusions,
