@@ -17,7 +17,8 @@ use sync_core::{LocalBinding, MappingId, Readiness};
 use sync_manager::{
     AddMappingCommand, ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveState,
     FakeBisyncLauncher, FakeLaunchScript, InitializeCommand, ManagerConfig, ManagerEvent,
-    MountedVolume, OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe, WizardInventoryCache,
+    MountedVolume, OsVolumeProbe, RealBisyncLauncher, SyncManager, VolumeProbe,
+    WizardInventoryCache,
 };
 use tempfile::TempDir;
 
@@ -137,13 +138,21 @@ fn preview_and_first_sync_skip_archiving_folders_with_planned_name_changes() {
         let manager = fixture.open(config);
         let root = fixture.local.join(folder);
         fs::create_dir(&root).unwrap();
-        let command = fixture.command(&fixture.local, "one");
+        let mut command = fixture.command(&fixture.local, "one");
+        let originals = fixture.local.with_file_name("Custom Originals");
+        command.archived_originals_root = Some(originals.clone());
         let selection = archive_choices(folder, ArchiveChoiceOrigin::UserChosen);
         if folder == "Finished" {
             fs::write(root.join("Existing.txt"), b"fixture").unwrap();
             manager
                 .add_mapping_with_archives(command.clone(), selection.clone())
                 .unwrap();
+            assert_eq!(
+                manager.snapshot().mappings[0]
+                    .archived_originals_root
+                    .as_ref(),
+                Some(&originals)
+            );
         }
         fs::write(root.join("Note:2025.txt"), b"note").unwrap();
 
@@ -160,6 +169,11 @@ fn preview_and_first_sync_skip_archiving_folders_with_planned_name_changes() {
             manager
                 .add_mapping_with_archives(command, selection)
                 .unwrap();
+            assert!(
+                manager.snapshot().mappings[0]
+                    .archived_originals_root
+                    .is_none()
+            );
         }
         manager
             .start_initialize(InitializeCommand {
@@ -170,6 +184,8 @@ fn preview_and_first_sync_skip_archiving_folders_with_planned_name_changes() {
         let status = manager.wait_until_idle(Duration::from_secs(10)).unwrap();
         assert_eq!(status.mappings[0].readiness, Readiness::Ready, "{status:?}");
         assert!(status.archives.is_empty());
+        assert!(status.mappings[0].archived_originals_root.is_none());
+        assert!(!originals.exists());
         assert_eq!(
             fs::read(
                 fixture

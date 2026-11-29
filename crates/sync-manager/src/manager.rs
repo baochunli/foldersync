@@ -3792,7 +3792,12 @@ impl SyncManager {
             &self.inner.state_dir,
             self.inner.finder_writer.dir(),
         )?;
-        if let Some(chosen) = cmd.archived_originals_root.as_deref() {
+        let archived_originals_root = if is_draft || has_selected_archives(&archive_folders) {
+            cmd.archived_originals_root
+        } else {
+            None
+        };
+        if let Some(chosen) = archived_originals_root.as_deref() {
             let volume = volume.check(&cmd.id, &cmd.local_binding)?;
             let holding = holding_folder(
                 &volume.mount_path,
@@ -3845,7 +3850,7 @@ impl SyncManager {
             active_generation_id: None,
             exclusions: configured_exclusions(effective_exclusions, &archive_folders),
             archive_folders,
-            archived_originals_root: cmd.archived_originals_root,
+            archived_originals_root,
             max_delete_percent: max_delete_percent.value(),
             last_run_id: None,
             last_run_outcome: None,
@@ -7858,8 +7863,12 @@ fn skip_changed_archive_choices(
             || originals
                 .is_some_and(|originals| originals.iter().any(|item| &item.subfolder == folder))
     });
+    if !has_selected_archives(&current.archive_folders) {
+        current.archived_originals_root = None;
+    }
     guard.store.update_mapping_draft(&current)?;
     mapping.archive_folders = current.archive_folders;
+    mapping.archived_originals_root = current.archived_originals_root;
     Ok(())
 }
 

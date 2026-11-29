@@ -2578,6 +2578,7 @@ fn handle_ui_command(
         UiCommand::WizardCheckAgain => {
             if !state.wizard.changing_subfolders && !state.wizard.local_path.is_empty() {
                 reset_wizard_inventory(state);
+                update_wizard_recovery_default(state);
                 state.wizard.local_recovery_volume = None;
                 invalidate_wizard_confirmation(&mut state.wizard);
                 refresh_wizard_inventory(state);

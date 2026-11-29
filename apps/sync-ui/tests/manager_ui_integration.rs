@@ -486,6 +486,19 @@ fn device_preferences_drive_new_recovery_suggestions_and_preserve_overrides() {
     wait_for_snapshot(&mgr, timeout, |s| {
         s.wizard.local_recovery_path == expected.to_str().unwrap()
     });
+    mgr.dispatch(UiCommand::WizardCheckAgain);
+    let checked = wait_for_snapshot(&mgr, timeout, |s| {
+        !s.wizard.location_check_pending && s.wizard.local_recovery_volume.is_some()
+    });
+    assert_eq!(
+        checked.wizard.volume_identity.as_ref(),
+        checked
+            .wizard
+            .local_recovery_volume
+            .as_ref()
+            .map(|volume| &volume.identity)
+    );
+    assert!(checked.wizard.recovery_checks.iter().all(|check| check.ok));
 
     let override_path = root.join("Custom").display().to_string();
     mgr.dispatch(UiCommand::WizardSetLocalRecoveryPath(override_path.clone()));
@@ -499,19 +512,31 @@ fn device_preferences_drive_new_recovery_suggestions_and_preserve_overrides() {
     });
     assert_eq!(edited.wizard.local_recovery_path, override_path);
 
-    fs::rename(&backup, root.join("Disconnected")).unwrap();
     mgr.dispatch(UiCommand::WizardReset);
     choose_local();
+    wait_for_snapshot(&mgr, timeout, |s| {
+        s.wizard.local_recovery_path == expected.to_str().unwrap()
+            && !s.wizard.location_check_pending
+            && s.wizard.local_recovery_volume.is_some()
+    });
+    mgr.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    wait_for_snapshot(&mgr, timeout, |s| s.wizard.no_other_sync_confirmed);
+    fs::rename(&backup, root.join("Disconnected")).unwrap();
+    mgr.dispatch(UiCommand::WizardCheckAgain);
     let fallback = local.parent().unwrap().join("FolderSyncRecovery/Chairs");
     let snap = wait_for_snapshot(&mgr, timeout, |s| {
-        s.wizard.local_recovery_path == fallback.to_str().unwrap()
+        !s.wizard.no_other_sync_confirmed
+            && !s.wizard.location_check_pending
+            && s.wizard.local_recovery_volume.is_some()
     });
+    assert_eq!(snap.wizard.local_recovery_path, fallback.to_str().unwrap());
     assert!(
         snap.wizard
             .local_recovery_default_notice
             .unwrap()
             .contains("is unavailable")
     );
+    assert!(snap.wizard.recovery_checks.iter().all(|check| check.ok));
 
     mgr.dispatch(UiCommand::SetDefaultRecoveryFolder(None));
     mgr.dispatch(UiCommand::WizardReset);
