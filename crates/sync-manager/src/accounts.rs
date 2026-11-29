@@ -461,6 +461,33 @@ pub(crate) struct LockedDrive<'a> {
 pub(crate) const DRIVE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl LockedDrive<'_> {
+    pub(crate) fn read_access_token_after_listing(
+        &self,
+    ) -> Result<rclone_adapter::DriveAccessToken, rclone_adapter::AccessTokenUnavailable> {
+        rclone_adapter::read_drive_access_token_after_listing(
+            &self.request,
+            &self._lock,
+            &self.account.remote_root_folder_id,
+            self.runner.control,
+        )
+    }
+
+    pub(crate) fn refresh_access_token(
+        &self,
+    ) -> Result<rclone_adapter::DriveAccessToken, rclone_adapter::AccessTokenUnavailable> {
+        let control = self
+            .runner
+            .control
+            .with_fresh_timeout(std::time::Duration::from_secs(8));
+        let runner = ControlledProcessRunner {
+            runner: self.runner.runner,
+            control: &control,
+        };
+        list_dirs_with_runner(&self.request, "", &runner)
+            .map_err(|_| rclone_adapter::AccessTokenUnavailable)?;
+        self.read_access_token_after_listing()
+    }
+
     pub fn verify_collection(
         &self,
         collection: &CloudCollection,

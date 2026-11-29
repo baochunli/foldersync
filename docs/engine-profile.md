@@ -78,6 +78,15 @@ again before launch.
   `ready`), and refresh-capable `lsjson` / `check` runs. OAuth `client_secret`,
   tokens, config passphrases, and config-command child stdout are never passed
   in argv or exposed in errors/logs. See [`docs/accounts.md`](accounts.md).
+- **Drive change feed credential handoff:** After an authenticated pinned
+  listing, FolderSync can run `config show <exact-remote>` under the same
+  account lock. This command uses a dedicated bounded stdout pipe with closed
+  stdin and discarded stderr. It accepts only a private encrypted config and
+  extracts only the access token and expiry in memory. Pinned rclone remains
+  responsible for refresh and encrypted writes. The bearer goes only to the
+  fixed Google Drive HTTPS origin, with verified TLS, no redirects or proxy,
+  and bounded requests. Wire diagnostics are compiled out. Config inspection
+  continues to use `config redacted`.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
   bounded, nonblocking `SyncSender::try_send` with drop accounting. Recognized

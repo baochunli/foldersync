@@ -375,7 +375,7 @@ impl Migration<'_> {
         drive: Option<&LockedDrive<'_>>,
     ) -> Result<(), ManagerError> {
         let id = prepared.run.id.clone();
-        execute_prepared_job(self.inner, prepared, drive);
+        execute_prepared_job(self.inner, prepared, drive, false);
         self.check_cancelled()?;
         let guard = self.inner.state.lock().unwrap();
         let run = guard

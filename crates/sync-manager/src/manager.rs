@@ -87,6 +87,7 @@ use crate::{
     },
 };
 
+mod change_detection;
 mod filter_change;
 
 use filter_change::{ActiveFilterChange, FILTER_MIGRATION_HOLD, FilterJob};
@@ -1286,6 +1287,7 @@ struct SharedState {
     scheduling_paused: bool,
     schedules: Schedules,
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
+    drive_poll_backoff: BTreeMap<AccountId, Instant>,
     sizing: Option<ProcessControl>,
     authorization: Option<(AccountId, ProcessControl)>,
     worker_busy: bool,
@@ -1297,6 +1299,7 @@ struct SharedState {
 struct ManagerInner {
     state_dir: PathBuf,
     accounts: AccountService,
+    drive_feed: crate::drive_changes::DriveFeed,
     finder_writer: FinderStatusWriter,
     finder_heartbeat_interval: Option<Duration>,
     timed_out_shutdown: AtomicBool,
@@ -1469,6 +1472,7 @@ impl SyncManager {
             volume_probe,
             launcher: config.launcher,
             event_bus,
+            drive_feed: crate::drive_changes::DriveFeed::new(),
             state: Mutex::new(SharedState {
                 store,
                 volumes: BTreeMap::new(),
@@ -1489,6 +1493,7 @@ impl SyncManager {
                 scheduling_paused,
                 schedules,
                 folder_sizes: BTreeMap::new(),
+                drive_poll_backoff: BTreeMap::new(),
                 sizing: None,
                 authorization: None,
                 worker_busy: false,
@@ -7512,7 +7517,7 @@ struct InitPreflightClaim {
 enum DequeueOutcome {
     Shutdown,
     Skip,
-    Prepared(Box<PreparedRun>),
+    Prepared(Box<PreparedRun>, bool),
     InitPreflight(Box<InitPreflightClaim>),
     FilterChange(MappingId, FilterJob, ProcessControl),
 }
@@ -7585,7 +7590,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                         ) {
                             Ok(Some(prepared)) => {
                                 guard.worker_busy = true;
-                                DequeueOutcome::Prepared(Box::new(prepared))
+                                DequeueOutcome::Prepared(Box::new(prepared), job.automatic)
                             }
                             Ok(None) => {
                                 if guard.active_run.is_none() && guard.job_queue.is_empty() {
@@ -7654,8 +7659,8 @@ fn worker_loop(inner: Arc<ManagerInner>) {
             DequeueOutcome::FilterChange(mapping_id, job, control) => {
                 filter_change::run_job(&inner, mapping_id, job, control);
             }
-            DequeueOutcome::Prepared(prepared) => {
-                execute_prepared_job(&inner, *prepared, None);
+            DequeueOutcome::Prepared(prepared, automatic) => {
+                execute_prepared_job(&inner, *prepared, None, automatic);
                 let mut guard = inner.state.lock().unwrap();
                 guard.worker_busy = false;
                 if guard.active_run.is_none() && guard.job_queue.is_empty() {
@@ -7757,7 +7762,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     }
                 };
                 if let Some(prepared) = maybe_prepared {
-                    execute_prepared_job(&inner, prepared, None);
+                    execute_prepared_job(&inner, prepared, None, false);
                 }
                 let mut guard = inner.state.lock().unwrap();
                 guard.worker_busy = false;
@@ -8706,6 +8711,7 @@ fn execute_prepared_job(
     inner: &Arc<ManagerInner>,
     mut prepared: PreparedRun,
     verified_drive: Option<&LockedDrive<'_>>,
+    automatic: bool,
 ) {
     let volume = observe_binding(inner.volume_probe.as_ref(), &prepared.mapping.local_binding);
     let control = inner
@@ -8861,6 +8867,12 @@ fn execute_prepared_job(
         }
         Ok(Some(inventory))
     });
+    if automatic
+        && verification.is_ok()
+        && let Some(drive) = drive
+    {
+        change_detection::observe_remote(inner, drive, &prepared.mapping.id);
+    }
     let mut run = prepared.run;
     let mut expected = prepared.expected;
     let mut bytes_already_present = 0;
