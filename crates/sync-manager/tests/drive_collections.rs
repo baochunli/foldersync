@@ -598,6 +598,7 @@ fn initialize_research(fx: &Fixture, expected_direction: rclone_adapter::InitPre
     );
     let argv = fs::read_to_string(run.run_dir.join("argv.json")).unwrap();
     for expected in [
+        "--fast-list",
         "--drive-skip-gdocs",
         "--drive-skip-shortcuts",
         "--password-command",
