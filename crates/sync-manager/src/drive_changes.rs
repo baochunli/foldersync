@@ -33,6 +33,8 @@ pub(crate) enum FeedError {
     Unavailable,
     InvalidCursor,
     Unauthorized,
+    Forbidden,
+    NotFound,
     RateLimited,
     Unsupported,
     Budget,
@@ -94,7 +96,9 @@ impl DriveFeed {
         match response.status().as_u16() {
             200 => (),
             401 => return Err(FeedError::Unauthorized),
-            403 | 429 => return Err(FeedError::RateLimited),
+            403 => return Err(FeedError::Forbidden),
+            404 => return Err(FeedError::NotFound),
+            429 => return Err(FeedError::RateLimited),
             400 | 410 if is_changes_list => return Err(FeedError::InvalidCursor),
             _ => return Err(FeedError::Unavailable),
         }
@@ -131,12 +135,11 @@ impl DriveFeed {
             false,
             control,
         )?;
-        if root.id != root_id
-            || root.mime_type != FOLDER_MIME
-            || root.trashed != Some(false)
-            || root.drive_id.is_some()
-        {
+        if root.drive_id.is_some() {
             return Err(FeedError::Unsupported);
+        }
+        if root.id != root_id || root.mime_type != FOLDER_MIME || root.trashed != Some(false) {
+            return Err(FeedError::Unavailable);
         }
         Ok(())
     }
@@ -245,6 +248,14 @@ pub(crate) struct Change {
     file: Option<DriveFile>,
 }
 
+impl Change {
+    pub(crate) fn touches_folder(&self, folders: &BTreeMap<String, BTreeSet<MappingId>>) -> bool {
+        self.file_id
+            .as_ref()
+            .is_some_and(|id| folders.contains_key(id))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriveFile {
@@ -266,6 +277,7 @@ pub(crate) enum DirtyMappings {
 pub(crate) fn affected_mappings(
     changes: &[Change],
     folders: &BTreeMap<String, BTreeSet<MappingId>>,
+    roots: &BTreeMap<String, BTreeSet<MappingId>>,
 ) -> DirtyMappings {
     let mut affected = BTreeSet::new();
     for change in changes {
@@ -290,10 +302,13 @@ pub(crate) fn affected_mappings(
         {
             return DirtyMappings::All;
         }
-        let Some(new) = folders.get(&file.parents[0]) else {
+        let parent = &file.parents[0];
+        if !folders.contains_key(parent) {
             return DirtyMappings::All;
-        };
-        affected.extend(new.iter().cloned());
+        }
+        if let Some(new) = roots.get(parent) {
+            affected.extend(new.iter().cloned());
+        }
     }
     DirtyMappings::Known(affected)
 }
@@ -417,13 +432,13 @@ pub(crate) mod tests {
             r#"{"changeType":"file","fileId":"folder","file":{"id":"folder","mimeType":"application/vnd.google-apps.folder","parents":["destination"]}}"#,
         ).unwrap();
         assert!(
-            matches!(affected_mappings(&[moved], &folders), DirtyMappings::Known(ids)
+            matches!(affected_mappings(&[moved], &folders, &folders), DirtyMappings::Known(ids)
             if ids == BTreeSet::from([first.clone(), second]))
         );
         let removed: Change =
             serde_json::from_str(r#"{"fileId":"folder","removed":true}"#).unwrap();
         assert!(
-            matches!(affected_mappings(&[removed], &folders), DirtyMappings::Known(ids)
+            matches!(affected_mappings(&[removed], &folders, &folders), DirtyMappings::Known(ids)
             if ids == BTreeSet::from([first]))
         );
         for body in [
@@ -433,7 +448,7 @@ pub(crate) mod tests {
         ] {
             let change = serde_json::from_str(body).unwrap();
             assert!(matches!(
-                affected_mappings(&[change], &folders),
+                affected_mappings(&[change], &folders, &folders),
                 DirtyMappings::All
             ));
         }

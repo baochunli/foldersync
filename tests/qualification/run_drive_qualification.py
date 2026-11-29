@@ -1725,6 +1725,16 @@ def show_plan(
             "Verify manual Run Now, recovery and the 24-hour deadline take the full path. "
             "Record no-change latency, API calls and independently measured full listing time.",
         ],
+        "owner_live_sync_plan": [
+            "Use the packaged app, an awake and online Mac, an initialized disposable APFS mapping, "
+            "automatic scheduling, and a 15-minute fallback. Record edit, notice, start, and content arrival separately.",
+            "Edit locally and expect a start within about one minute after saving. Edit on the Drive web "
+            "interface and expect notice within one poll after Drive reports it, then a 45-second debounce.",
+            "Rename or move the mapped root or an ancestor while idle. Expect notice and root revalidation "
+            "within one poll. Confirm the stale endpoint is held before transfers and restore it before cleanup.",
+            "Measure the idle request rate on a quiet account with warm evidence. Expect one changes.list "
+            "request per 90-second interval. Count bootstrap, pagination, refresh, and wake separately.",
+        ],
         **({"listing_timing": listing_timing_plan()} if "listing-timing" in selected else {}),
         **paths,
     }, indent=2))

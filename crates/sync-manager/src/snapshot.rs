@@ -83,6 +83,8 @@ pub struct MappingStatusSnapshot {
     pub next_poll_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub retry_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub change_watch: Option<ChangeWatchSnapshot>,
     pub active_generation_id: Option<GenerationId>,
     pub active_generation_fingerprint: Option<String>,
     pub last_run_id: Option<RunId>,
@@ -112,6 +114,19 @@ pub struct MappingStatusSnapshot {
     pub cloud_recovery_path: String,
     #[serde(default)]
     pub archived_originals_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeCause {
+    Local,
+    Drive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeWatchSnapshot {
+    pub pending_at: Option<DateTime<Utc>>,
+    pub local_checked_at: Option<DateTime<Utc>>,
+    pub drive_checked_at: Option<DateTime<Utc>>,
 }
 
 fn default_volume_kind() -> VolumeKind {
@@ -200,6 +215,8 @@ pub enum ManagerEvent {
         run_id: RunId,
         mode: String,
         timestamp: String,
+        #[serde(default)]
+        change_cause: Option<ChangeCause>,
     },
     RunOutputLine {
         mapping_id: MappingId,

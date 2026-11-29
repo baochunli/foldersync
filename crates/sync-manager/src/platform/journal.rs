@@ -32,6 +32,12 @@ impl LocalCheckpoint {
 
 pub(crate) trait LocalJournal: Send + Sync {
     fn checkpoint(&self, root: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint>;
+
+    fn live_checkpoint(&self, root: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint> {
+        self.checkpoint(root, volume)
+    }
+
+    fn set_state_dir(&self, _state_dir: &Path) {}
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -61,6 +67,7 @@ struct JournalState {
     lost: bool,
     latest: Option<u64>,
     trees: BTreeMap<PathBuf, WatchedTree>,
+    ignored: Option<PathBuf>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -71,6 +78,7 @@ impl JournalState {
             lost: false,
             latest: None,
             trees: BTreeMap::new(),
+            ignored: None,
         }
     }
 
@@ -111,6 +119,11 @@ impl JournalState {
     fn observe(&mut self, path: Option<&Path>, id: u64, volume_wide: bool) {
         if id != 0 && id != u64::MAX {
             self.latest = Some(self.latest.map_or(id, |known| known.max(id)));
+        }
+        if let (Some(path), Some(ignored)) = (path, &self.ignored)
+            && path.starts_with(ignored)
+        {
+            return;
         }
         for (root, tree) in &mut self.trees {
             if volume_wide || path.is_none_or(|path| could_overlap(root, path)) {
@@ -157,29 +170,56 @@ mod macos {
         root: PathBuf,
         volume: MountedVolume,
         result: mpsc::SyncSender<Option<LocalCheckpoint>>,
+        flush: bool,
     }
 
     #[derive(Default)]
     pub(crate) struct NativeLocalJournal {
         worker: OnceLock<Option<mpsc::SyncSender<Request>>>,
+        state_dir: OnceLock<PathBuf>,
     }
 
     impl LocalJournal for NativeLocalJournal {
         fn checkpoint(&self, root: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint> {
+            self.request(root, volume, true)
+        }
+
+        fn live_checkpoint(&self, root: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint> {
+            self.request(root, volume, false)
+        }
+
+        fn set_state_dir(&self, state_dir: &Path) {
+            let _ = self.state_dir.set(state_dir.to_owned());
+        }
+    }
+
+    impl NativeLocalJournal {
+        fn request(
+            &self,
+            root: &Path,
+            volume: &MountedVolume,
+            flush: bool,
+        ) -> Option<LocalCheckpoint> {
             if !volume.filesystem.eq_ignore_ascii_case("apfs") {
                 return None;
             }
             let worker = self
                 .worker
                 .get_or_init(|| {
+                    let state_dir = self.state_dir.clone().into_inner();
                     let (tx, rx) = mpsc::sync_channel::<Request>(1);
                     std::thread::Builder::new()
                         .name("foldersync-fsevents".into())
                         .spawn(move || {
                             let mut streams = BTreeMap::new();
                             while let Ok(request) = rx.recv() {
-                                let answer =
-                                    checkpoint(&mut streams, &request.root, &request.volume);
+                                let answer = checkpoint(
+                                    &mut streams,
+                                    &request.root,
+                                    &request.volume,
+                                    state_dir.as_deref(),
+                                    request.flush,
+                                );
                                 let _ = request.result.send(answer);
                             }
                         })
@@ -192,6 +232,7 @@ mod macos {
                 root: root.to_owned(),
                 volume: volume.clone(),
                 result,
+                flush,
             };
             // A stalled native worker can retain at most one queued check.
             worker.try_send(request).ok()?;
@@ -203,6 +244,8 @@ mod macos {
         streams: &mut BTreeMap<libc::dev_t, Stream>,
         root: &Path,
         volume: &MountedVolume,
+        state_dir: Option<&Path>,
+        flush: bool,
     ) -> Option<LocalCheckpoint> {
         let root = fs::canonicalize(root).ok()?;
         let identity = fs::metadata(&root).ok()?;
@@ -238,17 +281,36 @@ mod macos {
             if streams.len() >= 32 {
                 streams.clear();
             }
+            let ignored = state_dir.and_then(|path| {
+                let metadata = fs::metadata(path).ok()?;
+                if metadata.dev() != identity.dev() {
+                    return None;
+                }
+                let relative = path
+                    .strip_prefix(&volume.mount_path)
+                    .or_else(|_| path.strip_prefix(volume.binding_mount(path)))
+                    .ok()?;
+                (!relative.as_os_str().is_empty()).then(|| relative.to_owned())
+            });
             streams.insert(
                 device,
-                Stream::start(device, journal_id, volume.identity.stable_id.clone())?,
+                Stream::start(
+                    device,
+                    journal_id,
+                    volume.identity.stable_id.clone(),
+                    ignored,
+                )?,
             );
         }
         let stream = streams.get(&device)?;
-        stream
+        let point = stream
             .state
             .lock()
             .ok()?
             .checkpoint(relative, identity.ino())?;
+        if !flush {
+            return Some(point);
+        }
         // This worker owns the stream and is distinct from its callback queue.
         // The caller times out to unknown without blocking the manager mutex.
         unsafe { FSEventStreamFlushSync(stream.raw) };
@@ -266,8 +328,15 @@ mod macos {
     }
 
     impl Stream {
-        fn start(device: libc::dev_t, journal: String, volume: String) -> Option<Self> {
-            let state = Arc::new(Mutex::new(JournalState::new(journal)));
+        fn start(
+            device: libc::dev_t,
+            journal: String,
+            volume: String,
+            ignored: Option<PathBuf>,
+        ) -> Option<Self> {
+            let mut journal = JournalState::new(journal);
+            journal.ignored = ignored;
+            let state = Arc::new(Mutex::new(journal));
             let mut context = FSEventStreamContext {
                 version: 0,
                 info: Arc::as_ptr(&state).cast_mut().cast(),
@@ -406,6 +475,18 @@ mod tests {
         assert_eq!(clean.event_id, Some(20));
         journal.observe(Some(Path::new("users/Person/mapped/new")), 21, false);
         assert!(!fence.same_tree(&journal.checkpoint(root, 7).unwrap()));
+    }
+
+    #[test]
+    fn private_state_events_do_not_dirty_even_with_an_ambiguous_hardlink_flag() {
+        let mut journal = JournalState::new("journal".into());
+        journal.ignored = Some("app-state".into());
+        let root = Path::new("Mapped");
+        let point = journal.checkpoint(root, 7).unwrap();
+        journal.observe(Some(Path::new("app-state/runs/output.ndjson")), 21, true);
+        assert!(point.same_tree(&journal.checkpoint(root, 7).unwrap()));
+        journal.observe(Some(Path::new("Mapped/from-bisync")), 22, false);
+        assert!(!point.same_tree(&journal.checkpoint(root, 7).unwrap()));
     }
 
     #[test]

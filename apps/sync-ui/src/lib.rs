@@ -435,11 +435,22 @@ pub fn App() -> impl IntoElement {
     {
         let c_tick = ctrl.clone();
         let tick_task = set_interval(Duration::from_secs(1), move || {
-            if c_tick
-                .snapshot
-                .with_untracked(|s| s.active_run.is_some() || s.wizard.transition_check.is_some())
-            {
+            let (show_elapsed, show_countdown) = c_tick.snapshot.with_untracked(|s| {
+                (
+                    s.active_run.is_some() || s.wizard.transition_check.is_some(),
+                    s.mappings.iter().any(|mapping| {
+                        mapping
+                            .change_watch
+                            .as_ref()
+                            .is_some_and(|watch| watch.pending_at.is_some())
+                    }),
+                )
+            });
+            if show_elapsed {
                 c_tick.elapsed_offset.update(|v| *v = v.saturating_add(1));
+            }
+            if show_countdown {
+                c_tick.schedule_clock.set(chrono::Utc::now());
             }
         });
         cleanup(move || tick_task.cancel());

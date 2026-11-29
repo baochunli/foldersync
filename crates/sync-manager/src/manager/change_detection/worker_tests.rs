@@ -93,6 +93,7 @@ struct TestRunner {
     runs: AtomicUsize,
     root_lists: AtomicUsize,
     next_token_config: Mutex<Option<Vec<u8>>>,
+    bisync_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl ProcessRunner for TestRunner {
@@ -149,6 +150,10 @@ impl ProcessRunner for TestRunner {
                 let flag_path = |flag: &str| {
                     PathBuf::from(&args[args.iter().position(|arg| arg == flag).unwrap() + 1])
                 };
+                if let Some((started, proceed)) = self.bisync_gate.lock().unwrap().take() {
+                    started.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 let workdir = flag_path("--workdir");
                 fs::write(workdir.join("fixture.path1.lst"), "fixture").unwrap();
                 fs::write(workdir.join("fixture.path2.lst"), "fixture").unwrap();
@@ -329,6 +334,7 @@ impl Fixture {
                 runs: AtomicUsize::new(0),
                 root_lists: AtomicUsize::new(0),
                 next_token_config: Mutex::new(None),
+                bisync_gate: Mutex::new(None),
             }),
             secrets,
             volume: Arc::new(TestVolume {
@@ -412,6 +418,7 @@ impl Fixture {
             )
             .unwrap(),
         );
+        self.manager().inner.state.lock().unwrap().live_online = true;
     }
 
     fn close(&mut self) {
@@ -430,6 +437,55 @@ impl Fixture {
     fn tick(&self) {
         let inner = &self.manager().inner;
         schedule_tick(inner, &mut inner.state.lock().unwrap(), &BTreeSet::new()).unwrap();
+    }
+
+    fn seed_live(&self) {
+        self.manager()
+            .set_schedule_interval(self.mapping.clone(), 3600)
+            .unwrap();
+        let mut guard = self.manager().inner.state.lock().unwrap();
+        let account = guard.store.get_account(&self.account).unwrap().unwrap();
+        assert!(
+            guard
+                .store
+                .commit_drive_changes(
+                    &account,
+                    None,
+                    Some("frontier"),
+                    &DirtyMappings::Known(BTreeSet::new())
+                )
+                .unwrap()
+        );
+    }
+
+    fn poll_live(&self) -> bool {
+        let inner = &self.manager().inner;
+        let account = next_account_poll(inner, &mut inner.state.lock().unwrap()).unwrap();
+        account.is_some_and(|account| {
+            watch_account(
+                inner,
+                &account,
+                &ProcessControl::with_timeout(UNCHANGED_CHECK_TIMEOUT),
+            )
+            .unwrap()
+        })
+    }
+
+    fn sample_local(&self) {
+        let inner = &self.manager().inner;
+        let candidates = local_watch_candidates(&inner.state.lock().unwrap()).unwrap();
+        for (mapping, volume) in candidates {
+            let point = self
+                .journal
+                .live_checkpoint(&mapping.local_binding.resolved_path(), &volume);
+            record_local_watch(
+                &mut inner.state.lock().unwrap(),
+                mapping,
+                point,
+                self.clock.now_utc(),
+            )
+            .unwrap();
+        }
     }
 
     fn idle(&self) {
@@ -463,6 +519,289 @@ impl Fixture {
             .filter(|entry| matches!(entry, RunHistoryEntry::Skipped(_)))
             .count()
     }
+}
+
+#[test]
+fn live_poll_reuses_proof_backs_off_and_checks_once_on_wake() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, CLEAN),
+        (200, CLEAN),
+        (429, ""),
+        (503, ""),
+        (200, CLEAN),
+        (200, ROOT),
+        (200, CLEAN),
+    ]);
+    fx.open(feed);
+    fx.seed_live();
+    let control = ProcessControl::default();
+    let owned = fx
+        .manager()
+        .inner
+        .accounts
+        .locked_drive(&fx.account, &control)
+        .unwrap();
+    assert!(!fx.poll_live());
+    drop(owned);
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(89));
+    assert!(!fx.poll_live());
+    fx.advance(TimeDelta::seconds(1));
+    assert!(fx.poll_live());
+    assert!(!fx.poll_live());
+    fx.advance(TimeDelta::seconds(90));
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(179));
+    assert!(!fx.poll_live());
+    fx.advance(TimeDelta::seconds(1));
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(359));
+    assert!(!fx.poll_live());
+    fx.advance(TimeDelta::seconds(1));
+    assert!(fx.poll_live());
+
+    let inner = &fx.manager().inner;
+    update_live_environment(
+        &mut inner.state.lock().unwrap(),
+        fx.clock.now_utc(),
+        false,
+        false,
+        TimeDelta::zero(),
+    );
+    fx.advance(TimeDelta::minutes(10));
+    assert!(!fx.poll_live());
+    update_live_environment(
+        &mut inner.state.lock().unwrap(),
+        fx.clock.now_utc(),
+        true,
+        true,
+        TimeDelta::minutes(10),
+    );
+    fx.manager().set_scheduling_paused(true).unwrap();
+    assert!(!fx.poll_live());
+    fx.manager().set_scheduling_paused(false).unwrap();
+    inner
+        .state
+        .lock()
+        .unwrap()
+        .schedules
+        .get_mut(&fx.mapping)
+        .unwrap()
+        .last_finished = fx.clock.now_utc() - TimeDelta::hours(2);
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 0);
+    assert!(fx.poll_live());
+    assert!(!fx.poll_live());
+
+    let requests = requests.join().unwrap();
+    assert_eq!(requests.len(), 8);
+    assert!(requests[0].contains("/files/test-root"));
+    assert!(
+        requests[1..6]
+            .iter()
+            .all(|req| req.contains("/changes?pageToken="))
+    );
+    assert!(requests[6].contains("/files/test-root"));
+    assert!(requests[7].contains("/changes?pageToken="));
+    assert_eq!(fx.runner.root_lists.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.runs(), 0);
+}
+
+#[test]
+fn live_poll_rechecks_root_for_http_statuses_expiry_and_account_maintenance() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, CLEAN),
+        (403, ""),
+        (200, ROOT),
+        (404, ""),
+        (200, ROOT),
+        (401, ""),
+        (200, ROOT),
+        (200, CLEAN),
+        (200, ROOT),
+        (200, CLEAN),
+        (200, ROOT),
+        (200, START),
+    ]);
+    fx.open(feed);
+    fx.seed_live();
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(90));
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(180));
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(360));
+    *fx.runner.next_token_config.lock().unwrap() =
+        Some(fx.encrypted_bearer("replacement-bearer", LATER));
+    assert!(fx.poll_live());
+    fx.advance(ROOT_PROOF_INTERVAL);
+    assert!(fx.poll_live());
+    let inner = &fx.manager().inner;
+    {
+        let guard = inner.state.lock().unwrap();
+        let account = guard.store.get_account(&fx.account).unwrap().unwrap();
+        guard.store.upsert_account(&account).unwrap();
+    }
+    assert!(fx.poll_live());
+    assert!(!fx.poll_live());
+
+    let requests = requests.join().unwrap();
+    assert_eq!(requests.len(), 13);
+    for i in [0, 3, 5, 7, 9, 11] {
+        assert!(requests[i].contains("/files/test-root"));
+    }
+    for req in &requests[7..] {
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer replacement-bearer")
+        );
+    }
+    assert!(requests[12].contains("/changes/startPageToken"));
+    assert_eq!(fx.runner.root_lists.load(Ordering::SeqCst), 3);
+    assert!(
+        inner.state.lock().unwrap().schedules[&fx.mapping]
+            .pending
+            .is_none()
+    );
+}
+
+#[test]
+fn live_local_burst_and_post_fence_edits_each_queue_one_run() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[(200, ROOT), (200, CLEAN)]);
+    fx.open(feed);
+    fx.seed_live();
+    assert!(fx.poll_live());
+    let events = fx.manager().subscribe_events(128);
+    fx.sample_local();
+    for delta in [1, 19, 20] {
+        fx.advance(TimeDelta::seconds(delta));
+        fx.journal.revision.fetch_add(1, Ordering::SeqCst);
+        fx.sample_local();
+        fx.tick();
+        fx.idle();
+        assert_eq!(fx.runs(), 0);
+    }
+    fx.advance(TimeDelta::seconds(44));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 0);
+
+    let (start, started) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    *fx.runner.bisync_gate.lock().unwrap() = Some((start, proceed));
+    fx.advance(TimeDelta::seconds(1));
+    fx.tick();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    fx.journal.revision.fetch_add(1, Ordering::SeqCst);
+    release.send(()).unwrap();
+    fx.idle();
+    assert_eq!(fx.runs(), 1);
+
+    fx.sample_local();
+    fx.advance(TimeDelta::seconds(44));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 1);
+    fx.advance(TimeDelta::seconds(1));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 2);
+    fx.sample_local();
+    fx.advance(TimeDelta::seconds(46));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 2);
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|event| matches!(
+                event,
+                ManagerEvent::RunStarted {
+                    change_cause: Some(ChangeCause::Local),
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    assert_eq!(requests.join().unwrap().len(), 2);
+}
+
+#[test]
+fn live_remote_root_change_only_queues_the_matching_mapping() {
+    let Some(mut fx) = Fixture::new() else { return };
+    const RENAMED: &str = r#"{"newStartPageToken":"next","changes":[
+        {"fileId":"research-id","file":{"id":"research-id","name":"Renamed",
+        "mimeType":"application/vnd.google-apps.folder","parents":["data-id"]}}]}"#;
+    let (feed, requests) = server(&[(200, ROOT), (200, RENAMED), (200, ROOT)]);
+    fx.open(feed);
+    fx.seed_live();
+    let other_id = MappingId::new("other");
+    let inner = &fx.manager().inner;
+    {
+        let mut guard = inner.state.lock().unwrap();
+        let mut other = guard.store.get_mapping(&fx.mapping).unwrap().unwrap();
+        other.id = other_id.clone();
+        other.collection.folder_id = "other-id".into();
+        other.collection.display_path = "Data/Other".into();
+        guard.store.insert_mapping(&other).unwrap();
+        let volume = guard.volumes[&fx.mapping].clone();
+        guard.volumes.insert(other_id.clone(), volume);
+    }
+    assert!(fx.poll_live());
+    let events = fx.manager().subscribe_events(128);
+    fx.manager().pause(fx.mapping.clone()).unwrap();
+    fx.advance(TimeDelta::seconds(45));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 0);
+
+    fx.manager().resume(fx.mapping.clone()).unwrap();
+    fx.manager().set_scheduling_paused(true).unwrap();
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 0);
+    fx.manager().set_scheduling_paused(false).unwrap();
+
+    fx.volume.present.store(false, Ordering::SeqCst);
+    refresh_volumes(inner).unwrap();
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 0);
+    fx.volume.present.store(true, Ordering::SeqCst);
+    refresh_volumes(inner).unwrap();
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(
+        inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .drive_change_version(&other_id)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|event| matches!(event,
+        ManagerEvent::RunStarted { mapping_id, change_cause: Some(ChangeCause::Drive), .. }
+        if mapping_id == &fx.mapping))
+            .count(),
+        1
+    );
+    let requests = requests.join().unwrap();
+    assert!(requests[0].contains("/files/test-root"));
+    assert!(requests[1].contains("/changes?pageToken="));
+    assert!(requests[2].contains("/files/test-root"));
 }
 
 #[test]
@@ -785,6 +1124,7 @@ fn overdue_jobs_take_regular_automatic_slots_in_order() {
         ticket: Uuid::new_v4(),
         mapping_id: MappingId::new(mapping),
         automatic,
+        change_cause: None,
         kind: QueuedJobKind::Prepared {
             generation_id: baseline.generation_id.clone(),
             mode: RunMode::Normal,

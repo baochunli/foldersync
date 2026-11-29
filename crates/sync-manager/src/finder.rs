@@ -653,6 +653,7 @@ mod tests {
             schedule_interval_secs: 300,
             next_poll_at: None,
             retry_at: None,
+            change_watch: None,
             active_generation_id: None,
             active_generation_fingerprint: None,
             last_run_id: None,

@@ -77,12 +77,13 @@ use crate::{
     },
     scheduler::{
         LocalChangeWatcher, MAX_RETRY_COUNT, NativeWatcher, Schedule, Schedules, backoff,
-        network_addresses,
+        network_addresses, suspended_time,
     },
     snapshot::{
-        ArchiveState, ArchiveStatus, DEFAULT_EVENT_BUFFER_CAPACITY, EventBus, FolderSizeSnapshot,
-        FolderSizeStatus, ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver,
-        StatusSnapshot, StoppedFirstSync,
+        ArchiveState, ArchiveStatus, ChangeCause, ChangeWatchSnapshot,
+        DEFAULT_EVENT_BUFFER_CAPACITY, EventBus, FolderSizeSnapshot, FolderSizeStatus,
+        ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot,
+        StoppedFirstSync,
     },
     store::{
         AccountRecord, DeviceRecord, GenerationRecord, MappingRecord, RecoveryCaseRecord,
@@ -1252,6 +1253,7 @@ enum FirstSyncRequest {
 struct QueuedJob {
     ticket: Uuid,
     automatic: bool,
+    change_cause: Option<ChangeCause>,
     mapping_id: MappingId,
     kind: QueuedJobKind,
 }
@@ -1319,7 +1321,14 @@ fn restore_size_status(
     }
 }
 
+fn cancel_live_poll(guard: &SharedState) {
+    if let Some(control) = &guard.active_live_poll {
+        control.cancel();
+    }
+}
+
 fn cancel_auxiliary_operations(guard: &SharedState) {
+    cancel_live_poll(guard);
     if let Some((_, control)) = &guard.active_unchanged_check {
         control.cancel();
     }
@@ -1388,6 +1397,10 @@ struct SharedState {
     schedules: Schedules,
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
     drive_poll_backoff: BTreeMap<AccountId, Instant>,
+    drive_watches: BTreeMap<AccountId, change_detection::DriveWatch>,
+    active_live_poll: Option<ProcessControl>,
+    live_online: bool,
+    offline_since: Option<DateTime<Utc>>,
     active_unchanged_check: Option<(MappingId, ProcessControl)>,
     skip_baselines: BTreeMap<MappingId, change_detection::SkipBaseline>,
     change_environment: u64,
@@ -1499,6 +1512,7 @@ impl SyncManager {
         change_sources: ChangeCheckSources,
     ) -> Result<Self, ManagerError> {
         let state_dir = resolve_state_dir(config.state_dir.as_deref())?;
+        change_sources.local_journal.set_state_dir(&state_dir);
 
         let lock = Arc::new(StateLock::acquire(&state_dir)?);
 
@@ -1630,6 +1644,10 @@ impl SyncManager {
                 schedules,
                 folder_sizes: BTreeMap::new(),
                 drive_poll_backoff: BTreeMap::new(),
+                drive_watches: BTreeMap::new(),
+                active_live_poll: None,
+                live_online: false,
+                offline_since: None,
                 active_unchanged_check: None,
                 skip_baselines: BTreeMap::new(),
                 change_environment: 0,
@@ -2341,6 +2359,7 @@ impl SyncManager {
         guard.job_queue.push_front(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::InitializePreflight {
                 expected_direction: Some(direction),
@@ -4101,6 +4120,7 @@ impl SyncManager {
         guard.job_queue.push_back(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: match resume_attempt {
                 Some((run, direction)) => QueuedJobKind::Prepared {
@@ -4317,6 +4337,7 @@ impl SyncManager {
         guard.job_queue.push_front(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::Prepared {
                 generation_id: gen_id,
@@ -4427,6 +4448,7 @@ impl SyncManager {
                 && let Some(mut job) = guard.job_queue.remove(pos)
             {
                 job.automatic = false;
+                job.change_cause = None;
                 cancel_unchanged_check(&guard, &mapping.id);
                 guard.job_queue.push_front(job);
             }
@@ -4481,6 +4503,7 @@ impl SyncManager {
         guard.job_queue.push_front(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::Prepared {
                 generation_id: gen_id,
@@ -4564,6 +4587,7 @@ impl SyncManager {
             guard.job_queue.push_back(QueuedJob {
                 ticket: Uuid::new_v4(),
                 automatic: false,
+                change_cause: None,
                 mapping_id: mapping.id.clone(),
                 kind: QueuedJobKind::Prepared {
                     generation_id: gen_id,
@@ -4659,6 +4683,9 @@ impl SyncManager {
             .store
             .set_scheduling_paused(&guard.device.id, paused)?;
         guard.scheduling_paused = paused;
+        if paused {
+            cancel_live_poll(&guard);
+        }
         if paused && let Some((_, control)) = &guard.active_unchanged_check {
             control.cancel();
         }
@@ -4849,6 +4876,7 @@ impl SyncManager {
             guard.job_queue.push_back(QueuedJob {
                 ticket: Uuid::new_v4(),
                 automatic: false,
+                change_cause: None,
                 mapping_id: mapping.id.clone(),
                 kind: QueuedJobKind::Prepared {
                     generation_id: gen_id,
@@ -5230,6 +5258,8 @@ impl SyncManager {
             });
         }
         guard.store.delete_account(&account_id)?;
+        guard.drive_watches.remove(&account_id);
+        guard.drive_poll_backoff.remove(&account_id);
         guard.folder_sizes.retain(|(id, _), _| id != &account_id);
         let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
         Ok(CommandAcceptance {
@@ -5968,6 +5998,10 @@ fn mark_environment_changed(inner: &ManagerInner, guard: &mut SharedState) {
     guard.skip_baselines.clear();
     guard.change_environment = guard.change_environment.wrapping_add(1);
     let now = inner.clock.now_utc();
+    for watch in guard.drive_watches.values_mut() {
+        watch.recheck(now);
+    }
+    cancel_live_poll(guard);
     for schedule in guard.schedules.values_mut() {
         schedule.hint_at = Some(now);
     }
@@ -5989,62 +6023,256 @@ fn cancel_queued_automatic(
     Ok(())
 }
 
+fn update_live_environment(
+    guard: &mut SharedState,
+    now: DateTime<Utc>,
+    online: bool,
+    network_changed: bool,
+    slept: TimeDelta,
+) -> bool {
+    let was_online = guard.live_online;
+    guard.live_online = online;
+    for watch in guard.drive_watches.values_mut() {
+        watch.expire_bearer(now);
+    }
+    if !online {
+        guard.offline_since.get_or_insert(now);
+        if was_online {
+            cancel_live_poll(guard);
+            if let Some((_, control)) = &guard.active_unchanged_check {
+                control.cancel();
+            }
+        }
+        return was_online;
+    }
+    let paused_for = guard
+        .offline_since
+        .take()
+        .map_or(slept, |at| (now - at).max(slept));
+    if paused_for > TimeDelta::zero() {
+        for schedule in guard.schedules.values_mut() {
+            if let Some(pending) = schedule.pending.as_mut() {
+                pending.suspend_for(paused_for);
+            }
+        }
+    }
+    if !was_online || network_changed || slept > TimeDelta::zero() {
+        guard.change_environment = guard.change_environment.wrapping_add(1);
+        for watch in guard.drive_watches.values_mut() {
+            watch.recheck(now);
+        }
+        return true;
+    }
+    false
+}
+
 fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher>) {
     let mut last_tick = inner.clock.now_utc();
-    let mut previous_addresses = network_addresses().ok();
+    let mut previous_addresses = None;
+    let mut previous_sleep = suspended_time();
     loop {
         let changed = watcher.take_changed_roots();
         let now = inner.clock.now_utc();
         let addresses = network_addresses().ok();
-        let network_returned = addresses.as_ref().is_some_and(|current| {
-            !current.is_empty()
-                && previous_addresses
-                    .as_ref()
-                    .is_some_and(|old| old != current)
-        });
+        let online = addresses
+            .as_ref()
+            .or(previous_addresses.as_ref())
+            .is_some_and(|addresses| !addresses.is_empty());
+        let network_changed = match (&previous_addresses, &addresses) {
+            (Some(old), Some(current)) => old != current,
+            _ => false,
+        };
         if addresses.is_some() {
             previous_addresses = addresses;
         }
-        let woke = now - last_tick > TimeDelta::seconds(15);
-        if now < last_tick {
-            // A backward wall-clock adjustment must not delay every deadline indefinitely.
-            let shift = now - last_tick;
-            let mut guard = inner.state.lock().unwrap();
-            mark_environment_changed(inner, &mut guard);
-            for schedule in guard.schedules.values_mut() {
-                schedule.last_finished += shift;
-                schedule.retry_at = schedule.retry_at.map(|at| at + shift);
-                schedule.hint_at = schedule.hint_at.map(|at| at + shift);
-            }
-        }
-        last_tick = now;
-        let roots = {
+        let suspended = suspended_time();
+        let sleep_delta = suspended.saturating_sub(previous_sleep);
+        previous_sleep = suspended;
+        let slept = if sleep_delta >= Duration::from_millis(500) {
+            TimeDelta::from_std(sleep_delta).unwrap_or_default()
+        } else {
+            TimeDelta::zero()
+        };
+        let (candidates, environment_changed) = {
             let mut guard = inner.state.lock().unwrap();
             if guard.shutdown {
                 break;
             }
-            if woke || network_returned {
+            if now < last_tick {
+                let shift = now - last_tick;
                 mark_environment_changed(inner, &mut guard);
+                for schedule in guard.schedules.values_mut() {
+                    schedule.last_finished += shift;
+                    schedule.retry_at = schedule.retry_at.map(|at| at + shift);
+                    schedule.hint_at = schedule.hint_at.map(|at| at + shift);
+                    if let Some(pending) = schedule.pending.as_mut() {
+                        pending.suspend_for(shift);
+                    }
+                }
             }
-            match schedule_tick(inner, &mut guard, &changed) {
-                Ok(roots) => roots,
-                Err(err) => {
-                    eprintln!("Automatic scheduling failed: {err}");
-                    BTreeSet::new()
+            let changed = update_live_environment(&mut guard, now, online, network_changed, slept);
+            let candidates = local_watch_candidates(&guard).unwrap_or_else(|error| {
+                eprintln!("Could not read local watch mappings: {error}");
+                Vec::new()
+            });
+            (candidates, changed)
+        };
+        last_tick = now;
+        let samples = candidates
+            .into_iter()
+            .map(|(mapping, volume)| {
+                let point = inner
+                    .local_journal
+                    .live_checkpoint(&mapping.local_binding.resolved_path(), &volume);
+                (mapping, point)
+            })
+            .collect::<Vec<_>>();
+        let (roots, poll) = {
+            let mut guard = inner.state.lock().unwrap();
+            if guard.shutdown {
+                break;
+            }
+            let result = (|| {
+                let mut publish = environment_changed;
+                for (mapping, point) in samples {
+                    publish |= record_local_watch(&mut guard, mapping, point, now)?;
+                }
+                let roots = schedule_tick(inner, &mut guard, &changed)?;
+                if publish {
+                    publish_updated_snapshot(inner, &mut guard)?;
+                }
+                let poll = change_detection::next_account_poll(inner, &mut guard)?;
+                Ok::<_, ManagerError>((roots, poll))
+            })();
+            match result {
+                Ok((roots, poll)) => {
+                    let poll = poll.map(|account| {
+                        let control =
+                            ProcessControl::with_timeout(change_detection::UNCHANGED_CHECK_TIMEOUT);
+                        guard.active_live_poll = Some(control.clone());
+                        (account, control)
+                    });
+                    (roots, poll)
+                }
+                Err(error) => {
+                    eprintln!("Automatic scheduling failed: {error}");
+                    (BTreeSet::new(), None)
                 }
             }
         };
         watcher.set_roots(&roots);
+        if let Some((account, control)) = poll {
+            let result = change_detection::watch_account(inner, &account, &control);
+            let mut guard = inner.state.lock().unwrap();
+            guard.active_live_poll = None;
+            inner.worker_cv.notify_all();
+            match result {
+                Ok(true) => {
+                    if let Err(error) = publish_updated_snapshot(inner, &mut guard) {
+                        eprintln!("Could not publish Drive check: {error}");
+                    }
+                }
+                Ok(false) => (),
+                Err(error) => eprintln!("Could not record Drive check: {error}"),
+            }
+        }
         let guard = inner.state.lock().unwrap();
         if guard.shutdown {
             break;
         }
-        let _guard = inner
-            .worker_cv
-            .wait_timeout_while(guard, SCHEDULE_TICK, |state| !state.shutdown)
-            .unwrap()
-            .0;
+        drop(
+            inner
+                .worker_cv
+                .wait_timeout_while(guard, SCHEDULE_TICK, |state| !state.shutdown)
+                .unwrap(),
+        );
     }
+}
+
+fn local_watch_candidates(
+    guard: &SharedState,
+) -> Result<Vec<(MappingRecord, MountedVolume)>, ManagerError> {
+    if !guard.live_online || guard.scheduling_paused {
+        return Ok(Vec::new());
+    }
+    Ok(guard
+        .store
+        .list_mappings()?
+        .into_iter()
+        .filter_map(|mapping| {
+            if !change_detection::watch_candidate(guard, &mapping)
+                || mapping.state.execution != Execution::Idle
+                || mapping.state.intent != Intent::Enabled
+                || mapping.state.readiness() != Readiness::Ready
+                || guard
+                    .drive_watches
+                    .get(&mapping.account_id)
+                    .is_some_and(|watch| watch.unsupported)
+            {
+                return None;
+            }
+            let volume = guard.volumes.get(&mapping.id)?.mounted()?.clone();
+            Some((mapping, volume))
+        })
+        .collect())
+}
+
+fn record_local_watch(
+    guard: &mut SharedState,
+    observed: MappingRecord,
+    point: Option<LocalCheckpoint>,
+    now: DateTime<Utc>,
+) -> Result<bool, ManagerError> {
+    let Some(mapping) = guard.store.get_mapping(&observed.id)? else {
+        return Ok(false);
+    };
+    if guard.scheduling_paused
+        || !change_detection::watch_candidate(guard, &mapping)
+        || mapping.local_binding != observed.local_binding
+        || mapping.active_generation_id != observed.active_generation_id
+        || mapping.last_run_id != observed.last_run_id
+        || mapping.state.execution != Execution::Idle
+        || mapping.state.intent != Intent::Enabled
+        || mapping.state.readiness() != Readiness::Ready
+    {
+        return Ok(false);
+    }
+    let Some(generation) = mapping.active_generation_id else {
+        return Ok(false);
+    };
+    let schedule = guard
+        .schedules
+        .entry(mapping.id)
+        .or_insert_with(|| Schedule::new(generation.clone(), now));
+    if schedule.generation != generation {
+        *schedule = Schedule::new(generation, now);
+    }
+    let changed = schedule.local.as_ref().is_some_and(|prior| {
+        point
+            .as_ref()
+            .map_or(schedule.local_checked_at.is_some(), |point| {
+                !prior.same_tree(point)
+            })
+    });
+    if changed {
+        schedule.notice(now, ChangeCause::Local);
+    }
+    let sampled = if point.is_none() {
+        schedule.local_checked_at.take().is_some()
+    } else if changed
+        || schedule
+            .local_checked_at
+            .is_none_or(|at| now < at || now - at >= TimeDelta::seconds(30))
+    {
+        schedule.local_checked_at = Some(now);
+        true
+    } else {
+        false
+    };
+    if point.is_some() {
+        schedule.local = point;
+    }
+    Ok(changed || sampled)
 }
 
 fn prioritize_overdue_checks(
@@ -6113,8 +6341,21 @@ fn schedule_tick(
             continue;
         };
         let root = mapping.local_binding.resolved_path();
-        let hint = changed.contains(&root);
-        roots.insert(root);
+        let drive_mapping = mapping.remote_endpoint_kind == "drive_remote";
+        let watch = guard
+            .drive_watches
+            .get(&mapping.account_id)
+            .filter(|_| change_detection::watch_candidate(guard, &mapping));
+        let live_supported = watch.is_some_and(|watch| watch.is_watching(now))
+            && guard
+                .store
+                .list_open_recovery_cases(&mapping.id)?
+                .is_empty();
+        let resume_poll_due = watch.is_some_and(|watch| watch.resume_poll_due(now));
+        let hint = !drive_mapping && changed.contains(&root);
+        if !drive_mapping {
+            roots.insert(root);
+        }
         let schedule = guard
             .schedules
             .entry(mapping.id.clone())
@@ -6129,9 +6370,22 @@ fn schedule_tick(
             .skip_baselines
             .get(&mapping.id)
             .is_some_and(|baseline| baseline.full_due(now));
+        let debounce = schedule
+            .pending
+            .as_ref()
+            .filter(|_| live_supported && schedule.retry_at.is_none());
+        // Give the resume poll one bounded turn before an ordinary fallback.
+        // An overdue full safety check still enters the queue immediately.
+        let fallback_due = !resume_poll_due
+            && debounce.is_none()
+            && schedule.due(now, mapping.schedule_interval_secs);
+        let cause = debounce
+            .filter(|pending| now >= pending.due_at())
+            .map(|pending| pending.cause);
         if guard.scheduling_paused
+            || (drive_mapping && !guard.live_online)
             || mapping.state.execution != Execution::Idle
-            || !(safety_check_due || schedule.due(now, mapping.schedule_interval_secs))
+            || !(safety_check_due || cause.is_some() || fallback_due)
         {
             continue;
         }
@@ -6151,6 +6405,7 @@ fn schedule_tick(
         guard.job_queue.push_back(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: true,
+            change_cause: cause,
             mapping_id: mapping.id,
             kind: QueuedJobKind::Prepared {
                 generation_id: generation,
@@ -7647,6 +7902,27 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
         });
         let recovery_change_blocker =
             recovery_change_blocker(guard, &m, !open_cases.is_empty()).map(str::to_owned);
+        let change_watch = schedule
+            .filter(|_| guard.live_online && open_cases.is_empty())
+            .and_then(|schedule| {
+                let drive = guard.drive_watches.get(&m.account_id)?;
+                if !change_detection::watch_candidate(guard, &m)
+                    || !drive.is_watching(clock.now_utc())
+                    || schedule.local_checked_at.is_none()
+                {
+                    return None;
+                }
+                Some(ChangeWatchSnapshot {
+                    pending_at: schedule.pending.as_ref().map(|pending| {
+                        schedule
+                            .retry_at
+                            .map_or(pending.due_at(), |retry| retry.max(pending.due_at()))
+                    }),
+                    local_checked_at: schedule.local_checked_at,
+                    drive_checked_at: drive.last_checked,
+                })
+            });
+
         let previous_local_recovery_roots = m
             .previous_local_recovery_roots
             .into_iter()
@@ -7693,6 +7969,7 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             schedule_interval_secs: m.schedule_interval_secs,
             next_poll_at,
             retry_at,
+            change_watch,
             active_generation_id: m.active_generation_id,
             active_generation_fingerprint: fingerprint,
             last_run_id: m.last_run_id,
@@ -8499,13 +8776,17 @@ fn worker_loop(inner: Arc<ManagerInner>) {
         let outcome = {
             let mut guard = inner.state.lock().unwrap();
             while !guard.shutdown
-                && (guard.job_queue.is_empty() || guard.preflight_mapping.is_some())
+                && (guard.job_queue.is_empty()
+                    || guard.preflight_mapping.is_some()
+                    || guard.active_live_poll.is_some())
             {
                 if let Some(heartbeat) = inner.finder_heartbeat_interval {
                     let remaining = heartbeat.saturating_sub(last_heartbeat.elapsed());
                     guard = inner.worker_cv.wait_timeout(guard, remaining).unwrap().0;
                     if !guard.shutdown
-                        && (guard.job_queue.is_empty() || guard.preflight_mapping.is_some())
+                        && (guard.job_queue.is_empty()
+                            || guard.preflight_mapping.is_some()
+                            || guard.active_live_poll.is_some())
                         && last_heartbeat.elapsed() >= heartbeat
                     {
                         // Refresh Finder status.json generated_at periodically so idle running
@@ -8528,6 +8809,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
             } else if let Some(job) = guard.job_queue.front()
                 && job.automatic
                 && !guard.scheduling_paused
+                && guard.offline_since.is_none()
                 && last_check_ticket != Some(job.ticket)
                 && matches!(
                     &job.kind,
@@ -8549,7 +8831,17 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                 guard.worker_busy = true;
                 DequeueOutcome::CheckUnchanged(job, control)
             } else if let Some(job) = guard.job_queue.pop_front() {
-                if job.automatic && guard.scheduling_paused {
+                let offline_drive = !guard.live_online
+                    && guard.offline_since.is_some()
+                    && guard
+                        .store
+                        .get_mapping(&job.mapping_id)
+                        .is_ok_and(|mapping| {
+                            mapping.is_some_and(|mapping| {
+                                mapping.remote_endpoint_kind == "drive_remote"
+                            })
+                        });
+                if job.automatic && (guard.scheduling_paused || offline_drive) {
                     if let Err(err) = cancel_queued_automatic(&inner, &mut guard, &job.mapping_id) {
                         record_terminal_db_error_locked(&mut guard, &job.mapping_id, err);
                     }
@@ -8580,7 +8872,8 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             *mode,
                             first_sync.as_ref(),
                         ) {
-                            Ok(Some(prepared)) => {
+                            Ok(Some(mut prepared)) => {
+                                prepared.change_cause = job.change_cause;
                                 guard.worker_busy = true;
                                 DequeueOutcome::Prepared(Box::new(prepared), job.automatic)
                             }
@@ -8863,6 +9156,7 @@ fn record_init_preflight_failure_locked(
 }
 
 struct PreparedRun {
+    change_cause: Option<ChangeCause>,
     run: RunRecord,
     mapping: MappingRecord,
     generation: GenerationRecord,
@@ -9148,6 +9442,7 @@ fn prepare_run_locked(
     };
 
     Ok(PreparedRun {
+        change_cause: None,
         run,
         mapping,
         generation,
@@ -10010,11 +10305,13 @@ fn execute_prepared_job(
         Ok(Some(inventory))
     });
     let change_environment = inner.state.lock().unwrap().change_environment;
-    let (remote_version, local_checkpoint) = if automatic
-        && verification.is_ok()
+    let (remote_version, local_checkpoint) = if verification.is_ok()
+        && !prepared.is_init
         && let Some(drive) = drive
     {
-        let remote = change_detection::observe_remote(inner, drive, &prepared.mapping.id);
+        let remote = automatic
+            .then(|| change_detection::full_run_remote_version(inner, drive, &prepared.mapping.id))
+            .flatten();
         let local = volume.mounted().and_then(|mounted| {
             inner
                 .local_journal
@@ -10202,6 +10499,7 @@ fn execute_prepared_job(
             run_id: run.id.clone(),
             mode: prepared.mode_label.clone(),
             timestamp: run.started_at.clone(),
+            change_cause: prepared.change_cause,
         });
         launched
     };
@@ -10886,13 +11184,18 @@ fn finalize_completed_run(
         return;
     }
 
+    let verified_fence = matches!(outcome_kind, "success" | "success_with_conflicts")
+        && !is_init
+        && !stop_requested
+        && !volume_lost
+        && change_environment == guard.change_environment;
     if outcome_kind == "success"
         && !is_init
         && !stop_requested
         && !volume_lost
         && change_environment == guard.change_environment
         && let (Some(local), Some(remote_version), Some(sha256), Some(workdir)) = (
-            local_checkpoint,
+            local_checkpoint.clone(),
             remote_version,
             run.engine_sha256.as_ref(),
             workdir,
@@ -10921,6 +11224,16 @@ fn finalize_completed_run(
             .schedules
             .entry(mapping.id.clone())
             .or_insert_with(|| Schedule::new(generation.clone(), now));
+        if schedule.generation != *generation {
+            *schedule = Schedule::new(generation.clone(), now);
+        }
+        if verified_fence && &run.generation_id == generation {
+            if local_checkpoint.is_some() {
+                schedule.local = local_checkpoint;
+                schedule.local_checked_at = Some(now);
+            }
+            schedule.pending = None;
+        }
         schedule.finish(now, outcome_kind == "retryable", run.id.as_str());
     }
     guard.volumes.insert(run.mapping_id.clone(), volume);

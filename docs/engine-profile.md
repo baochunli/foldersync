@@ -89,6 +89,21 @@ again before launch.
   preflight, private token reads, refresh attempts, and feed requests. Wire
   diagnostics are compiled out. Config inspection
   continues to use `config redacted`.
+- **Live change polling:** An idle account normally uses one `changes.list`
+  request per 90-second interval. Each bounded poll holds the same account
+  lock as rclone. The in-memory bearer is reused until its expiry margin or
+  rejection. The account-root check is reused for up to 30 minutes. It is
+  repeated after wake, network return, or account maintenance, on HTTP
+  401/403/404, and when a batch touches the account root, a mapping root, or
+  a known ancestor. A bisync still verifies its full endpoints before launch.
+  Bootstrap, pagination, root verification, and rclone token refresh can
+  add requests. The owner must qualify the reused root evidence and steady
+  idle rate against real Drive. See [Live change triggers](qualification.md#live-change-triggers).
+- **Live local evidence:** The existing per-volume APFS stream drives a
+  45-second quiet period capped at five minutes. The pre-run fence preserves
+  ambiguous events during bisync, so a download can cause a coalesced
+  follow-up. Shared drives and unsupported volumes use the fallback schedule.
+  The 24-hour full check and all endpoint and deletion guards still apply.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
   bounded, nonblocking `SyncSender::try_send` with drop accounting. Recognized

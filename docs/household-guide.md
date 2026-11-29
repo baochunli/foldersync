@@ -120,12 +120,16 @@ delete in Finder. Open a ZIP to retrieve an included file.
 
 ## Everyday use
 
-- After a successful first sync, FolderSync checks both folders every five
-  minutes by default while the app is running. Edits and deletions can sync
-  in either direction. A local edit can trigger an earlier check. Choose
-  **Sync now** to request a run, or adjust **Check schedule** in the mapping’s
-  **Schedule** section. Use **Sync all now** in the menu bar or Overview to
-  run every ready mapping.
+- After first sync, a watched APFS mapping starts syncing about 45 seconds
+  after local editing stops, or after five minutes of continuous edits.
+  FolderSync checks each Google Drive account every 90 seconds. Drive edits
+  normally start syncing in about two minutes once Drive reports them.
+  Edits and deletions can sync in either direction. Watch status and last
+  check times appear in Mapping Detail, and Activity shows what prompted a run.
+  Watching pauses while the Mac sleeps or is offline.
+- Set the **Fallback schedule** in Mapping Detail. Its default is five minutes.
+  Shared drives and network volumes use that schedule. Choose **Sync now**
+  for one ready mapping or **Sync all now** to run every ready mapping.
 - **Pause scheduling** holds automatic runs on this Mac. An active run can
   finish, and **Sync now** still works for eligible mappings. To hold one
   mapping, use its **Pause** button. Use **Resume scheduling** in the sidebar
