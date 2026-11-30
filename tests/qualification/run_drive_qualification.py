@@ -81,6 +81,7 @@ SCENARIOS = {
     "replacement": "drive_folder_identity_hold",
     "two-account": "drive_two_account_ownership_and_recovery_move",
     "listing-timing": "drive_bisync_listing_timing",
+    "adoption": "drive_adopt_populated_folders",
     "cleanup": "drive_cleanup",
 }
 REQUIRED_SCENARIOS = {"preflight", "cleanup"}
@@ -101,7 +102,7 @@ def select_scenarios(account_b: str | bool | None, only: set[str] | None) -> dic
     return {
         key: name for key, name in SCENARIOS.items()
         if (key != "two-account" or account_b)
-        and (key in REQUIRED_SCENARIOS or (key != "listing-timing" if only is None else key in only))
+        and (key in REQUIRED_SCENARIOS or (key not in {"listing-timing", "adoption"} if only is None else key in only))
     }
 
 
@@ -1143,6 +1144,44 @@ class DriveQualification:
                 self.sync(client, key)
             self.checkpoint(key, f"cycle-{cycle}", clients, live, recovered, conflicts, reader)
 
+    def adoption(self) -> None:
+        key = "adoption"
+        client = self.clients[0]
+        self.make_collection(key, [client])
+        self.put(client, key, "shared.txt", "shared")
+        self.upload(client, key, "shared.txt", client.data(key) / "shared.txt")
+        self.put(client, key, "decision.txt", "mac-version")
+        source = self.root / "adoption-drive-version"
+        self.truth.write_into(source.parent, source.name, "drive-version", size_bytes=256, binary=True)
+        self.upload(client, key, "decision.txt", source)
+        mapping_id = self.mapping_ids[client.name, key]
+        before = json.loads(self.runner.cli(client, "adoption-preview", mapping_id)[1])
+        if [(row["path"], row["group"]) for row in before["differences"]] != [("decision.txt", "Different")]:
+            raise RuntimeError("Adoption review did not report the divergent file.")
+        self.put(client, key, "decision.txt", "mac-reviewed-again")
+        choices = json.dumps({"decision.txt": "UseMac"})
+        rc, _ = self.runner.cli(
+            client, "adoption-start", mapping_id, "--review", before["fingerprint"],
+            "--choices", choices, check=False,
+        )
+        if rc == 0:
+            raise RuntimeError("Adoption accepted an out-of-date review.")
+        self.check("stale-review", self.checkpoint_trees(key, "stale", [client], client, False), {
+            "drive": {"shared", "drive-version"},
+            client.name: {"shared", "mac-reviewed-again"},
+        }, set(), {})
+        after = json.loads(self.runner.cli(client, "adoption-preview", mapping_id)[1])
+        self.runner.cli(client, "adoption-start", mapping_id, "--review", after["fingerprint"], "--choices", choices)
+        status = self.status(client, key)
+        rows = run_rows(client, "SELECT mode, files_transferred, bytes_transferred FROM runs WHERE id=?",
+                        (status["last_run_id"],))
+        if [tuple(row) for row in rows] != [("adopt_baseline", 0, 0)]:
+            raise RuntimeError("Adoption did not record a successful zero-transfer baseline.")
+        live = {"shared", "mac-reviewed-again"}
+        recovered = {"drive-version": "drive-recovery"}
+        self.checkpoint(key, "adopted", [client], live, recovered, set())
+        self.repeat(key, [client], live, recovered, set())
+
     def listing_timing(self) -> None:
         key = "listing-timing"
         client = self.clients[0]
@@ -1640,6 +1679,8 @@ class DriveQualification:
              "B overwrites and deletes files uploaded by A", self.two_account),
             ("listing-timing", "Time the listing phase for three no-change runs on the same nested fixture.",
              "none", self.listing_timing),
+            ("adoption", "Adopt populated folders and verify the baseline and displaced Drive version.",
+             "Edit the Mac copy after its first comparison", self.adoption),
             ("cleanup", "Remove this run's mappings and verify recoverable trash for its collection IDs.",
              "none", self.cleanup),
         ]

@@ -30,15 +30,24 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    **Default recovery folder** in **Preferences**. Leave room for both synced
    files and earlier versions. FolderSync warns when a single drive failure
    could take both folders. A green drive check names the two different drives.
-4. Review the direction of the first sync. Use an empty destination for an
-   upload or download. If both folders contain files, ask the owner to compare
-   and preserve both sets before proceeding. Choose **Start first sync** once
-   the setup checks pass. The first-sync screen shows elapsed time,
+4. Review the first sync. If both folders already contain files, FolderSync
+   compares the included files. Matching folders start without copying
+   files. For different versions, **Keep both** keeps the Mac filename and
+   adds a numbered conflict copy of the Drive version. **Use Drive’s** or
+   **Use this Mac’s** saves the displaced version in Recovery. Files on
+   just one side default to **Copy to both folders**. Choose **Move to
+   Recovery** if you want to take one out of the synced folders.
+   Choose **Start first sync** once the setup checks pass. The first-sync screen shows elapsed time,
    transferred bytes and files, and a progress bar. The bar fills as bytes
    transfer when the expected byte total is known. FolderSync can estimate
    time left after two minutes. Keep the destination folder unchanged until
    first sync finishes, and ask others with access to wait before editing it.
-5. If you stop the first sync, open the mapping to see when it will continue.
+5. If you stop after FolderSync saves your choices, choose **Continue folder
+   setup** in the wizard. After reopening FolderSync,
+   choose **Continue folder setup** on **Overview** or in **Mapping Detail**.
+   If the folders changed before setup started, choose **Compare again** in
+   the wizard and review the changes.
+   For an ordinary upload or download, open the mapping to see when it will continue.
    FolderSync resumes it at the next scheduled time while scheduling is enabled
    and the required disk is connected. Before it resumes, it checks that files
    already on the destination still match the source and that the folder

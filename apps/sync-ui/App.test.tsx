@@ -214,7 +214,7 @@ test("Attention count badge is 5 and marking conflicts reviewed updates it to 4"
   expect(app.texts().join("\n")).toContain("4 items · items that block syncing first");
 });
 
-test("Add-mapping review blocks both-populated with no Start first sync button", async () => {
+test("Adoption reviews differences, applies a bulk choice, and pages files", async () => {
   const app = await open(".", DESKTOP);
 
   await app.press("id:add-mapping-btn");
@@ -238,13 +238,19 @@ test("Add-mapping review blocks both-populated with no Start first sync button",
   expect(app.texts()).not.toContain("Automatic sync");
   expect(app.texts().join("\n")).not.toContain("Starts only after");
 
-  // Switch to Both populated (blocked) variant
   await app.press("id:review-variant-both-populated");
-  const joined = app.texts().join("\n");
-  expect(joined).toContain("Can't start");
-  expect(joined).toContain("Both sides already contain files");
-  expect(joined).toContain("Choose another folder…");
-  expect(app.shows("id:wizard-start-first-sync-btn")).toBe(false);
+  expect(app.shows("id:adoption-differences")).toBe(true);
+  expect(app.texts().join("\n")).toContain("Different · 11 files");
+  expect(app.texts().join("\n")).toContain("Only on this Mac · 1 file");
+  expect(app.texts().join("\n")).toContain("Only in Google Drive · 1 file");
+  expect(app.texts()).toContain("Page 1 of 2");
+  await app.press("text:Use this Mac’s for all");
+  expect(app.texts().join("\n")).toContain("2 KB to download to this Mac");
+  await app.press("text:Next files");
+  expect(app.texts()).toContain("Page 2 of 2");
+  expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(false);
+  await app.press("id:wizard-no-other-sync-checkbox");
+  expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(true);
 });
 
 test("Archive suggestions are selected individually and listed on Review", async () => {
@@ -758,37 +764,18 @@ test("Activity Stop targets the displayed mapping, ⌘R targets only selected Ma
   expect(recText).not.toContain("log ends during uploads");
 });
 
-test("Both populated block recovers when choosing a valid replacement folder and reaches Review with fresh consent (round 2 #1)", async () => {
+test("Matching folders can start without a transfer after confirmation", async () => {
   const app = await open(".", DESKTOP);
-
   await app.press("id:add-mapping-btn");
   await pickDemoFolder(app);
   await app.press("id:wizard-step-6");
-  expect(app.texts()).toContain("Review “Projects”");
-
-  // Trigger BothPopulated block -> no Start button
   await app.press("id:review-variant-both-populated");
-  expect(app.texts()).toContain("Both sides already contain files");
-  expect(app.shows("id:wizard-start-first-sync-btn")).toBe(false);
-
-  // Choose another folder… -> Location still blocked until destination changes
-  await app.press("text:Choose another folder…");
-  expect(app.texts()).toContain("Where should Projects live?");
-  expect(app.enabled("id:wizard-continue-btn")).toBe(false);
-  expect(app.enabled("id:wizard-step-6")).toBe(false);
-
-  // Pick a valid replacement folder -> re-derives scenario, enables Continue & Review pill
-  await app.press("id:wizard-demo-valid-folder");
-  expect(app.texts()).toContain("/Volumes/WorkSSD/Projects-New");
-  expect(app.enabled("id:wizard-continue-btn")).toBe(true);
-  expect(app.enabled("id:wizard-step-6")).toBe(true);
-
-  // Reach Review with fresh (unchecked) consent
-  await app.press("id:wizard-step-6");
-  expect(app.texts()).toContain("Review “Projects”");
-  expect(app.texts()).toContain("First sync: download from the cloud");
-  expect(app.shows("id:wizard-start-first-sync-btn")).toBe(true);
+  await app.press("id:demo-adoption-identical");
+  expect(app.shows("id:adoption-identical")).toBe(true);
+  expect(app.texts().join("\n")).toContain("FolderSync will start watching them without copying anything.");
   expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(false);
+  await app.press("id:wizard-no-other-sync-checkbox");
+  expect(app.enabled("id:wizard-start-first-sync-btn")).toBe(true);
 });
 
 test("Deferred UI fixes: resumable draft, new folder, queue order, conflict preservation, run inspection, and accounts (#3,#4,#6,#7,#9,#10)", async () => {

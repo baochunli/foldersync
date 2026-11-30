@@ -317,6 +317,10 @@ pub(crate) fn drive_name_finding(mut finding: NameFinding) -> NameFinding {
 }
 
 impl EndpointListing {
+    pub(crate) fn entry_paths(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.path.as_str())
+    }
+
     fn new(
         root: PathBuf,
         entries: Vec<ListedEntry>,

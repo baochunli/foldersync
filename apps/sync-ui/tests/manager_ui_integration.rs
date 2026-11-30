@@ -166,6 +166,148 @@ fn drive_wizard_init(
 }
 
 #[test]
+fn manager_source_adopts_two_populated_folders_after_review() {
+    let Some(rclone_bin) = pinned_rclone_path() else {
+        eprintln!("skipping adoption UI integration: pinned rclone is unavailable");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (state, finder, parent, drive, mac, recovery) = setup_dirs(root.path());
+    fs::write(mac.join("notes.txt"), b"mac notes").unwrap();
+    fs::write(drive.join("notes.txt"), b"drive notes").unwrap();
+    let source = ManagerSource::spawn_for_app(test_mgr_config(
+        state,
+        finder,
+        Arc::new(RealBisyncLauncher::new(Some(rclone_bin))),
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    configure_fixture_wizard(&source, &parent, &drive, &mac, &recovery);
+    source.dispatch(UiCommand::WizardSetStep(WizardStep::Review));
+    let reviewed = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.adoption_review.is_some() || snapshot.action_error.is_some()
+    });
+    let comparison = reviewed
+        .wizard
+        .adoption_review
+        .expect("the real wizard compared the folders");
+    assert_eq!(comparison.differences().len(), 1);
+    assert_eq!(comparison.differences()[0].path, "notes.txt");
+    source.dispatch(UiCommand::WizardSetAdoptionChoice(
+        "notes.txt".into(),
+        sync_manager::AdoptionChoice::UseMac,
+    ));
+    source.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    source.dispatch(UiCommand::WizardStartFirstSync);
+    let ready = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.first_sync_completed || snapshot.action_error.is_some()
+    });
+    assert!(
+        ready.wizard.first_sync_completed,
+        "{:?}",
+        ready.action_error
+    );
+    assert_eq!(fs::read(drive.join("notes.txt")).unwrap(), b"mac notes");
+    source.shutdown();
+}
+
+#[test]
+fn manager_source_requires_post_baseline_verification_to_complete_adoption() {
+    let Some(rclone) = pinned_rclone_path() else {
+        eprintln!("skipping adoption UI integration: pinned rclone is unavailable");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (state, finder, parent, drive, mac, recovery) = setup_dirs(root.path());
+    fs::write(mac.join("notes.txt"), b"original").unwrap();
+    fs::write(drive.join("notes.txt"), b"original").unwrap();
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    let changed_file = drive.join("notes.txt");
+    launcher.push_script(FakeLaunchScript {
+        lines: vec![OutputLine {
+            stream: StreamKind::Stderr,
+            text: r#"{"level":"info","msg":"stats","stats":{"bytes":0,"transfers":0}}"#.into(),
+            truncated: false,
+        }],
+        on_wait: Some(Arc::new(move || {
+            let time = fs::metadata(&changed_file).unwrap().modified().unwrap();
+            fs::write(&changed_file, b"modified").unwrap();
+            fs::File::open(&changed_file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        })),
+        ..FakeLaunchScript::default()
+    });
+    let source = ManagerSource::spawn_for_app(test_mgr_config(
+        state.clone(),
+        finder.clone(),
+        launcher.clone(),
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    configure_fixture_wizard(&source, &parent, &drive, &mac, &recovery);
+    source.dispatch(UiCommand::WizardSetStep(WizardStep::Review));
+    let review = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.adoption_review.is_some() || snapshot.action_error.is_some()
+    });
+    assert!(
+        review.wizard.adoption_review.is_some(),
+        "{:?}",
+        review.action_error
+    );
+    source.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    source.dispatch(UiCommand::WizardStartFirstSync);
+    let failed = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.first_sync_error.is_some() && snapshot.wizard.adoption_pending
+    });
+    assert!(
+        failed
+            .wizard
+            .first_sync_error
+            .as_deref()
+            .unwrap()
+            .contains("changed before they could be verified")
+    );
+    assert_eq!(launcher.launched_plans().len(), 1);
+    assert!(!failed.mappings[0].scheduling_enabled);
+    assert!(
+        !failed.wizard.first_sync_completed,
+        "An engine success must not finish a failed adoption"
+    );
+    assert!(failed.mappings[0].adoption_pending);
+    let id = failed.mappings[0].id.clone();
+    source.shutdown();
+    drop(source);
+
+    fs::write(drive.join("notes.txt"), b"original").unwrap();
+    let source = ManagerSource::spawn_for_app(test_mgr_config(
+        state,
+        finder,
+        Arc::new(RealBisyncLauncher::new(Some(rclone))),
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    let reopened = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.mapping(&id).is_some() || snapshot.action_error.is_some()
+    });
+    let mapping = reopened
+        .mapping(&id)
+        .expect("the saved mapping survived reopening");
+    assert!(mapping.adoption_pending);
+    assert!(!mapping.scheduling_enabled);
+    source.dispatch(UiCommand::ResumeFirstSync(id.clone()));
+    let resumed = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.first_sync_completed || snapshot.action_error.is_some()
+    });
+    assert!(
+        resumed.wizard.first_sync_completed,
+        "{:?}",
+        resumed.action_error
+    );
+    assert!(resumed.mapping(&id).unwrap().scheduling_enabled);
+    assert!(!resumed.mapping(&id).unwrap().adoption_pending);
+    source.shutdown();
+}
+
+#[test]
 fn suggested_exclusions_stay_removed_when_reopening_a_saved_mapping() {
     let tmp = tempfile::tempdir().unwrap();
     let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =

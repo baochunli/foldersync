@@ -205,6 +205,56 @@ fn assert_trees_match_truth(ws: &TempWorkspace, expected: &BTreeMap<String, Stri
 }
 
 #[test]
+fn adoption_baseline_and_next_normal_cycle_transfer_nothing() {
+    let Some(engine) =
+        qualified_pinned_engine("adoption_baseline_and_next_normal_cycle_transfer_nothing")
+    else {
+        return;
+    };
+    let mut ws = TempWorkspace::new("adoption");
+    let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for root in [&ws.path1, &ws.path2] {
+        for (path, content) in [("file", b"existing".as_slice()), ("empty", b"")] {
+            write_file(root, path, content);
+        }
+        for path in ["RCLONE_TEST", "file", "empty"] {
+            File::options()
+                .write(true)
+                .open(root.join(path))
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+        }
+    }
+    let original = tree_hashes(&ws.path1);
+    for mode in [RunMode::Adopt, RunMode::Normal] {
+        let (request, first_recovery, second_recovery) = ws.build_request(&engine, mode, 10);
+        let (outcome, output) = run_bisync(&request);
+        assert!(matches!(outcome, Outcome::Success), "{outcome:?}");
+        assert_trees_match_truth(&ws, &original);
+        for recovery in [&first_recovery, &second_recovery] {
+            assert!(!recovery.exists() || tree_hashes(recovery).is_empty());
+        }
+        let stats = output
+            .output
+            .lines
+            .iter()
+            .rev()
+            .find_map(|line| {
+                let LogEvent::Structured(event) = rclone_adapter::parse_log_line(&line.text) else {
+                    return None;
+                };
+                event.stats
+            })
+            .expect("final stats");
+        assert_eq!(
+            (stats.transfers, stats.bytes, stats.deletes, stats.renames),
+            (0, 0, 0, 0)
+        );
+    }
+}
+
+#[test]
 fn inverse_filter_selects_only_new_exclusions_with_the_pinned_listing_rules() {
     let filter = render_move_filter(
         ["already/**", "hidden/"],

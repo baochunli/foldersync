@@ -22,6 +22,25 @@ use crate::contract::{ScreenRoute, UiCommand, UiSnapshot, WizardCheck, WizardSte
 use crate::demo::DemoSource;
 use crate::manager_source::ManagerSource;
 
+fn continue_folder_setup(ctrl: &AppController, id: &MappingId, test_id: &str) -> impl IntoElement {
+    use crate::theme::{BtnKind, app_button};
+
+    let ctrl = ctrl.clone();
+    let id = id.clone();
+    app_button(
+        "Continue folder setup",
+        BtnKind::Primary,
+        true,
+        false,
+        None,
+        None,
+        move || {
+            ctrl.send(UiCommand::ResumeFirstSync(id.clone()));
+        },
+    )
+    .test_id(test_id)
+}
+
 fn stopped_first_sync_actions(ctrl: &AppController, id: &MappingId, name: &str) -> View {
     use crate::theme::{BtnKind, app_button};
 

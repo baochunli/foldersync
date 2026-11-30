@@ -44,6 +44,9 @@ pub(super) enum FilterJob {
     Archive {
         restore: bool,
     },
+    Adopt {
+        reviewed: Option<adoption::ReviewedAdoption>,
+    },
 }
 
 impl FilterJob {
@@ -52,7 +55,7 @@ impl FilterJob {
             Self::Apply { .. } => FilterMigrationPhase::CatchUp,
             Self::Finish => FilterMigrationPhase::MovingToRecovery,
             Self::Restore => FilterMigrationPhase::Restoring,
-            Self::Archive { .. } => FilterMigrationPhase::Checking,
+            Self::Archive { .. } | Self::Adopt { .. } => FilterMigrationPhase::Checking,
         }
     }
 }
@@ -62,6 +65,7 @@ pub(super) struct ActiveFilterChange {
     pub(super) control: ProcessControl,
     pub(super) phase: FilterMigrationPhase,
     pub(super) archive: bool,
+    pub(super) adoption: bool,
 }
 
 impl SharedState {
@@ -1147,6 +1151,9 @@ pub(super) fn run_job(
         } => migration.apply(generation_id, exclusions, account_lock),
         FilterJob::Finish => migration.recover(false, account_lock),
         FilterJob::Restore => migration.recover(true, account_lock),
+        FilterJob::Adopt { reviewed } => {
+            adoption::run(inner, &mapping_id, reviewed, &control, account_lock)
+        }
         FilterJob::Archive { .. } => unreachable!(),
     };
     let mut guard = inner.state.lock().unwrap();

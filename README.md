@@ -104,6 +104,10 @@ and its [OFL-1.1 license](apps/sync-ui/assets/fonts/OFL.txt).
 Overview paths use a single line with a middle ellipsis when space is tight.
 The full path remains available in the accessibility label and mapping detail.
 Regular scheduling starts after FolderSync verifies a mapping’s first sync.
+If both folders already contain files, Review compares their included files.
+Matching folders can start syncing without a file transfer. For differences,
+you can keep both copies, choose a version, or move files present on only one
+side to Recovery. FolderSync saves displaced versions in Recovery.
 If you stop the first sync, FolderSync checks the files already copied and
 continues with the original folder selection at the next scheduled time.
 Keep the destination folder unchanged until the first sync finishes.

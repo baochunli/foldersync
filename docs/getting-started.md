@@ -116,16 +116,20 @@ them to Git.
 
    Once you have a mapping, **Add mapping…** appears in **Overview**. You can
    also choose **Mappings** → **Add mapping…** from the menu bar.
-4. Start with an empty destination. FolderSync determines the first-sync
-   direction based on which folder is empty.
+4. Pick where this folder will live on the Mac. The first sync depends on
+   what each folder already contains.
 
    | Where your files are | Destination | Message in Review |
    | --- | --- | --- |
    | On this Mac | An empty folder inside Drive's `Data` | **First sync: upload to the cloud** |
    | In Drive | An empty local folder | **First sync: download from the cloud** |
 
-   If both folders contain files, use a new empty destination and keep both
-   existing copies while you decide which files to sync.
+   If both folders contain files, Review compares the included files by
+   content. Matching folders can start syncing without copying files. For
+   differences, keep both versions or pick which copy should keep the
+   original name. A file on only one side is copied to both folders by
+   default. You can move it to Recovery instead. FolderSync saves replaced
+   copies in Recovery. Keep both folders unchanged until setup finishes.
 
    In **Choose what to include**, review **Suggested exclusions**. Matching
    folders such as `.git/`, `build/`, and `.venv/` start checked and are left out

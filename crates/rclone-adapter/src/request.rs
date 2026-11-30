@@ -121,6 +121,8 @@ pub enum RunMode {
     Normal,
     /// Explicit initialization (`--resync-mode path1|path2`). Never carries `--resilient`/`--recover`.
     Initialize(InitPreference),
+    /// Record listings for trees that already agree, with transfers disabled.
+    Adopt,
 }
 
 /// Validated credential-helper argv passed to rclone `--password-command`.
@@ -466,6 +468,20 @@ impl BisyncRequest {
             RunMode::Initialize(InitPreference::Path2) => {
                 args.push(OsString::from("--resync-mode"));
                 args.push(OsString::from("path2"));
+            }
+            RunMode::Adopt => {
+                args.extend(
+                    [
+                        "--resync-mode",
+                        "path1",
+                        "--immutable",
+                        "--no-update-modtime",
+                        "--no-update-dir-modtime",
+                        "--max-transfer=0",
+                        "--cutoff-mode=hard",
+                    ]
+                    .map(OsString::from),
+                );
             }
         }
 
@@ -1171,6 +1187,37 @@ mod tests {
             assert!(!args.contains(&"--recover".to_string()));
             assert!(args.iter().any(|arg| arg == "--fast-list"));
         }
+    }
+
+    #[test]
+    fn adoption_baseline_keeps_access_and_deletion_guards_and_blocks_transfers() {
+        let root = TestFixtureDir::new("adoption-baseline");
+        let request = base_drive_builder(&root)
+            .mode(RunMode::Adopt)
+            .build()
+            .unwrap();
+        let args = args_as_strings(&request);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--resync-mode", "path1"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--check-sync", "true"]));
+        assert!(args.windows(2).any(|pair| pair == ["--max-delete", "10"]));
+        for flag in [
+            "--check-access",
+            "--immutable",
+            "--no-update-modtime",
+            "--no-update-dir-modtime",
+            "--max-transfer=0",
+            "--cutoff-mode=hard",
+        ] {
+            assert!(args.iter().any(|arg| arg == flag), "missing {flag}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--force" | "--recover" | "--resilient"))
+        );
     }
 
     #[test]

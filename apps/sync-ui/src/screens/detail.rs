@@ -977,7 +977,14 @@ fn render_detail(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(if manual_first_sync_resume {
+                                .child(if m.can_continue_adoption() {
+                                    super::continue_folder_setup(
+                                        &ctrl,
+                                        &m.id,
+                                        "detail-continue-adoption",
+                                    )
+                                    .into_element()
+                                } else if manual_first_sync_resume {
                                     super::stopped_first_sync_actions(&ctrl, &m.id, &m.display_name)
                                         .into_element()
                                 } else {

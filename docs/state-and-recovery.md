@@ -351,11 +351,21 @@ quiet during setup and avoid moving or renaming it during a run.
 
 Drive shares the same generation and initial-direction workflow as local
 mappings. The local folder is Path1 and Drive is Path2. Use an empty
-destination to upload or download. When both sides hold data, first sync
-requires reconciliation. Preflight checks the names rclone exposes and
+destination to upload or download. When both sides hold data, Review
+compares the included files and asks how to resolve each difference.
+Preflight checks the names rclone exposes and
 excludes native Google documents and shortcuts. A truncated inventory or an
 inventory that exceeds its two-minute engine deadline blocks first sync.
 Transfer estimates omit excluded files and rely on backend-reported sizes.
+
+Adoption checks the reviewed fingerprint again with the mapping claimed and
+the account locked. A stale review stops before any change to the folders.
+Once changes begin, a private journal retains the chosen operations and the
+last verified step. Choose **Continue folder setup** in the wizard after
+Stop, or on **Overview** or in **Mapping Detail** after restart. FolderSync
+checks the exact source, live destination and Recovery files against the
+journal before continuing. Scheduling remains off until both folders pass the
+checksum check and the engine records the baseline without transfers.
 
 First sync establishes a disjoint recovery path on the same account remote
 at `Recovery/<folder-id>/<device-id>`. Each run uses a separate directory

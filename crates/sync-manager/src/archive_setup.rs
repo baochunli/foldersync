@@ -295,6 +295,20 @@ pub(crate) fn archive_inputs(
 pub(crate) struct ArchiveNameRepairs<'a>(BTreeMap<&'a str, &'a str>);
 
 impl<'a> ArchiveNameRepairs<'a> {
+    pub(crate) fn all(repairs: &'a [NameRename]) -> Self {
+        Self(
+            repairs
+                .iter()
+                .map(|repair| {
+                    (
+                        repair.from.as_str(),
+                        repair.to.rsplit('/').next().expect("rename leaf"),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn for_folder(folder: &str, repairs: &'a [NameRename]) -> Self {
         let prefix = format!("{folder}/");
         Self(

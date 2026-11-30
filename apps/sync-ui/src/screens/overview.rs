@@ -624,7 +624,13 @@ fn mapping_row(
         .justify_end()
         .gap(px(6.0));
 
-    if m.uses_manual_first_sync_resume() {
+    if m.can_continue_adoption() {
+        col_actions = col_actions.child(super::continue_folder_setup(
+            &ctrl,
+            &m.id,
+            &format!("continue-adoption-{}", m.id),
+        ));
+    } else if m.uses_manual_first_sync_resume() {
         col_actions = col_actions.child(super::stopped_first_sync_actions(
             &ctrl,
             &m.id,
@@ -663,7 +669,7 @@ fn mapping_row(
                 )
                 .test_id(&format!("discard-draft-{}", m.id)),
             );
-    } else if pres.needs_init {
+    } else if pres.needs_init && !m.adoption_pending {
         let ctrl_init = ctrl.clone();
         let id_init = m.id.clone();
         col_actions = col_actions.child(

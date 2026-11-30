@@ -1471,7 +1471,7 @@ impl DemoSource {
                 snap.wizard.review_scenario = scenario;
                 match scenario {
                     ReviewScenario::CloudToLocal => {
-                        snap.wizard.blocked_populated_pair = None;
+                        snap.wizard.demo_populated_pair = None;
                         snap.wizard.cloud_file_count = Some(2_410);
                         snap.wizard.cloud_total_bytes =
                             Some((snap.wizard.total_gb().max(1.0) * 1_000_000_000.0) as u64);
@@ -1479,7 +1479,7 @@ impl DemoSource {
                         snap.wizard.local_total_bytes = Some(0);
                     }
                     ReviewScenario::LocalToCloud => {
-                        snap.wizard.blocked_populated_pair = None;
+                        snap.wizard.demo_populated_pair = None;
                         snap.wizard.cloud_file_count = Some(0);
                         snap.wizard.cloud_total_bytes = Some(0);
                         if snap.wizard.selected_folder == "Projects" {
@@ -1491,7 +1491,7 @@ impl DemoSource {
                         }
                     }
                     ReviewScenario::BothPopulated => {
-                        snap.wizard.blocked_populated_pair = Some((
+                        snap.wizard.demo_populated_pair = Some((
                             snap.wizard.selected_folder.clone(),
                             normalize_path(&snap.wizard.local_path),
                         ));
@@ -1499,18 +1499,39 @@ impl DemoSource {
                         snap.wizard.local_file_count = Some(1_020);
                     }
                     ReviewScenario::BothEmpty => {
-                        snap.wizard.blocked_populated_pair = None;
+                        snap.wizard.demo_populated_pair = None;
                         snap.wizard.cloud_file_count = Some(0);
                         snap.wizard.cloud_total_bytes = Some(0);
                         snap.wizard.local_file_count = Some(0);
                         snap.wizard.local_total_bytes = Some(0);
                     }
                 }
+                snap.wizard.adoption_review = (scenario == ReviewScenario::BothPopulated)
+                    .then(|| Arc::new(demo_adoption(false)));
+                snap.wizard.adoption_choices.clear();
+                snap.wizard.adoption_page = 0;
                 snap.wizard.no_other_sync_confirmed = false;
                 recompute_wizard_checks(&mut snap);
             }
             UiCommand::WizardSetNoOtherSyncConfirmed(confirmed) => {
                 snap.wizard.no_other_sync_confirmed = confirmed;
+            }
+            UiCommand::WizardSetAdoptionChoice(path, choice) => {
+                snap.wizard.set_adoption_choice(path, choice)
+            }
+            UiCommand::WizardSetAdoptionGroup(group, choice) => {
+                snap.wizard.set_adoption_group(group, choice)
+            }
+            UiCommand::WizardSetAdoptionPage(page) => snap.wizard.adoption_page = page,
+            UiCommand::WizardCancelComparison => {
+                snap.wizard.transition_check = None;
+                snap.wizard.location_check_pending = false;
+            }
+            UiCommand::DemoShowIdenticalAdoption => {
+                snap.wizard.adoption_review = Some(Arc::new(demo_adoption(true)));
+                snap.wizard.adoption_choices.clear();
+                snap.wizard.adoption_page = 0;
+                snap.wizard.no_other_sync_confirmed = false;
             }
             UiCommand::WizardSaveDraft => {
                 // #3: Persist an Unconfigured draft mapping into the list so it can be resumed later.
@@ -2173,7 +2194,7 @@ fn load_mapping_into_wizard(snap: &mut UiSnapshot, m: &MappingSnapshot, step: Wi
     snap.wizard.first_sync_completed = false;
     snap.wizard.first_sync_error = None;
     snap.wizard.review_scenario = ReviewScenario::CloudToLocal;
-    snap.wizard.blocked_populated_pair = None;
+    snap.wizard.demo_populated_pair = None;
     sync_wizard_volume_from_path(snap);
     recompute_wizard_checks(snap);
     snap.wizard.step = if snap.wizard.can_visit_step(step) {
@@ -2446,9 +2467,9 @@ fn demo_recovery_volume(path: &str, volumes: &[VolumeSnapshot]) -> Option<Recove
 fn rederive_wizard_scenario(snap: &mut UiSnapshot) {
     let norm = normalize_path(&snap.wizard.local_path);
     let pair = (snap.wizard.selected_folder.clone(), norm.clone());
-    let still_blocked_pair = snap.wizard.blocked_populated_pair.as_ref() == Some(&pair);
+    let same_demo_pair = snap.wizard.demo_populated_pair.as_ref() == Some(&pair);
     let editing = snap.wizard.editing_mapping_id.as_ref();
-    let local_has_files = still_blocked_pair
+    let local_has_files = same_demo_pair
         || snap
             .mappings
             .iter()
@@ -2461,10 +2482,10 @@ fn rederive_wizard_scenario(snap: &mut UiSnapshot) {
         .is_none_or(|c| c.size.bytes().is_none_or(|bytes| bytes > 0));
 
     if snap.wizard.review_scenario == ReviewScenario::BothPopulated {
-        if still_blocked_pair || (local_has_files && cloud_has_files) {
+        if same_demo_pair || (local_has_files && cloud_has_files) {
             snap.wizard.review_scenario = ReviewScenario::BothPopulated;
         } else {
-            snap.wizard.blocked_populated_pair = None;
+            snap.wizard.demo_populated_pair = None;
             snap.wizard.review_scenario = if cloud_has_files {
                 ReviewScenario::CloudToLocal
             } else {
@@ -2474,6 +2495,42 @@ fn rederive_wizard_scenario(snap: &mut UiSnapshot) {
     } else if local_has_files && cloud_has_files {
         snap.wizard.review_scenario = ReviewScenario::BothPopulated;
     }
+    if snap.wizard.review_scenario == ReviewScenario::BothPopulated {
+        if snap.wizard.adoption_review.is_none() {
+            snap.wizard.adoption_review = Some(Arc::new(demo_adoption(false)));
+        }
+    } else {
+        snap.wizard.adoption_review = None;
+        snap.wizard.adoption_choices.clear();
+        snap.wizard.adoption_page = 0;
+    }
+}
+
+fn demo_adoption(identical: bool) -> sync_manager::AdoptionComparison {
+    let file = |path: String, size, hash: &str| rclone_adapter::LsJsonEntry {
+        name: path.clone(),
+        path,
+        size,
+        mime_type: "text/plain".into(),
+        mod_time: "2020-01-01T00:00:00Z".into(),
+        is_dir: false,
+        id: None,
+        orig_id: None,
+        is_bucket: None,
+        hashes: BTreeMap::from([("md5".into(), hash.repeat(32))]),
+    };
+    let mut mac = vec![file("Agenda.txt".into(), 2000, "a")];
+    let mut drive = mac.clone();
+    if !identical {
+        for index in 1..=11 {
+            let name = format!("Notes {index:02}.txt");
+            mac.push(file(name.clone(), 1000, "b"));
+            drive.push(file(name, 1000, "c"));
+        }
+        mac.push(file("Mac checklist.txt".into(), 1000, "d"));
+        drive.push(file("Drive checklist.txt".into(), 2000, "e"));
+    }
+    sync_manager::AdoptionComparison::new(mac, drive).expect("valid demo comparison")
 }
 
 fn sync_wizard_volume_from_path(snap: &mut UiSnapshot) {
@@ -2739,11 +2796,11 @@ pub fn evaluate_location_checks(
         .filter(|m| !m.is_variant_showcase)
         .find(|m| paths_overlap(&norm, &m.local_path));
 
-    let exists_and_empty_ok = vol_connected && review_scenario != ReviewScenario::BothPopulated;
+    let exists_and_empty_ok = vol_connected;
     let exists_and_empty_msg = if !vol_connected {
         format!("{vol_name} is not connected in this demo snapshot. Choose a connected volume.")
     } else if review_scenario == ReviewScenario::BothPopulated {
-        "Both the local folder and cloud folder already contain files. Choose an empty local folder.".to_owned()
+        "Both folders contain files. FolderSync compares them on Review.".to_owned()
     } else if review_scenario == ReviewScenario::LocalToCloud {
         "Folder exists and contains files (per demo fixture).".to_owned()
     } else {
@@ -3002,8 +3059,12 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         found_symlinks: Vec::new(),
         found_name_issues: Vec::new(),
         name_renames: Vec::new(),
-        blocked_populated_pair: None,
+        demo_populated_pair: None,
         no_other_sync_confirmed: false,
+        adoption_review: None,
+        adoption_choices: BTreeMap::new(),
+        adoption_page: 0,
+        adoption_pending: false,
         reviewed_fingerprint: None,
         first_sync_mapping_id: None,
         first_sync_preflight_done: true,
@@ -4116,6 +4177,7 @@ fn make_mapping(
         change_watch_unavailable_reason: (id == "family")
             .then(|| "Google Drive changes can't be watched for shared drives.".to_owned()),
         scheduling_enabled: state.readiness() == Readiness::Ready,
+        adoption_pending: false,
         filter_migration_held: false,
         archive_move_held: false,
         archive_move_cause: None,

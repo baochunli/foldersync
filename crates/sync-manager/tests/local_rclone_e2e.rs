@@ -9,8 +9,8 @@ use std::{
 };
 
 use rclone_adapter::{
-    InitPreference, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, pinned_binary_path,
+    InitPreference, ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
+    RunHandle, SpawnOptions, pinned_binary_path,
 };
 use sha2::{Digest, Sha256};
 use sync_core::{
@@ -18,10 +18,10 @@ use sync_core::{
     policy::SUGGESTED_EXCLUSIONS,
 };
 use sync_manager::{
-    AddMappingCommand, BisyncLauncher, CommandOutcome, FakeProcessInspector, InitializeCommand,
-    LaunchPlan, LiveProcessInfo, ManagerConfig, ManagerError, ManagerEvent, OsProcessInspector,
-    ProcessInspector, ProcessProbeResult, RealBisyncLauncher, RunRecord, SqliteStateStore,
-    SyncManager,
+    AddMappingCommand, AdoptionChoice, AdoptionGroup, BisyncLauncher, CommandOutcome,
+    FakeProcessInspector, InitializeCommand, LaunchPlan, LiveProcessInfo, ManagerConfig,
+    ManagerError, ManagerEvent, OsProcessInspector, ProcessInspector, ProcessProbeResult,
+    RealBisyncLauncher, RunRecord, SqliteStateStore, SyncManager,
 };
 use tempfile::TempDir;
 
@@ -132,6 +132,392 @@ fn require_pinned_rclone(test_name: &str) -> bool {
         return false;
     }
     true
+}
+
+#[test]
+fn adoption_review_uses_frozen_filters_and_projected_mac_names() {
+    if !require_pinned_rclone("adoption_review_uses_frozen_filters_and_projected_mac_names") {
+        return;
+    }
+    let fixture = RealFixture::new();
+    let manager = fixture.open_manager();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    write_rel(&fixture.local_dir, "shared.txt", b"match");
+    write_rel(&fixture.remote_dir, "shared.txt", b"match");
+    write_rel(&fixture.local_dir, "Meeting 10:30.txt", b"agenda");
+    write_rel(&fixture.remote_dir, "Meeting 10-30.txt", b"agenda");
+    let excluded = "ignored/private\nname.txt";
+    write_rel(&fixture.local_dir, excluded, b"leave alone");
+    write_rel(&fixture.remote_dir, "remote-only.txt", b"download this");
+    let mut request = fixture.add_mapping_cmd();
+    request.extra_exclusions.insert("/ignored/**".into());
+    let mut hashed_files = 0;
+    let review = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |phase| {
+            if let sync_manager::PreflightPhase::MacChecksums(count) = phase {
+                hashed_files = count;
+            }
+        })
+        .unwrap();
+    assert_eq!(hashed_files, 2, "Only included Mac files should be hashed");
+    assert_eq!(review.totals(AdoptionGroup::Identical).files, 2);
+    assert_eq!(review.totals(AdoptionGroup::MacOnly).files, 0);
+    assert_eq!(review.totals(AdoptionGroup::DriveOnly).files, 1);
+    assert!(!fixture.local_dir.join(ACCESS_MARKER_FILENAME).exists());
+    assert!(!fixture.remote_dir.join(ACCESS_MARKER_FILENAME).exists());
+    assert!(fixture.local_dir.join("Meeting 10:30.txt").exists());
+
+    let id = request.id.clone();
+    manager.add_mapping(request).unwrap();
+    manager
+        .start_adoption(id, review.fingerprint().into(), BTreeMap::new())
+        .unwrap();
+    let done = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(
+        done.mappings[0].scheduling_enabled,
+        "{:?}",
+        done.mappings[0]
+    );
+    assert_eq!(
+        fs::read(fixture.local_dir.join("Meeting 10-30.txt")).unwrap(),
+        b"agenda"
+    );
+    assert!(!fixture.local_dir.join("Meeting 10:30.txt").exists());
+    assert_eq!(
+        fs::read(fixture.local_dir.join(excluded)).unwrap(),
+        b"leave alone"
+    );
+    assert!(!fixture.remote_dir.join(excluded).exists());
+}
+
+#[test]
+fn adoption_baselines_identical_files_and_rejects_a_changed_review() {
+    if !require_pinned_rclone("adoption_baselines_identical_files_and_rejects_a_changed_review") {
+        return;
+    }
+    let fixture = RealFixture::new();
+    let manager = fixture.open_manager();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    write_rel(&fixture.local_dir, "shared.txt", b"same");
+    write_rel(&fixture.remote_dir, "shared.txt", b"same");
+    let request = fixture.add_mapping_cmd();
+    let id = request.id.clone();
+    let review = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    manager.add_mapping(request.clone()).unwrap();
+    write_rel(&fixture.remote_dir, "shared.txt", b"edit");
+    manager
+        .start_adoption(id.clone(), review.fingerprint().into(), BTreeMap::new())
+        .unwrap();
+    let stopped = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(!stopped.mappings[0].scheduling_enabled);
+    assert!(!fixture.local_dir.join(ACCESS_MARKER_FILENAME).exists());
+    assert!(!fixture.remote_dir.join(ACCESS_MARKER_FILENAME).exists());
+    assert_eq!(
+        fs::read(fixture.remote_dir.join("shared.txt")).unwrap(),
+        b"edit"
+    );
+    write_rel(&fixture.remote_dir, "shared.txt", b"same");
+    let review = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    manager
+        .start_adoption(id.clone(), review.fingerprint().into(), BTreeMap::new())
+        .unwrap();
+    let done = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(
+        done.mappings[0].scheduling_enabled,
+        "{:?}",
+        done.mappings[0]
+    );
+    assert_eq!(manager.list_runs(&id).unwrap()[0].files_transferred, 0);
+    let state = fixture.state_dir.join("mappings/research");
+    assert!(!state.join("adoption.json").exists());
+    assert!(fs::read_dir(&state).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("adopt-")
+    }));
+    manager.run_now(id.clone()).unwrap();
+    manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    let latest = &manager.list_runs(&id).unwrap()[0];
+    assert_eq!(latest.outcome_kind.as_deref(), Some("success"));
+    assert_eq!(latest.files_transferred, 0);
+}
+
+#[test]
+fn adoption_removal_cleans_legacy_journal_before_readding_same_id() {
+    if !require_pinned_rclone("adoption_removal_cleans_legacy_journal_before_readding_same_id") {
+        return;
+    }
+    let fixture = RealFixture::new();
+    let manager = fixture.open_manager();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    write_rel(&fixture.local_dir, "notes", b"Mac");
+    write_rel(&fixture.remote_dir, "notes", b"Drive");
+    let request = fixture.add_mapping_cmd();
+    let id = request.id.clone();
+    let review = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    manager.add_mapping(request.clone()).unwrap();
+    manager
+        .start_adoption(
+            id.clone(),
+            review.fingerprint().into(),
+            BTreeMap::from([("notes".into(), AdoptionChoice::UseDrive)]),
+        )
+        .unwrap();
+    let ready = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(ready.mappings[0].scheduling_enabled);
+    let recovery_before = tree_hashes(&fixture.local_recovery);
+    assert_eq!(
+        recovery_before.values().collect::<Vec<_>>(),
+        [&sha256_bytes(b"Mac")]
+    );
+
+    // Simulate the private artifacts left by a previously shipped completed adoption.
+    let state = fixture.state_dir.join("mappings/research");
+    let legacy_id = "6a8d8992-0f59-4180-bb0e-d04488e96a56";
+    let stage = state.join(format!("adopt-{legacy_id}"));
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("progress.json"), b"2").unwrap();
+    fs::write(
+        state.join("adoption.json"),
+        serde_json::json!({
+            "id": legacy_id,
+            "roots": { "mac": [0, 0], "fixture_drive": null },
+            "resolution": { "changes": [], "expected": {} },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    manager.remove_mapping(id.clone()).unwrap();
+    manager.add_mapping(request).unwrap();
+    assert!(!manager.adoption_pending(&id).unwrap());
+    assert!(!state.join("adoption.json").exists());
+    assert!(!stage.exists());
+    let review = manager
+        .compare_saved_adoption(&id, &ProcessControl::default())
+        .unwrap();
+    manager
+        .start_adoption(id, review.fingerprint().into(), BTreeMap::new())
+        .unwrap();
+    let ready = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(ready.mappings[0].scheduling_enabled);
+    assert_eq!(tree_hashes(&fixture.local_recovery), recovery_before);
+    assert_eq!(fs::read(fixture.local_dir.join("notes")).unwrap(), b"Drive");
+}
+
+#[test]
+fn adoption_keep_both_reserves_excluded_paths_case_aliases_and_directories() {
+    if !require_pinned_rclone(
+        "adoption_keep_both_reserves_excluded_paths_case_aliases_and_directories",
+    ) {
+        return;
+    }
+    let fixture = RealFixture::new();
+    let manager = fixture.open_manager();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    write_rel(&fixture.local_dir, "notes.txt", b"Mac");
+    write_rel(&fixture.remote_dir, "notes.txt", b"Drive");
+    write_rel(&fixture.local_dir, "notes.txt.conflict2", b"Excluded");
+    write_rel(&fixture.remote_dir, "NOTES.TXT.CONFLICT3", b"Case alias");
+    fs::create_dir(fixture.remote_dir.join("notes.txt.conflict4")).unwrap();
+    let mut request = fixture.add_mapping_cmd();
+    request
+        .extra_exclusions
+        .insert("/notes.txt.conflict2".into());
+    let id = request.id.clone();
+    let review = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    manager.add_mapping(request).unwrap();
+    manager
+        .start_adoption(id, review.fingerprint().into(), BTreeMap::new())
+        .unwrap();
+    let ready = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(
+        ready.mappings[0].scheduling_enabled,
+        "{:?}",
+        ready.mappings[0]
+    );
+    for root in [&fixture.local_dir, &fixture.remote_dir] {
+        assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"Mac");
+        assert_eq!(
+            fs::read(root.join("notes.txt.conflict5")).unwrap(),
+            b"Drive"
+        );
+        assert_eq!(
+            fs::read(root.join("NOTES.TXT.CONFLICT3")).unwrap(),
+            b"Case alias"
+        );
+    }
+    assert_eq!(
+        fs::read(fixture.local_dir.join("notes.txt.conflict2")).unwrap(),
+        b"Excluded"
+    );
+    assert!(fixture.remote_dir.join("notes.txt.conflict4").is_dir());
+}
+
+#[test]
+fn adoption_applies_all_choices_and_preserves_displaced_files() {
+    if !require_pinned_rclone("adoption_applies_all_choices_and_preserves_displaced_files") {
+        return;
+    }
+    use AdoptionChoice::{Recovery, UseDrive, UseMac};
+    let fixture = RealFixture::new();
+    let manager = fixture.open_manager();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    for file in ["keep-both.txt", "use-drive.txt", "use-mac.txt"] {
+        write_rel(&fixture.local_dir, file, b"mac version");
+        write_rel(&fixture.remote_dir, file, b"drive version");
+    }
+    for (root, name) in [(&fixture.local_dir, "mac"), (&fixture.remote_dir, "drive")] {
+        write_rel(root, &format!("{name}-copy.txt"), name.as_bytes());
+        write_rel(root, &format!("{name}-recover.txt"), name.as_bytes());
+    }
+    let request = fixture.add_mapping_cmd();
+    let id = request.id.clone();
+    let review = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    manager.add_mapping(request).unwrap();
+    manager
+        .start_adoption(
+            id.clone(),
+            review.fingerprint().into(),
+            BTreeMap::from([
+                ("use-drive.txt".into(), UseDrive),
+                ("use-mac.txt".into(), UseMac),
+                ("mac-recover.txt".into(), Recovery),
+                ("drive-recover.txt".into(), Recovery),
+            ]),
+        )
+        .unwrap();
+    let after = manager.wait_until_idle(Duration::from_secs(90)).unwrap();
+    assert!(
+        after.mappings[0].scheduling_enabled,
+        "{:?}",
+        after.mappings[0]
+    );
+    let expected = BTreeMap::from([
+        ("keep-both.txt".into(), sha256_bytes(b"mac version")),
+        (
+            "keep-both.txt.conflict2".into(),
+            sha256_bytes(b"drive version"),
+        ),
+        ("use-drive.txt".into(), sha256_bytes(b"drive version")),
+        ("use-mac.txt".into(), sha256_bytes(b"mac version")),
+        ("mac-copy.txt".into(), sha256_bytes(b"mac")),
+        ("drive-copy.txt".into(), sha256_bytes(b"drive")),
+    ]);
+    assert_eq!(tree_hashes(&fixture.local_dir), expected);
+    assert_eq!(tree_hashes(&fixture.remote_dir), expected);
+    for (root, name, present) in [
+        (
+            &fixture.local_recovery,
+            "mac-recover.txt",
+            b"mac".as_slice(),
+        ),
+        (&fixture.local_recovery, "use-drive.txt", b"mac version"),
+        (&fixture.remote_recovery, "drive-recover.txt", b"drive"),
+        (&fixture.remote_recovery, "use-mac.txt", b"drive version"),
+    ] {
+        assert!(
+            tree_hashes(root)
+                .iter()
+                .any(|(path, hash)| path.ends_with(name) && hash == &sha256_bytes(present))
+        );
+    }
+}
+
+#[test]
+fn adoption_continues_after_stop_and_replays_a_completed_move() {
+    if !require_pinned_rclone("adoption_continues_after_stop_and_replays_a_completed_move") {
+        return;
+    }
+    let fixture = RealFixture::new();
+    let request = fixture.add_mapping_cmd();
+    let id = request.id.clone();
+    let manager = fixture.open_manager();
+    manager
+        .register_local_fixture_account("local-1", "Local fixture")
+        .unwrap();
+    write_rel(&fixture.local_dir, "shared", b"match");
+    write_rel(&fixture.remote_dir, "shared", b"match");
+    let mut choices = BTreeMap::new();
+    for index in 0..20 {
+        let name = format!("mac-{index:02}");
+        write_rel(&fixture.local_dir, &name, b"keep in recovery");
+        choices.insert(name, AdoptionChoice::Recovery);
+    }
+    let comparison = manager
+        .compare_for_adoption(&request, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    manager.add_mapping(request).unwrap();
+    manager
+        .start_adoption(id.clone(), comparison.fingerprint().into(), choices)
+        .unwrap();
+    let start = Instant::now();
+    while fixture.local_dir.join("mac-00").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "The first file was not moved"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    manager.stop_run(id.clone()).unwrap();
+    let stopped = manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    assert!(!stopped.mappings[0].scheduling_enabled);
+    assert!(manager.adoption_pending(&id).unwrap());
+    assert!(
+        manager
+            .initialize(InitializeCommand {
+                mapping_id: id.clone(),
+                expected_direction: None
+            })
+            .is_err()
+    );
+    drop(manager);
+
+    // Replay the crash boundary after a literal move and before its checkpoint.
+    let journal = fixture.state_dir.join("mappings/research/adoption.json");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    let adoption_id = saved["id"].as_str().unwrap();
+    let checkpoint = journal
+        .with_file_name(format!("adopt-{adoption_id}"))
+        .join("progress.json");
+    if let Ok(data) = fs::read_to_string(&checkpoint) {
+        let position: usize = data.parse().unwrap();
+        fs::write(checkpoint, position.saturating_sub(1).to_string()).unwrap();
+    }
+    let manager = fixture.open_manager();
+    manager.resume_adoption(id.clone()).unwrap();
+    let resumed = manager.wait_until_idle(Duration::from_secs(90)).unwrap();
+    assert!(
+        resumed.mappings[0].scheduling_enabled,
+        "{:?}",
+        resumed.mappings[0]
+    );
+    assert_eq!(tree_hashes(&fixture.local_recovery).len(), 20);
+    assert_eq!(
+        tree_hashes(&fixture.local_dir),
+        tree_hashes(&fixture.remote_dir)
+    );
 }
 
 fn write_rel(root: &Path, rel: &str, bytes: &[u8]) {
