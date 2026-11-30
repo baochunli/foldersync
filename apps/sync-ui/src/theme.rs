@@ -54,7 +54,7 @@ pub const TRAY_ICON: ImageAsset = asset!("icons/tray.svg");
 /// Bundled tray template icon (attention variant with "!" shape).
 pub const TRAY_ATTENTION_ICON: ImageAsset = asset!("icons/tray-attention.svg");
 
-/// Bundled Twin Bridge mark used in the app window.
+/// Bundled Sky Loop mark used in the app window.
 const BRAND_MARK: ImageAsset = asset!("icons/folder-sync.svg");
 
 /// Returns the active font family name for Paper Mono (from the bundled asset).
@@ -618,7 +618,7 @@ pub fn progress_bar(
         })
 }
 
-/// Square Twin Bridge mark at the requested display size.
+/// Square Sky Loop mark at the requested display size.
 pub fn brand_glyph(size_pt: f32) -> View {
     view()
         .w(px(size_pt))

@@ -37,7 +37,7 @@ Start with one small folder.**
    ```
 
 2. From the checkout, download and verify the pinned sync engine, then
-   build the app with its bundled Twin Bridge icon.
+   build the app with its bundled Sky Loop icon.
 
    ```sh
    scripts/fetch-rclone.sh
