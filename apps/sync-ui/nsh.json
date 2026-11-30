@@ -28,6 +28,8 @@
   },
   "capabilities": {
     "application": true,
+    "clipboard": true,
+    "notifications": true,
     "openUrl": true,
     "statusBar": true
   }

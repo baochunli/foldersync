@@ -11,6 +11,7 @@
 
 use std::{
     fs,
+    io::{Seek, SeekFrom, Write},
     os::unix::fs::symlink,
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -439,6 +440,18 @@ fn recovery_inspection_lists_run_log_and_copies_and_refuses_live_restore() {
             .any(|l| l.contains("alpha-specific-log-line")),
         "expected run-specific log line, got {log_lines:?}"
     );
+
+    // A long run interrupted before final capture can leave an oversized log.
+    let mut log = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&run.log_path)
+        .unwrap();
+    log.write_all(&[0xff]).unwrap();
+    log.seek(SeekFrom::Start(68 * 1024 * 1024)).unwrap();
+    let last_line = r#"{"level":"error","msg":"last error after a long run"}"#;
+    writeln!(log, "\n{last_line}").unwrap();
+    assert_eq!(mgr.read_run_log(&run.id, 1).unwrap(), [last_line]);
 
     // Seed a preserved recovery copy inside the run's backup_dir1.
     fs::create_dir_all(run.backup_dir1.join("sub")).unwrap();

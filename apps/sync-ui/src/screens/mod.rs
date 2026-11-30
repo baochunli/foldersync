@@ -22,6 +22,39 @@ use crate::contract::{ScreenRoute, UiCommand, UiSnapshot, WizardCheck, WizardSte
 use crate::demo::DemoSource;
 use crate::manager_source::ManagerSource;
 
+fn run_details_link(
+    ctrl: &AppController,
+    mapping_id: &MappingId,
+    run_id: &RunId,
+    size: f32,
+) -> nsh_base::ButtonElement {
+    let ctrl = ctrl.clone();
+    let mapping_id = mapping_id.clone();
+    let run_id = run_id.clone();
+    crate::theme::link_button("Run details", size, move || {
+        ctrl.open_run_inspection(mapping_id.clone(), run_id.clone());
+    })
+}
+
+fn continue_first_sync_now(
+    ctrl: &AppController,
+    mapping_id: &MappingId,
+) -> nsh_base::ButtonElement {
+    let ctrl = ctrl.clone();
+    let id = mapping_id.clone();
+    let test_id = format!("continue-first-sync-now-{id}");
+    crate::theme::app_button(
+        "Continue now",
+        crate::theme::BtnKind::Primary,
+        true,
+        false,
+        None,
+        None,
+        move || ctrl.send(UiCommand::ResumeFirstSync(id.clone())),
+    )
+    .test_id(&test_id)
+}
+
 fn continue_folder_setup(ctrl: &AppController, id: &MappingId, test_id: &str) -> impl IntoElement {
     use crate::theme::{BtnKind, app_button};
 

@@ -5,12 +5,17 @@
 //! <https://github.com/rclone/rclone/blob/v1.76.0/lib/exitcode/exitcode.go#L13-L18>
 
 use crate::{
-    log_parser::{BisyncMarker, LogEvent, LogLevel, parse_log_line},
+    log_parser::{
+        BisyncMarker, LogEvent, LogLevel, RESYNC_ABORT_MESSAGE, is_raw_usage_error, parse_log_line,
+        strip_ansi_codes,
+    },
     process::{ExitStatusInfo, RunOutput, StreamKind},
 };
 
 /// Rclone version that the exit-code table below is qualified against.
 pub const EXIT_CODE_TABLE_VERSION: &str = crate::PINNED_RCLONE_VERSION;
+
+pub const DRIVE_UPLOAD_LIMIT_MESSAGE: &str = "Google Drive's daily upload limit was reached (about 750 GB per day). Already uploaded files are kept. FolderSync will continue after the limit resets.";
 
 /// Engine-specific exit code meanings for pinned rclone `v1.76.0`
 /// (`lib/exitcode/exitcode.go`). Kept in one table so engine upgrades require
@@ -44,6 +49,9 @@ pub enum Outcome {
     Retryable {
         reason: String,
     },
+    DriveUploadLimit {
+        first_seen_at: Option<String>,
+    },
     AuthFailure {
         reason: String,
     },
@@ -68,8 +76,8 @@ pub enum Outcome {
         needs_recovery: bool,
         reason: String,
     },
-    /// Diagnostic capture dropped recognized diagnostic events or truncated
-    /// lines, so the preliminary outcome cannot be treated as complete proof.
+    /// Diagnostic evidence was lost and the retained events did not establish
+    /// a decisive cause.
     IncompleteDiagnosis {
         preliminary: Box<Outcome>,
         dropped_diagnostic_events: u64,
@@ -114,6 +122,8 @@ struct DiagnosticSummary {
     invalid_config: Option<String>,
     endpoint_mismatch: Option<String>,
     must_resync: Option<String>,
+    drive_upload_limit: bool,
+    first_upload_limit_at: Option<String>,
     critical_error: Option<String>,
     resilient_retryable: Option<String>,
     signal_received: Option<String>,
@@ -141,11 +151,7 @@ impl DiagnosticSummary {
                 LogEvent::Raw(raw) => {
                     let trimmed = raw.trim();
                     if !trimmed.is_empty() {
-                        let lower = trimmed.to_ascii_lowercase();
-                        if lower.contains("unknown flag:")
-                            || lower.contains("invalid argument")
-                            || lower.contains("accepts 2 arg(s)")
-                        {
+                        if is_raw_usage_error(trimmed) {
                             s.raw_invalid_usage
                                 .get_or_insert_with(|| trimmed.to_string());
                         }
@@ -166,6 +172,10 @@ impl DiagnosticSummary {
                     }
                     if matches!(ev.level, LogLevel::Error | LogLevel::Critical) {
                         s.last_error_message = Some(ev.plain_msg.trim().to_string());
+                    }
+                    if ev.level == LogLevel::Critical && ev.marker.is_none() {
+                        s.critical_error
+                            .get_or_insert_with(|| ev.plain_msg.trim().to_string());
                     }
                     if let Some(marker) = &ev.marker {
                         match marker {
@@ -191,10 +201,25 @@ impl DiagnosticSummary {
                                 s.endpoint_mismatch.get_or_insert_with(|| detail.clone());
                             }
                             BisyncMarker::MustResync { detail } => {
-                                s.must_resync.get_or_insert_with(|| detail.clone());
+                                if s.must_resync.is_none()
+                                    || s.must_resync.as_deref() == Some(RESYNC_ABORT_MESSAGE)
+                                {
+                                    s.must_resync = Some(detail.clone());
+                                }
+                            }
+                            BisyncMarker::DriveUploadLimit => {
+                                s.drive_upload_limit = true;
+                                if s.first_upload_limit_at.is_none() {
+                                    s.first_upload_limit_at.clone_from(&ev.time);
+                                }
                             }
                             BisyncMarker::CriticalError { detail } => {
-                                s.critical_error.get_or_insert_with(|| detail.clone());
+                                if s.critical_error
+                                    .as_deref()
+                                    .is_none_or(is_upload_limit_abort)
+                                {
+                                    s.critical_error = Some(detail.clone());
+                                }
                             }
                             BisyncMarker::RetryableDueToResilient { detail } => {
                                 s.resilient_retryable.get_or_insert_with(|| detail.clone());
@@ -229,6 +254,84 @@ impl DiagnosticSummary {
                 )
             })
     }
+
+    fn initialization_retry_reason(&self) -> Option<&str> {
+        let reason = self
+            .critical_error
+            .as_deref()?
+            .strip_prefix("Bisync critical error: ")?;
+        // retryError is cumulative, so only use it when the same underlying
+        // error appears in bisync's terminal diagnostic, with no fatal stats.
+        let matching_retry_stats = self.stats_retry_error
+            && !self.stats_fatal_error
+            && self
+                .stats_last_error
+                .as_deref()
+                .is_some_and(|error| strip_ansi_codes(error).trim() == reason);
+        (matching_retry_stats || self.resilient_retryable.is_some() || is_transport_failure(reason))
+            .then_some(reason)
+    }
+
+    fn decisive_cause(&self, outcome: &Outcome, initialization: bool) -> bool {
+        match outcome {
+            Outcome::DriveUploadLimit { .. }
+            | Outcome::AuthFailure { .. }
+            | Outcome::AccessCheckFailed { .. }
+            | Outcome::EndpointMismatch { .. }
+            | Outcome::DeletionGuardAborted { .. }
+            | Outcome::InvalidConfig { .. }
+            | Outcome::Interrupted { .. } => true,
+            Outcome::Critical { .. } => {
+                self.must_resync
+                    .as_deref()
+                    .is_some_and(|detail| detail != RESYNC_ABORT_MESSAGE)
+                    || self.critical_error.is_some()
+                    || self
+                        .last_error_message
+                        .as_deref()
+                        .is_some_and(|detail| detail != RESYNC_ABORT_MESSAGE)
+            }
+            Outcome::Retryable { .. } => {
+                self.resilient_retryable.is_some()
+                    || (initialization && self.initialization_retry_reason().is_some())
+            }
+            _ => false,
+        }
+    }
+}
+
+// Bisync returns a fatal wrapper after a failed initialization. Its terminal
+// stats can therefore obscure an explicit transport failure in the cause.
+fn is_transport_failure(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "connection reset by peer",
+        "context deadline exceeded",
+        "i/o timeout",
+        "tls handshake timeout",
+        "temporary failure in name resolution",
+        "googleapi: error 429:",
+        "googleapi: error 500:",
+        "googleapi: error 502:",
+        "googleapi: error 503:",
+        "googleapi: error 504:",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// The bisync wrapper can drop the Drive reason from its final error. Accept
+/// this wrapper only as corroboration of an independent upload diagnostic.
+fn is_upload_limit_abort(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower
+        .strip_prefix("bisync critical error: googleapi: error 403: ")
+        .is_some_and(|body| {
+            body == "user rate limit exceeded."
+                || body == "user rate limit exceeded., userratelimitexceeded"
+                || body == "user rate limit exceeded., ratelimitexceeded"
+                || body.contains(", uploadlimitexceeded")
+        })
 }
 
 /// Classifies a completed run by combining exit status, parsed log diagnostics,
@@ -239,6 +342,15 @@ pub fn classify_outcome(
     stop_requested: bool,
 ) -> Outcome {
     let diag = DiagnosticSummary::from_events(events);
+    classify_diagnostics(exit_status, &diag, stop_requested, false)
+}
+
+fn classify_diagnostics(
+    exit_status: ExitStatusInfo,
+    diag: &DiagnosticSummary,
+    stop_requested: bool,
+    initialization: bool,
+) -> Outcome {
     let mapped_code = exit_status.code.map(classify_exit_code);
 
     let killed_by_signal = exit_status.signal.is_some();
@@ -282,15 +394,15 @@ pub fn classify_outcome(
         && diag.critical_error.is_none()
     {
         let conflict_paths = if !diag.conflict_copy_paths.is_empty() {
-            diag.conflict_copy_paths
+            &diag.conflict_copy_paths
         } else {
-            diag.conflict_detected_paths
+            &diag.conflict_detected_paths
         };
         return if conflict_paths.is_empty() {
             Outcome::Success
         } else {
             Outcome::SuccessWithConflicts {
-                paths: conflict_paths,
+                paths: conflict_paths.clone(),
             }
         };
     }
@@ -339,7 +451,38 @@ pub fn classify_outcome(
             reason: diag.fallback_reason(exit_status),
         };
     }
+    // A quota failure explains the generic bisync abort, while a distinct
+    // unsafe baseline or a distinct critical error still requires attention.
+    if diag.drive_upload_limit
+        && !exit_status.is_success()
+        && diag
+            .must_resync
+            .as_deref()
+            .is_none_or(|detail| detail == RESYNC_ABORT_MESSAGE)
+        && diag
+            .critical_error
+            .as_deref()
+            .is_none_or(is_upload_limit_abort)
+    {
+        return Outcome::DriveUploadLimit {
+            first_seen_at: diag.first_upload_limit_at.clone(),
+        };
+    }
     if let Some(reason) = &diag.must_resync {
+        if initialization
+            && reason == RESYNC_ABORT_MESSAGE
+            && !matches!(mapped_code, Some(RcloneExitCode::NoRetryError))
+            && let Some(reason) = diag.initialization_retry_reason()
+        {
+            return Outcome::Retryable {
+                reason: reason.into(),
+            };
+        }
+        let reason = if reason == RESYNC_ABORT_MESSAGE {
+            diag.critical_error.as_ref().unwrap_or(reason)
+        } else {
+            reason
+        };
         return Outcome::Critical {
             requires_resync: true,
             reason: reason.clone(),
@@ -392,25 +535,37 @@ pub fn classify_outcome(
     }
 }
 
-/// Classifies a completed [`RunOutput`] using its separately retained
-/// diagnostic events plus retained stderr lines, and reports
-/// [`Outcome::IncompleteDiagnosis`] whenever diagnostic events were dropped or
-/// lines were truncated.
+/// Classifies a completed [`RunOutput`] using separately retained diagnostics
+/// or stderr when no diagnostics were recognized, and reports
+/// [`Outcome::IncompleteDiagnosis`] if lost diagnostics leave the cause unclear.
 pub fn classify_run_outcome(run: &RunOutput) -> Outcome {
-    let mut events = run.output.diagnostic_events.clone();
-    // Append parsed retained stderr lines so non-diagnostic lines like final
-    // clean stats or BisyncSuccessful are also visible when diagnostic_events is empty.
-    for line in &run.output.lines {
-        if line.stream == StreamKind::Stderr {
-            let parsed = parse_log_line(&line.text);
-            if !events.contains(&parsed) {
-                events.push(parsed);
-            }
-        }
-    }
+    classify_captured_run(run, false)
+}
 
-    let preliminary = classify_outcome(run.exit_status, &events, run.stop_requested);
-    if run.output.diagnosis_incomplete() {
+/// Classifies an initialization which can repeat its original preference
+/// after a known transient failure. Explicit safety holds still block it.
+pub fn classify_initialization_outcome(run: &RunOutput) -> Outcome {
+    classify_captured_run(run, true)
+}
+
+fn classify_captured_run(run: &RunOutput, initialization: bool) -> Outcome {
+    let fallback;
+    let events = if run.output.diagnostic_events.is_empty() {
+        fallback = run
+            .output
+            .lines
+            .iter()
+            .filter(|line| line.stream == StreamKind::Stderr)
+            .map(|line| parse_log_line(&line.text))
+            .collect::<Vec<_>>();
+        &fallback
+    } else {
+        &run.output.diagnostic_events
+    };
+    let diag = DiagnosticSummary::from_events(events);
+    let preliminary =
+        classify_diagnostics(run.exit_status, &diag, run.stop_requested, initialization);
+    if run.output.diagnosis_incomplete() && !diag.decisive_cause(&preliminary, initialization) {
         Outcome::IncompleteDiagnosis {
             preliminary: Box::new(preliminary),
             dropped_diagnostic_events: run.output.dropped_diagnostic_events,
@@ -433,6 +588,187 @@ mod tests {
         process::{BoundedLineBuffer, ChildIdentity, OutputLimits, OutputLine},
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn diagnoses_drive_upload_limit_after_noisy_notices_and_stats() {
+        let mut buf = BoundedLineBuffer::new(OutputLimits {
+            max_total_bytes: 4096,
+            max_lines: 8,
+            max_line_bytes: 512,
+            max_diagnostic_events: 4,
+        });
+        let mut push = |text: String| {
+            buf.push(OutputLine {
+                stream: StreamKind::Stderr,
+                text,
+                truncated: false,
+            });
+        };
+        for i in 0..100 {
+            push(format!(r#"{{"level":"notice","msg":"copying file {i}"}}"#));
+            push(format!(
+                r#"{{"level":"notice","msg":"progress","stats":{{"bytes":{i},"errors":1}}}}"#
+            ));
+        }
+        push(r#"{"level":"error","msg":"Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded","object":"large/archive.zip","time":"2026-01-01T07:30:00Z"}"#.into());
+        push(r#"{"level":"error","msg":"Bisync critical error: googleapi: Error 403: User rate limit exceeded."}"#.into());
+        push(r#"{"level":"error","msg":"Bisync aborted. Must run --resync to recover."}"#.into());
+        for i in 0..20 {
+            push(format!(r#"{{"level":"notice","msg":"closing {i}"}}"#));
+        }
+        push("a long, unrelated line ".repeat(50));
+        let run = RunOutput {
+            identity: ChildIdentity {
+                pid: 1,
+                start_time: None,
+                executable: PathBuf::from("/fake/rclone"),
+            },
+            exit_status: ExitStatusInfo {
+                code: Some(7),
+                signal: None,
+            },
+            output: buf.into_captured(),
+            stop_requested: false,
+        };
+
+        assert_eq!(
+            classify_run_outcome(&run),
+            Outcome::DriveUploadLimit {
+                first_seen_at: Some("2026-01-01T07:30:00Z".into())
+            }
+        );
+        assert_eq!(run.output.dropped_diagnostic_events, 0);
+        assert_eq!(run.output.truncated_lines, 1);
+        assert!(run.output.stderr_text().contains("large/archive.zip"));
+    }
+
+    #[test]
+    fn transient_first_sync_abort_allows_retry_with_the_original_preference() {
+        let mut buffer = BoundedLineBuffer::new(OutputLimits::default());
+        for text in [
+            r#"{"level":"info","msg":"progress","stats":{"errors":1,"retryError":true,"lastError":"temporary network failure"}}"#,
+            r#"{"level":"error","msg":"Bisync critical error: temporary network failure"}"#,
+            r#"{"level":"error","msg":"Bisync aborted. Must run --resync to recover."}"#,
+        ] {
+            buffer.push(OutputLine {
+                stream: StreamKind::Stderr,
+                text: text.into(),
+                truncated: false,
+            });
+        }
+        let mut run = RunOutput {
+            identity: ChildIdentity {
+                pid: 7,
+                start_time: None,
+                executable: PathBuf::from("/fake/rclone"),
+            },
+            exit_status: ExitStatusInfo {
+                code: Some(7),
+                signal: None,
+            },
+            output: buffer.into_captured(),
+            stop_requested: false,
+        };
+        assert_eq!(
+            classify_initialization_outcome(&run),
+            Outcome::Retryable {
+                reason: "temporary network failure".into()
+            }
+        );
+        assert!(matches!(
+            classify_run_outcome(&run),
+            Outcome::Critical {
+                requires_resync: true,
+                ..
+            }
+        ));
+
+        run.output.diagnostic_events.push(parse_log_line(
+            r#"{"level":"error","msg":"Bisync critical error: cannot read prior listing of Path1"}"#,
+        ));
+        assert!(matches!(
+            classify_initialization_outcome(&run),
+            Outcome::Critical {
+                requires_resync: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn upload_limit_does_not_override_other_holds_or_identify_listing_throttling() {
+        let failed = ExitStatusInfo {
+            code: Some(7),
+            signal: None,
+        };
+        let abort = r#"{"level":"error","msg":"Bisync aborted. Must run --resync to recover."}"#;
+        for msg in [
+            "Received upload limit error: googleapi: Error 403: User rate limit exceeded., rateLimitExceeded",
+            "Failed to upload: googleapi: Error 403: Upload limit exceeded., uploadLimitExceeded",
+        ] {
+            let quota = serde_json::json!({"level":"error","msg":msg}).to_string();
+            let events = parse_log_stream([quota.as_str(), abort]);
+            assert!(matches!(
+                classify_outcome(failed, &events, false),
+                Outcome::DriveUploadLimit { .. }
+            ));
+
+            let events = parse_log_stream([
+                quota.as_str(),
+                abort,
+                r#"{"level":"error","msg":"Bisync critical error: cannot find prior Path1 or Path2 listings"}"#,
+            ]);
+            let Outcome::Critical {
+                requires_resync: true,
+                reason,
+            } = classify_outcome(failed, &events, false)
+            else {
+                panic!("a distinct baseline failure must block continuation");
+            };
+            assert!(reason.contains("cannot find prior"));
+
+            let events = parse_log_stream([
+                quota.as_str(),
+                abort,
+                r#"{"level":"error","msg":"Bisync critical error: error listing Path2: permission denied"}"#,
+            ]);
+            let Outcome::Critical { reason, .. } = classify_outcome(failed, &events, false) else {
+                panic!("a distinct critical failure must block continuation");
+            };
+            assert!(reason.contains("permission denied"));
+
+            let events = parse_log_stream([quota.as_str()]);
+            assert_eq!(
+                classify_outcome(
+                    ExitStatusInfo {
+                        code: Some(0),
+                        signal: None
+                    },
+                    &events,
+                    false
+                ),
+                Outcome::Success
+            );
+        }
+
+        for msg in [
+            "Error listing Path2: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+            "Failed to copy: googleapi: Error 403: rateLimitExceeded",
+            "Received upload limit error: googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded",
+            "Failed to copy: failed to open source object: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+            "Failed to upload: googleapi: Error 429: User rate limit exceeded., userRateLimitExceeded",
+        ] {
+            let line = serde_json::json!({"level":"error","msg":msg}).to_string();
+            let events = parse_log_stream([line.as_str(), abort]);
+            assert!(
+                matches!(
+                    classify_outcome(failed, &events, false),
+                    Outcome::Critical { .. }
+                ),
+                "{msg}"
+            );
+        }
+    }
 
     #[test]
     fn maps_pinned_rclone_exit_codes() {
@@ -687,7 +1023,7 @@ mod tests {
         // Case 2: Diagnostic capacity exceeded -> IncompleteDiagnosis (never silent plain Success).
         let mut buf2 = BoundedLineBuffer::new(OutputLimits {
             max_total_bytes: 4096,
-            max_lines: 10,
+            max_lines: 1,
             max_line_bytes: 512,
             max_diagnostic_events: 1,
         });

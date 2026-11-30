@@ -220,9 +220,12 @@ pub fn activity_view(ctrl: AppController) -> impl IntoElement {
                 .items_baseline()
                 .gap(px(4.0));
             if let Some((label, dest)) = ev.link.clone() {
-                event = event
-                    .child(text(format!("{} ·", ev.message)))
-                    .child(link_button(label, S_BODY, move || match dest.clone() {
+                let test_id = match dest {
+                    ScreenRoute::RunInspection { .. } => format!("activity-run-details-{}", ev.id),
+                    _ => format!("activity-link-{}", ev.id),
+                };
+                event = event.child(text(format!("{} ·", ev.message))).child(
+                    link_button(label, S_BODY, move || match dest.clone() {
                         ScreenRoute::RunInspection { mapping_id, run_id } => {
                             c_link.open_run_inspection(mapping_id, run_id);
                         }
@@ -232,7 +235,9 @@ pub fn activity_view(ctrl: AppController) -> impl IntoElement {
                         other => {
                             c_link.navigate(other);
                         }
-                    }));
+                    })
+                    .test_id(&test_id),
+                );
             } else {
                 event = event.child(text(ev.message.clone()));
             }
@@ -257,40 +262,37 @@ pub fn activity_view(ctrl: AppController) -> impl IntoElement {
         };
         let open_now = raw_log_open.get();
         let log_text = if snap.raw_log.is_empty() {
-            "No log lines recorded in this demo session.".to_owned()
+            "No recent log lines.".to_owned()
         } else {
             snap.raw_log.join("\n")
         };
         let log_for_copy = log_text.clone();
         let is_copied = copied_notice.get();
 
-        let raw_log_card = card().child(
-            collapsible()
-                .open(open_now)
-                .reveal(true)
-                .content(
-                    view()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .pt(px(6.0))
-                        .child(
-                            view()
-                                .test_id("activity-raw-log-body")
-                                .selectable(true)
-                                .bg(p.sunk)
-                                .border_1()
-                                .border_color(p.hair)
-                                .rounded(px(8.0))
-                                .px(px(11.0))
-                                .py(px(9.0))
-                                .child(mono_text(log_text, S_TINY, p.fg)),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(app_button(
+        let raw_log_card =
+            card().child(
+                collapsible()
+                    .open(open_now)
+                    .reveal(true)
+                    .content(
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .pt(px(6.0))
+                            .child(
+                                view()
+                                    .test_id("activity-raw-log-body")
+                                    .selectable(true)
+                                    .bg(p.sunk)
+                                    .border_1()
+                                    .border_color(p.hair)
+                                    .rounded(px(8.0))
+                                    .px(px(11.0))
+                                    .py(px(9.0))
+                                    .child(mono_text(log_text, S_TINY, p.fg)),
+                            )
+                            .child(view().flex_row().items_center().gap(px(8.0)).child(
+                                app_button(
                                     if is_copied { "Copied" } else { "Copy" },
                                     BtnKind::Default,
                                     true,
@@ -301,40 +303,31 @@ pub fn activity_view(ctrl: AppController) -> impl IntoElement {
                                         set_clipboard(log_for_copy.clone());
                                         copied_notice.set(true);
                                     },
-                                ))
-                                .child(app_button(
-                                    "Reveal full log in Finder",
-                                    BtnKind::Default,
-                                    true,
-                                    true,
-                                    None,
-                                    Some("No local log file in demo mode"),
-                                    || {},
-                                )),
-                        ),
-                )
-                .child(
-                    view()
-                        .test_id("activity-raw-log-toggle")
-                        .role(AccessibilityRole::Button)
-                        .accessibility_state(AccessibilityState {
-                            expanded: Some(open_now),
-                            ..AccessibilityState::default()
-                        })
-                        .cursor_pointer()
-                        .focus_visible(focus_ring)
-                        .on_press(move || {
-                            raw_log_open.update(|o| *o = !*o);
-                            copied_notice.set(false);
-                        })
-                        .child(
-                            text(format!("{} {log_title}", if open_now { "▾" } else { "▸" }))
-                                .text_size(px(S_CARD_TITLE))
-                                .font_weight(W_TITLE)
-                                .text_color(p.primary),
-                        ),
-                ),
-        );
+                                ),
+                            )),
+                    )
+                    .child(
+                        view()
+                            .test_id("activity-raw-log-toggle")
+                            .role(AccessibilityRole::Button)
+                            .accessibility_state(AccessibilityState {
+                                expanded: Some(open_now),
+                                ..AccessibilityState::default()
+                            })
+                            .cursor_pointer()
+                            .focus_visible(focus_ring)
+                            .on_press(move || {
+                                raw_log_open.update(|o| *o = !*o);
+                                copied_notice.set(false);
+                            })
+                            .child(
+                                text(format!("{} {log_title}", if open_now { "▾" } else { "▸" }))
+                                    .text_size(px(S_CARD_TITLE))
+                                    .font_weight(W_TITLE)
+                                    .text_color(p.primary),
+                            ),
+                    ),
+            );
 
         let mut root = view().flex_col().w_full().gap(px(BLOCK_GAP)).child(
             view()
@@ -389,86 +382,126 @@ pub fn run_inspection_view(
             }));
 
         let Some(insp) = inspected else {
+            let loading = snap.action_error.is_none();
             return view()
                 .flex_col()
                 .w_full()
                 .gap(px(14.0))
                 .child(nav_bar)
-                .child(page_title("Loading run record…"))
-                .child(
-                    card().child(text("Reading the log and recovery copies.").text_color(p.muted)),
-                )
+                .child(page_title(if loading {
+                    "Loading run record…"
+                } else {
+                    "Run details unavailable"
+                }))
                 .into_element();
         };
+
+        let mut summary = card()
+            .test_id("run-inspection-summary")
+            .child(card_title("What happened"))
+            .child(text(insp.outcome.clone()).text_color(p.fg))
+            .child(kv_row("Started", text(insp.started_label.clone())))
+            .child(kv_row("Ended", text(insp.finished_label.clone())))
+            .child(kv_row("Duration", text(insp.duration_label.clone())))
+            .child(kv_row("Transferred", text(insp.copied.clone())));
+        if let Some(totals) = &insp.totals {
+            summary = summary.child(kv_row("Total", text(totals.clone())));
+        }
+
+        let mut copy_details = vec![
+            format!("Run details · {}", insp.mapping_name),
+            insp.outcome.clone(),
+            format!("Started · {}", insp.started_label),
+            format!("Ended · {}", insp.finished_label),
+            format!("Duration · {}", insp.duration_label),
+            format!("Transferred · {}", insp.copied),
+        ];
+        if let Some(totals) = &insp.totals {
+            copy_details.push(format!("Total · {totals}"));
+        }
+
+        if !insp.key_errors.is_empty() {
+            copy_details.push(String::from("Key errors"));
+            copy_details.extend(insp.key_errors.iter().cloned());
+            summary = summary.child(card_title("Key errors"));
+            for line in &insp.key_errors {
+                summary = summary.child(mono_text(line.clone(), S_CAPTION, p.fg));
+            }
+        }
+        summary = summary
+            .child(card_title("Next step"))
+            .child(text(insp.next_step.clone()).text_color(p.fg));
+        copy_details.push(format!("Next step · {}", insp.next_step));
 
         let log_text = if insp.log_lines.is_empty() {
             "No log lines were recorded for this run.".to_owned()
         } else {
-            insp.log_lines.join("\n")
+            insp.log_lines
+                .iter()
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        let log_copy = log_text.clone();
+        let copy_details = copy_details.join("\n");
         let is_copied = copied_log.get();
-
-        let log_path_opt = insp.log_exists.then(|| insp.log_path.clone()).flatten();
+        let log_path = insp.log_path.as_ref().filter(|_| insp.log_exists).cloned();
         let c_reveal = ctrl.clone();
-        let reveal_btn = match log_path_opt {
-            Some(lp) => app_button(
-                "Reveal full log in Finder",
-                BtnKind::Default,
-                true,
-                false,
-                None,
-                None,
-                move || c_reveal.send(UiCommand::RevealPath(lp.clone())),
-            ),
-            None => app_button(
-                "Reveal full log in Finder",
-                BtnKind::Default,
-                true,
-                true,
-                None,
-                Some("No log file on disk for this run"),
-                || {},
-            ),
-        };
-
-        let log_card = card()
-            .child(card_title("Run log"))
-            .child(
-                text(format!("{} · {}", insp.started_label, insp.result_label))
-                    .text_size(px(S_COMPACT))
-                    .text_color(p.muted),
-            )
-            .child(
-                view()
-                    .test_id("run-inspection-log-body")
-                    .selectable(true)
-                    .bg(p.sunk)
-                    .border_1()
-                    .border_color(p.hair)
-                    .rounded(px(8.0))
-                    .px(px(11.0))
-                    .py(px(9.0))
-                    .child(mono_text(log_text, S_TINY, p.fg)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(app_button(
-                        if is_copied { "Copied" } else { "Copy log" },
+        summary = summary.child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    app_button(
+                        if is_copied { "Copied" } else { "Copy details" },
                         BtnKind::Default,
                         true,
                         false,
                         None,
                         None,
                         move || {
-                            set_clipboard(log_copy.clone());
+                            set_clipboard(copy_details.clone());
                             copied_log.set(true);
                         },
-                    ))
-                    .child(reveal_btn),
+                    )
+                    .test_id("copy-run-details"),
+                )
+                .children(log_path.map(|path| {
+                    app_button(
+                        "Reveal log in Finder",
+                        BtnKind::Default,
+                        true,
+                        false,
+                        None,
+                        None,
+                        move || c_reveal.send(UiCommand::RevealPath(path.clone())),
+                    )
+                    .test_id("reveal-run-log")
+                })),
+        );
+
+        let log_card = card()
+            .child(card_title("Run log"))
+            .child(
+                text("Recent lines, newest first")
+                    .text_size(px(S_COMPACT))
+                    .text_color(p.muted),
+            )
+            .child(
+                scroll().h(px(220.0)).w_full().child(
+                    view()
+                        .test_id("run-inspection-log-body")
+                        .selectable(true)
+                        .w_full()
+                        .bg(p.sunk)
+                        .border_1()
+                        .border_color(p.hair)
+                        .rounded(px(8.0))
+                        .px(px(11.0))
+                        .py(px(9.0))
+                        .child(mono_text(log_text, S_TINY, p.fg)),
+                ),
             );
 
         let mut copies_card = card()
@@ -563,6 +596,7 @@ pub fn run_inspection_view(
             .gap(px(14.0))
             .child(nav_bar)
             .child(page_title(format!("Run details · {}", insp.mapping_name)))
+            .child(summary)
             .child(log_card)
             .child(copies_card)
             .into_element()

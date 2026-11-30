@@ -93,9 +93,27 @@ A stopped first sync uses the existing resume path at the next scheduled
 time. It revalidates the original setup and checks files already copied
 before continuing. Manual pause and other readiness holds still apply.
 
+First sync also continues after a retryable engine failure. Transient failures
+use the usual backoff. A Google Drive daily upload-limit response pauses the
+run until 24 hours after the first observed limit in that upload window.
+**Continue now** can start the same verified continuation sooner. The mapping
+keeps its original generation, filters, and direction. The manager checks
+the volume, folder identities, ownership of the previous job, and the partial
+destination before launching another transfer. It enables regular scheduling
+only after successful verification. The upload limit alone opens no recovery
+case.
+
 On startup, FolderSync closes legacy graceful-interruption cases for regular
 syncs when the current listings pass validation and no bisync lock remains.
 It records the note `Closed automatically: graceful stop, work folder healthy`.
+
+For an unfinished first sync with a single open incomplete-diagnosis case,
+FolderSync checks the original run's saved output on open. If it identifies
+the daily upload limit and the run still belongs to the same first-sync
+generation, it records the corrected diagnosis and closes that case. The
+original log and case history are preserved. The mapping then uses the
+checked continuation path. Cases without enough saved evidence remain in
+Recovery for review.
 
 ## Durable state layout and exclusive locking (`sync-manager`)
 
@@ -136,9 +154,10 @@ the real application directory.
   - `mappings/<id>/generation-<N>/bisync/` — opaque rclone bisync workdir.
   - `runs/<run-id>/` — `argv.json` (sanitized argv + engine identity, written
     only after child identity is committed), `output.ndjson` (valid NDJSON
-    streamed live to disk during the run and atomically finalized from the
-    adapter's lossless retained output buffer up to its bounds, wrapping plain
-    or truncated lines as JSON objects), and `outcome.json` (written before
+    streamed live to disk during the run and atomically finalized with the
+    retained beginning, tail, and prioritized error lines, wrapping plain
+    or truncated lines as JSON objects and recording dropped lines), and
+    `outcome.json` (written before
     each terminal commit on completion, pre-spawn abort, launch failure, child
     identity failure, and startup reconciliation, with startup repair rewriting
     any missing `outcome.json` for committed terminal rows).
@@ -178,8 +197,10 @@ the real application directory.
   never writes or hijacks a later Start. Snapshot rebuilds use bounded
   per-mapping latest-run queries (`LIMIT 1`), and the exclusive OS `flock`
   stays held until after the worker thread joins and SQLite closes.
-- **Run-specific inspection & safe local recovery copies:** Each historical run
-  opens its own run-specific log (`output.ndjson`) and lists local recovery
+- **Run-specific inspection & safe local recovery copies:** **Run details**
+  opens the selected run's result, timings, copy totals when known, key error
+  lines, and next step. It opens the run-specific log (`output.ndjson`) from
+  the newest retained output and lists local recovery
   copies preserved on disk (`backup_dir1` and local-fixture `backup_dir2`;
   remote Google Drive recovery copy enumeration is not implemented in this
   build). Copying a recovery file (`Copy to inspection folder…`) checks path
@@ -402,7 +423,8 @@ rename it by hand. The next sync can apply the change again.
 ## Automatic scheduling
 
 The manager schedules regular syncs when mappings are Ready and Enabled. A
-stopped first sync can also be scheduled through its checked resume path.
+stopped or retryable first sync can also be scheduled through its checked
+resume path.
 When both the local APFS journal and the Drive account's change feed are
 healthy, a mapping gets an hourly safety check. Loss of either source
 restores the configured fallback interval immediately. Shared drives,
@@ -416,10 +438,11 @@ hints, with two quiet seconds and at least 30 seconds after the last run.
 The manager queues each mapping once. Changes received during a run can
 trigger one follow-up. Wake and network return prompt fresh change evidence.
 
-Only engine outcomes classified as retryable enter backoff. The next attempt is
-due in 30 to 36 seconds at first, doubling the base delay up to a 30-minute
-maximum with jitter. The manager restores retry timing from classified run
-history on restart. Readiness holds block runs until their checks pass.
+Transient engine outcomes classified as retryable enter backoff. The next
+attempt is due in 30 to 36 seconds at first, doubling the base delay up to a
+30-minute maximum with jitter. The manager restores retry timing from
+classified run history on restart. The daily upload limit has its own
+scheduled continuation. Readiness holds block runs until their checks pass.
 The mapping snapshot exposes `next_poll_at` for its regular poll or
 `retry_at` during backoff. Times are available for eligible idle mappings.
 Local change hints can queue a run before its regular poll.

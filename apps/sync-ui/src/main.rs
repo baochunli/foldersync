@@ -24,6 +24,8 @@ fn main() -> impl std::process::Termination {
             activation_policy: platform::ActivationPolicy::Accessory,
             #[cfg(target_os = "macos")]
             keep_alive_on_close: true,
+            #[cfg(target_os = "macos")]
+            notifications: true,
             ..Default::default()
         },
     )

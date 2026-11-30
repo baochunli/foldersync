@@ -49,6 +49,14 @@ impl StoppedFirstSync {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstSyncProgress {
+    pub files_copied: u64,
+    pub total_files: Option<u64>,
+    pub bytes_copied: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
 /// Immutable per-mapping view published in [`StatusSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingStatusSnapshot {
@@ -90,6 +98,9 @@ pub struct MappingStatusSnapshot {
     pub next_poll_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub retry_at: Option<DateTime<Utc>>,
+    /// Earliest automatic continuation after a Google Drive upload limit.
+    #[serde(default)]
+    pub upload_limit_resume_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub change_watch: Option<ChangeWatchSnapshot>,
     #[serde(default)]
@@ -102,6 +113,11 @@ pub struct MappingStatusSnapshot {
     pub last_run_summary: Option<String>,
     #[serde(default)]
     pub stopped_first_sync: Option<StoppedFirstSync>,
+    #[serde(default)]
+    pub first_sync_progress: Option<FirstSyncProgress>,
+    /// Run associated with the recovery case shown first in the UI.
+    #[serde(default)]
+    pub recovery_run_id: Option<RunId>,
     /// Run ID whose conflict copies have not yet been marked reviewed by the user.
     #[serde(default)]
     pub unreviewed_conflict_run_id: Option<RunId>,

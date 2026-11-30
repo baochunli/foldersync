@@ -7,7 +7,10 @@ use std::{
     sync::Mutex,
 };
 
-use nsh_core::{desktop::LaunchAtLoginError, notifications::Notification};
+use nsh_core::{
+    desktop::LaunchAtLoginError,
+    notifications::{Notification, NotificationPermission},
+};
 
 /// Result of toggling "Open at login".
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,10 @@ pub trait SystemActions: Send + Sync {
 
     /// Posts a user notification (only works in a signed bundle on macOS).
     fn notify(&self, id: &str, title: &str, body: &str) -> Result<bool, String>;
+
+    fn notification_permission(&self, _request: bool) -> NotificationPermission {
+        NotificationPermission::Unavailable
+    }
 }
 
 /// Request dispatched from the manager worker thread to the NSH main thread
@@ -52,6 +59,9 @@ pub enum SystemActionRequest {
     RevealPath(PathBuf),
     OpenUrl(String),
     SetLaunchAtLogin(bool),
+    NotificationPermission {
+        request: bool,
+    },
     Notify {
         id: String,
         title: String,
@@ -65,6 +75,10 @@ pub enum SystemActionOutcome {
     RevealPath(Result<(), String>),
     OpenUrl(Result<(), String>),
     SetLaunchAtLogin(Result<LaunchAtLoginOutcome, String>),
+    NotificationPermission {
+        permission: NotificationPermission,
+        requested: bool,
+    },
     Notify(Result<bool, String>),
 }
 
@@ -125,9 +139,25 @@ pub async fn execute_system_action_on_main_thread(req: SystemActionRequest) -> S
                 ))),
             }
         }
+        SystemActionRequest::NotificationPermission { request } => {
+            let permission = if request {
+                nsh_core::prelude::request_notification_permission().await
+            } else {
+                nsh_core::prelude::notification_permission().await
+            };
+            SystemActionOutcome::NotificationPermission {
+                permission,
+                requested: request,
+            }
+        }
         SystemActionRequest::Notify { id, title, body } => {
-            let notif = Notification::new(id, title, body);
-            let delivered = nsh_core::prelude::show_notification(notif).await;
+            let delivered = if nsh_core::prelude::notification_permission().await
+                == NotificationPermission::Granted
+            {
+                nsh_core::prelude::show_notification(Notification::new(id, title, body)).await
+            } else {
+                false
+            };
             SystemActionOutcome::Notify(Ok(delivered))
         }
     }

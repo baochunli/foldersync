@@ -27,6 +27,7 @@ pub(crate) const STOPPED_RUN_MESSAGE: &str =
 
 pub(crate) const SYNC_ALL_NOW_LABEL: &str = "Sync all now";
 pub(crate) const CHANGE_NOTICED_LABEL: &str = "Change noticed — syncing shortly";
+pub(crate) const DRIVE_UPLOAD_LIMIT_PAUSE: &str = "Paused — Google Drive daily upload limit";
 
 /// Top-level route shown in the main window content area.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,7 +397,13 @@ pub struct InspectedRunSnapshot {
     pub mapping_id: MappingId,
     pub mapping_name: String,
     pub started_label: String,
-    pub result_label: String,
+    pub finished_label: String,
+    pub duration_label: String,
+    pub outcome: String,
+    pub copied: String,
+    pub totals: Option<String>,
+    pub key_errors: Vec<String>,
+    pub next_step: String,
     pub log_lines: Vec<String>,
     pub log_path: Option<String>,
     /// True only when the run's `output.ndjson` actually exists on disk (HIGH #9).
@@ -473,6 +480,9 @@ pub struct MappingSnapshot {
     pub state: MappingState,
     pub last_run: Option<LastRunSummary>,
     pub last_engine_run_id: Option<RunId>,
+    pub recovery_run_id: Option<RunId>,
+    pub upload_limit_resume_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub first_sync_progress: Option<sync_manager::snapshot::FirstSyncProgress>,
     pub last_completed_label: String,
     pub modifier: StatusModifier,
     /// Persistent unreviewed conflict notice (independent of Pause/Queued modifiers).
@@ -559,6 +569,79 @@ impl StatusLink {
 }
 
 impl MappingSnapshot {
+    pub(crate) fn latest_inspectable_run_id(&self) -> Option<&RunId> {
+        self.recent_runs
+            .iter()
+            .find(|run| run.can_inspect)
+            .map(|run| &run.run_id)
+            .or(self.last_engine_run_id.as_ref())
+    }
+
+    pub(crate) fn pending_retry(&self) -> Option<(chrono::DateTime<chrono::Utc>, bool)> {
+        if !matches!(
+            self.state.execution,
+            Execution::Idle | Execution::Interrupted
+        ) {
+            return None;
+        }
+        let readiness = self.state.readiness();
+        if matches!(readiness, Readiness::Ready | Readiness::NeedsInitialization)
+            && let Some(at) = self.upload_limit_resume_at
+        {
+            return Some((at, true));
+        }
+        if readiness == Readiness::NeedsInitialization {
+            return self
+                .next_check
+                .filter(|check| check.retry)
+                .map(|check| (check.at, false));
+        }
+        None
+    }
+
+    pub(crate) fn retry_label(&self, scheduling_paused: bool) -> Option<String> {
+        let (at, _) = self.pending_retry()?;
+        let time = at.with_timezone(&chrono::Local).format("%b %-d, %-I:%M %p");
+        Some(
+            if scheduling_paused || self.state.intent == Intent::Paused {
+                format!("Can continue after {time} · scheduling is paused")
+            } else {
+                format!("Expected to continue after {time}")
+            },
+        )
+    }
+
+    pub(crate) fn awaiting_first_sync_retry(&self) -> bool {
+        self.state.readiness() == Readiness::NeedsInitialization && self.pending_retry().is_some()
+    }
+
+    pub(crate) fn first_sync_progress_label(&self) -> Option<String> {
+        let progress = self.first_sync_progress?;
+        let mut label = match progress.total_files {
+            Some(total) => format!(
+                "{} of {} files copied",
+                format_count(progress.files_copied),
+                format_count(total)
+            ),
+            None => format!("{} files copied", format_count(progress.files_copied)),
+        };
+        if let Some(copied) = progress.bytes_copied {
+            let verb = if self.upload_limit_resume_at.is_some() {
+                "uploaded"
+            } else {
+                "copied"
+            };
+            label.push_str(&format!(" · {} {verb}", format_bytes(copied)));
+            if let Some(total) = progress.total_bytes {
+                label.push_str(&format!(
+                    " · {} remaining",
+                    format_bytes(total.saturating_sub(copied))
+                ));
+            }
+        }
+        Some(label)
+    }
+
     pub(crate) fn can_continue_adoption(&self) -> bool {
         self.adoption_pending
             && matches!(
@@ -573,7 +656,8 @@ impl MappingSnapshot {
     }
 
     pub(crate) fn uses_manual_first_sync_resume(&self) -> bool {
-        matches!(self.modifier, StatusModifier::StoppedFirstSync(_))
+        self.pending_retry().is_none()
+            && matches!(self.modifier, StatusModifier::StoppedFirstSync(_))
             && (!self.was_stopped()
                 || (self.next_check.is_none() && self.state.intent == Intent::Enabled))
     }
@@ -768,6 +852,29 @@ impl MappingSnapshot {
                 secondary_link: None,
                 sync_now_enabled: false,
                 show_stop: true,
+                show_force_stop: false,
+                show_pause: intent == Intent::Enabled,
+                show_resume: intent == Intent::Paused,
+                is_draft: false,
+                needs_init: false,
+                sync_now_tooltip: None,
+            };
+        }
+
+        if let Some((_, upload_limited)) = self.pending_retry() {
+            return PresentedStatus {
+                pill_label: None,
+                pill_tone: Tone::Neutral,
+                icon: IconKind::Pause,
+                status_line: if upload_limited {
+                    DRIVE_UPLOAD_LIMIT_PAUSE.to_owned()
+                } else {
+                    "First sync paused by a temporary problem".to_owned()
+                },
+                why_line: self.retry_label(scheduling_paused),
+                secondary_link: None,
+                sync_now_enabled: false,
+                show_stop: false,
                 show_force_stop: false,
                 show_pause: intent == Intent::Enabled,
                 show_resume: intent == Intent::Paused,
@@ -1614,6 +1721,7 @@ pub struct WizardDraft {
     pub first_sync_elapsed_secs: u64,
     pub first_sync_completed: bool,
     pub first_sync_error: Option<String>,
+    pub first_sync_error_run_id: Option<RunId>,
 }
 
 pub(crate) fn default_local_recovery_path(local: &Path) -> Option<PathBuf> {
@@ -1906,9 +2014,12 @@ impl WizardDraft {
         if let Some(root) = self.subfolders.iter().find(|n| n.depth == 0) {
             return Some(root.size_gb);
         }
-        self.cloud_total_bytes
-            .or(self.local_total_bytes)
-            .map(|b| (b as f64) / 1_000_000_000.0)
+        let source_bytes = match self.review_scenario {
+            ReviewScenario::LocalToCloud => self.local_total_bytes,
+            ReviewScenario::CloudToLocal => self.cloud_total_bytes,
+            _ => self.cloud_total_bytes.or(self.local_total_bytes),
+        };
+        source_bytes.map(|bytes| bytes as f64 / 1_000_000_000.0)
     }
 
     /// Total size of the folder (GB).

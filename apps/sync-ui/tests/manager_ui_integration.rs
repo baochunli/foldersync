@@ -1162,7 +1162,7 @@ fn recovery_inspection_lists_copies_and_refuses_live_folder() {
         s.inspected_run.as_ref().is_some_and(|r| r.run_id == run_id)
     });
     let insp = inspected.inspected_run.as_ref().unwrap();
-    assert_eq!(insp.result_label, "Completed");
+    assert_eq!(insp.outcome, "The sync completed.");
     assert!(
         insp.log_lines
             .iter()
@@ -1635,10 +1635,56 @@ fn channel_system_actions_live_transfer_progress_and_recovery_identity_checks() 
     assert_eq!(stopped.tray_status_line(), "Scheduling on");
 
     mgr.dispatch(UiCommand::SyncNow(mid.clone()));
-    wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+    let held = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
         s.mapping(&mid)
             .is_some_and(|m| m.state.readiness() == Readiness::RecoveryRequired)
     });
+    let run_id = held
+        .mapping(&mid)
+        .unwrap()
+        .last_engine_run_id
+        .clone()
+        .unwrap();
+    let notification = drain_control_until(&mgr, Duration::from_secs(5), |event| {
+        matches!(event, UiControlEvent::SystemAction {
+            request: SystemActionRequest::Notify { id, title, .. }, ..
+        } if id == &format!("foldersync-run:{run_id}") && title.contains("Run details"))
+    })
+    .expect("request a notification for the failed run");
+    let UiControlEvent::SystemAction {
+        request: SystemActionRequest::Notify { id, .. },
+        ..
+    } = notification
+    else {
+        unreachable!()
+    };
+    mgr.open_run_notification(&id);
+    let destination = ScreenRoute::RunInspection {
+        mapping_id: mid.clone(),
+        run_id: run_id.clone(),
+    };
+    assert!(
+        drain_control_until(&mgr, Duration::from_secs(5), |event| {
+            matches!(event, UiControlEvent::ShowWindowAndNavigate(route) if route == &destination)
+        })
+        .is_some()
+    );
+    let details = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.inspected_run
+            .as_ref()
+            .is_some_and(|run| run.run_id == run_id)
+    })
+    .inspected_run
+    .unwrap();
+    assert!(details.outcome.contains("sync history needs review"));
+    assert!(
+        details
+            .key_errors
+            .iter()
+            .any(|line| line.contains("Bisync aborted"))
+    );
+    assert!(details.log_exists);
+
     mgr.dispatch(UiCommand::InspectRecovery(mid.clone()));
     let rec_ok = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
         s.recovery_checklist.as_ref().is_some_and(|rc| rc.inspected)

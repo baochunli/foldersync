@@ -23,9 +23,11 @@ use std::{
 };
 
 use chrono::DateTime;
+use nsh_core::notifications::NotificationPermission;
 use rclone_adapter::{
-    InitPreference, ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
-    RunHandle, SpawnOptions,
+    BisyncMarker, DRIVE_UPLOAD_LIMIT_MESSAGE, InitPreference, LogEvent, LogLevel, OutputLimits,
+    ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
+    SpawnOptions, TransferStats, parse_log_line,
 };
 use sync_core::{
     ACCESS_MARKER_FILENAME, AccountId, CloudCollection, DEFAULT_EXCLUSIONS, Execution,
@@ -56,7 +58,7 @@ use crate::{
         RunPhase, RunRecordSnapshot, STOPPED_RUN_MESSAGE, ScheduledCheck, ScreenRoute,
         StatusModifier, SubfolderNode, Tone, TransferProgress, UiCommand, UiSnapshot,
         UnreviewedConflicts, VolumeSnapshot, WizardCheck, WizardDraft, WizardStep,
-        default_local_recovery_path, format_bytes, is_low_space,
+        default_local_recovery_path, format_bytes, format_count, is_low_space,
     },
     system_actions::{
         LaunchAtLoginOutcome, SystemActionOutcome, SystemActionRequest, SystemActions,
@@ -66,6 +68,7 @@ use crate::{
 
 const DEFAULT_RECENT_RUNS_FOR_UI: usize = 15;
 const DEFAULT_RUN_LOG_MAX_LINES: usize = 500;
+const RUN_NOTIFICATION_PREFIX: &str = "foldersync-run:";
 const DEFAULT_QUIT_TIMEOUT: Duration = Duration::from_secs(85);
 const MAX_PENDING_MANAGER_EVENTS: usize = 512;
 
@@ -220,6 +223,8 @@ enum WorkerCmd {
         outcome: SystemActionOutcome,
     },
     DrainFinderActions,
+    CheckNotificationPermission,
+    OpenRunNotification(RunId),
     ControlledShutdown {
         timeout: Duration,
     },
@@ -415,6 +420,19 @@ impl ManagerSource {
     /// Non-blocking dispatch of a [`UiCommand`] to the manager worker thread.
     pub fn dispatch(&self, cmd: UiCommand) {
         self.inbox.push_cmd(WorkerCmd::Command(cmd));
+    }
+
+    pub fn check_notification_permission(&self) {
+        self.inbox.push_cmd(WorkerCmd::CheckNotificationPermission);
+    }
+
+    pub fn open_run_notification(&self, notification_id: &str) {
+        if let Some(id) = notification_id.strip_prefix(RUN_NOTIFICATION_PREFIX)
+            && !id.is_empty()
+        {
+            self.inbox
+                .push_cmd(WorkerCmd::OpenRunNotification(RunId::new(id)));
+        }
     }
 
     /// Reports the actual outcome of a main-thread system action back to the worker (HIGH #8).
@@ -1081,6 +1099,36 @@ fn manager_worker_main(
                     apply_system_action_outcome(&mut state, outcome);
                     need_emit = true;
                 }
+                WorkerCmd::CheckNotificationPermission => {
+                    if let Some((request_id, request)) = dispatch_system_action(
+                        &mut state,
+                        SystemActionRequest::NotificationPermission { request: false },
+                    ) {
+                        ui_slot.push_control(UiControlEvent::SystemAction {
+                            request_id,
+                            request,
+                        });
+                    }
+                    need_emit = true;
+                }
+                WorkerCmd::OpenRunNotification(run_id) => {
+                    let run = state.mgr.as_ref().map(|mgr| mgr.get_run(&run_id));
+                    match run {
+                        Some(Ok(Some(run))) => {
+                            let mapping_id = run.mapping_id;
+                            load_inspected_run(&mut state, &mapping_id, &run_id);
+                            emit_snapshot(&mut state, None, &ui_slot, &latest_cached);
+                            ui_slot.push_control(UiControlEvent::ShowWindowAndNavigate(
+                                ScreenRoute::RunInspection { mapping_id, run_id },
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            state.action_error = Some(manager_error_text(err));
+                            need_emit = true;
+                        }
+                        _ => {}
+                    }
+                }
                 WorkerCmd::DrainFinderActions => {
                     let mut ui_actions = Vec::new();
                     let mut had_finder_activity = false;
@@ -1237,6 +1285,33 @@ fn manager_worker_main(
 
         // 2. Process manager events (without rebuilding snapshot on every log line, HIGH #14).
         for ev in events {
+            if let ManagerEvent::RunFinished {
+                mapping_id,
+                run_id,
+                outcome,
+                ..
+            } = &ev
+                && !matches!(
+                    outcome.as_str(),
+                    "success" | "stopped" | "first_sync_stopped" | "canceled_before_spawn"
+                )
+            {
+                let name = activity_mapping_name(&state, mapping_id);
+                let body = activity_run_finish_message(&name, outcome, None);
+                if let Some((request_id, request)) = dispatch_system_action(
+                    &mut state,
+                    SystemActionRequest::Notify {
+                        id: format!("{RUN_NOTIFICATION_PREFIX}{run_id}"),
+                        title: "FolderSync · Run details".to_owned(),
+                        body,
+                    },
+                ) {
+                    ui_slot.push_control(UiControlEvent::SystemAction {
+                        request_id,
+                        request,
+                    });
+                }
+            }
             if handle_manager_event(&mut state, ev) {
                 need_emit = true;
             }
@@ -1404,7 +1479,9 @@ fn run_failure_reason(outcome: &str) -> &'static str {
         "launch_error" => "FolderSync could not start the sync",
         "deletion_guard_aborted" => "the deletion limit was reached",
         "interrupted" | "force_stopped" => "the sync was interrupted",
-        _ => "see the run details for the cause",
+        "incomplete_diagnosis" => "the available log did not establish a cause",
+        "critical_error" => "a sync error prevented FolderSync from safely continuing",
+        _ => "FolderSync could not determine the cause",
     }
 }
 
@@ -1415,6 +1492,9 @@ fn activity_run_finish_message(
 ) -> String {
     if outcome == "stopped" {
         return format!("{mapping_name} · {STOPPED_RUN_MESSAGE}");
+    }
+    if outcome == "drive_upload_limit" {
+        return format!("{mapping_name} · {DRIVE_UPLOAD_LIMIT_MESSAGE}");
     }
     let result = match outcome {
         "success" => match files_transferred {
@@ -1491,7 +1571,7 @@ fn activity_finish_messages_show_transfer_counts_and_plain_outcomes() {
         (
             "unexpected_code",
             None,
-            "failed: see the run details for the cause",
+            "failed: FolderSync could not determine the cause",
         ),
     ] {
         assert_eq!(
@@ -1555,6 +1635,8 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             {
                 state.wizard.first_sync_preflight_done = true;
                 state.wizard.first_sync_markers_ready = true;
+                state.wizard.first_sync_error = None;
+                state.wizard.first_sync_error_run_id = None;
             }
             let name = activity_mapping_name(state, &mapping_id);
             push_ui_event(
@@ -1564,7 +1646,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     |cause| activity_change_start_message(&name, cause),
                 ),
                 Some((
-                    "Show run".to_owned(),
+                    "Run details".to_owned(),
                     ScreenRoute::RunInspection { mapping_id, run_id },
                 )),
             );
@@ -1630,13 +1712,15 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             {
                 state.live_progress = None;
             }
-            if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id)
-                && state.wizard.filter_migration_progress.is_none()
-            {
+            if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id) {
                 if let Some(started) = state.first_sync_started_at {
                     state.wizard.first_sync_elapsed_secs = started.elapsed().as_secs();
                 }
-                if outcome == "success" {
+                if state.wizard.filter_migration_progress.is_some() {
+                    if !matches!(outcome.as_str(), "success" | "success_with_conflicts") {
+                        state.wizard.first_sync_error_run_id = Some(run_id.clone());
+                    }
+                } else if matches!(outcome.as_str(), "success" | "success_with_conflicts") {
                     // The adoption worker still has to verify the baseline and commit Ready.
                     if state.wizard.review_scenario != ReviewScenario::BothPopulated {
                         state.wizard.first_sync_completed = true;
@@ -1644,7 +1728,11 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     state.wizard.first_sync_stopping = false;
                 } else if matches!(
                     outcome.as_str(),
-                    "stopped" | "first_sync_stopped" | "canceled_before_spawn"
+                    "stopped"
+                        | "first_sync_stopped"
+                        | "canceled_before_spawn"
+                        | "drive_upload_limit"
+                        | "retryable"
                 ) {
                     state.wizard.first_sync_stopping = false;
                 } else if outcome != "preflight_failed" {
@@ -1652,10 +1740,17 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     state.wizard.first_sync_completed = false;
                     state.wizard.first_sync_stopping = false;
                     let reason = run_failure_reason(&outcome);
-                    state.wizard.first_sync_error = Some(format!(
-                        "First sync stopped before completing: {reason}. Review the run log before trying again."
-                    ));
+                    state.wizard.first_sync_error =
+                        Some(format!("First sync stopped because {reason}."));
+                    state.wizard.first_sync_error_run_id = Some(run_id.clone());
                 }
+            }
+            if state
+                .inspected_run
+                .as_ref()
+                .is_some_and(|run| run.run_id == run_id)
+            {
+                load_inspected_run(state, &mapping_id, &run_id);
             }
             let name = activity_mapping_name(state, &mapping_id);
             let files_transferred = if outcome == "success" {
@@ -1674,7 +1769,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                 state,
                 activity_run_finish_message(&name, &outcome, files_transferred),
                 Some((
-                    "Show run".to_owned(),
+                    "Run details".to_owned(),
                     ScreenRoute::RunInspection { mapping_id, run_id },
                 )),
             );
@@ -1823,6 +1918,12 @@ fn dispatch_system_action(
             SystemActionRequest::SetLaunchAtLogin(enabled) => {
                 SystemActionOutcome::SetLaunchAtLogin(sys.set_launch_at_login(enabled))
             }
+            SystemActionRequest::NotificationPermission { request } => {
+                SystemActionOutcome::NotificationPermission {
+                    permission: sys.notification_permission(request),
+                    requested: request,
+                }
+            }
             SystemActionRequest::Notify {
                 ref id,
                 ref title,
@@ -1864,6 +1965,24 @@ fn apply_system_action_outcome(state: &mut WorkerState, outcome: SystemActionOut
         }
         SystemActionOutcome::SetLaunchAtLogin(Err(err)) => {
             state.action_error = Some(err);
+        }
+        SystemActionOutcome::NotificationPermission {
+            permission,
+            requested,
+        } => {
+            state.preferences.notifications_enabled = permission == NotificationPermission::Granted;
+            if requested {
+                state.action_error = match permission {
+                    NotificationPermission::Denied => Some(
+                        "Enable FolderSync notifications in System Settings → Notifications."
+                            .to_owned(),
+                    ),
+                    NotificationPermission::Unavailable => Some(
+                        "Notifications are available in the packaged FolderSync app.".to_owned(),
+                    ),
+                    _ => None,
+                };
+            }
         }
         SystemActionOutcome::Notify(Ok(_)) => {}
         SystemActionOutcome::Notify(Err(err)) => {
@@ -2543,9 +2662,17 @@ fn handle_ui_command(
             let req = dispatch_system_action(state, SystemActionRequest::SetLaunchAtLogin(enabled));
             (None, req)
         }
-        UiCommand::SetNotifications(_) => {
-            state.status_notice =
-                Some("Desktop notifications are not connected yet in this build.".to_owned());
+        UiCommand::SetNotifications(true) => {
+            let req = dispatch_system_action(
+                state,
+                SystemActionRequest::NotificationPermission { request: true },
+            );
+            (None, req)
+        }
+        UiCommand::SetNotifications(false) => {
+            state.status_notice = Some(
+                "Change notification permission in System Settings → Notifications.".to_owned(),
+            );
             (None, None)
         }
         UiCommand::SetBandwidthLimit(limit) => {
@@ -3338,6 +3465,7 @@ fn begin_first_sync(state: &mut WorkerState, mapping_id: MappingId) {
     state.wizard.first_sync_completed = false;
     state.wizard.adoption_pending = false;
     state.wizard.first_sync_error = None;
+    state.wizard.first_sync_error_run_id = None;
     state.wizard.first_sync_elapsed_secs = 0;
     state.first_sync_started_at = Some(Instant::now());
     state.wizard.step = WizardStep::FirstSync;
@@ -3395,10 +3523,13 @@ fn update_filter_migration(
                     .clone()
                     .filter(|_| mapping.last_run_outcome != Some(RunOutcome::Success))
                     .unwrap_or_else(|| {
-                        "FolderSync could not finish updating the selection. Review the run log."
-                            .to_owned()
+                        "FolderSync could not finish updating the selection. Open the mapping to review its setup.".to_owned()
                     }),
             );
+            wizard.first_sync_error_run_id = mapping
+                .recovery_run_id
+                .clone()
+                .or(wizard.first_sync_error_run_id.take());
         }
         state.filter_migration_watch = None;
     }
@@ -3699,6 +3830,7 @@ fn record_mgr_result<T>(state: &mut WorkerState, res: Result<T, ManagerError>) {
 }
 
 fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &RunId) {
+    state.inspected_run = None;
     let Some(mgr) = &state.mgr else {
         return;
     };
@@ -3709,8 +3841,8 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
     };
 
     let run = match mgr.get_run(run_id) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
+        Ok(Some(r)) if &r.mapping_id == mapping_id => r,
+        Ok(_) => {
             state.action_error = Some("This run could not be found.".to_owned());
             return;
         }
@@ -3726,9 +3858,12 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
 
     // Surface log read & recovery-list failures as explicit errors rather than empty results (HIGH #9).
     let mut read_errors = Vec::new();
-    let log_lines = match mgr.read_run_log(run_id, DEFAULT_RUN_LOG_MAX_LINES) {
+    let evidence_lines = OutputLimits::default().max_captured_lines() + 1;
+    let mut log_is_readable = true;
+    let mut log_lines = match mgr.read_run_log(run_id, evidence_lines) {
         Ok(lines) => lines,
         Err(err) => {
+            log_is_readable = false;
             read_errors.push(format!(
                 "Could not read run log: {}",
                 inspected_error(&err.cause())
@@ -3761,21 +3896,214 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
         state.action_error = Some(read_errors.join(" "));
     }
 
-    let log_exists = run.log_path.is_file();
+    let (key_errors, stats) = run_log_summary(&log_lines);
+    if log_lines.len() > DEFAULT_RUN_LOG_MAX_LINES {
+        log_lines.drain(..log_lines.len() - DEFAULT_RUN_LOG_MAX_LINES);
+    }
+    let log_exists = log_is_readable
+        && run
+            .log_path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file());
     state.inspected_run = Some(InspectedRunSnapshot {
         run_id: run.id.clone(),
         mapping_id: mapping_id.clone(),
         mapping_name,
         started_label: format_short_timestamp(&run.started_at),
-        result_label: run_result_display(run.outcome_kind.as_deref(), &run.status)
-            .0
-            .to_owned(),
+        finished_label: run
+            .finished_at
+            .as_deref()
+            .map(format_short_timestamp)
+            .unwrap_or_else(|| "In progress".to_owned()),
+        duration_label: run
+            .finished_at
+            .as_deref()
+            .map(|end| format_duration_between(&run.started_at, end))
+            .unwrap_or_else(|| "In progress".to_owned()),
+        outcome: run_outcome_sentence(&run),
+        copied: format!(
+            "{} {} copied · {} transferred",
+            format_count(run.files_transferred),
+            if run.files_transferred == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            format_bytes(run.bytes_transferred)
+        ),
+        totals: run_totals(&run, stats),
+        key_errors,
+        next_step: run_next_step(&run),
         log_lines,
         log_path: Some(run.log_path.to_string_lossy().into_owned()),
         log_exists,
         recovery_copies: copies,
         copy_notice: None,
     });
+}
+
+fn run_outcome_sentence(run: &RunRecord) -> String {
+    let outcome = run.outcome_kind.as_deref().unwrap_or_default();
+    match outcome {
+        "success" => "The sync completed.".to_owned(),
+        "success_with_conflicts" => {
+            "The sync completed. FolderSync kept both versions of files that changed on both sides."
+                .to_owned()
+        }
+        "drive_upload_limit" => DRIVE_UPLOAD_LIMIT_MESSAGE.to_owned(),
+        "stopped" | "first_sync_stopped" | "canceled_before_spawn" => {
+            "The sync stopped as requested.".to_owned()
+        }
+        "interrupted" | "force_stopped" => {
+            "The sync was interrupted before it could finish.".to_owned()
+        }
+        "" if run.finished_at.is_none() => "The sync is in progress.".to_owned(),
+        "preflight_failed" | "launch_error" => run.outcome_detail.clone().unwrap_or_else(|| {
+            format!("The sync stopped because {}.", run_failure_reason(outcome))
+        }),
+        "incomplete_diagnosis" => {
+            "The sync stopped. The available log did not establish a cause.".to_owned()
+        }
+        "unknown_failure" => {
+            "The sync stopped. FolderSync could not determine the cause.".to_owned()
+        }
+        _ => format!("The sync stopped because {}.", run_failure_reason(outcome)),
+    }
+}
+
+fn run_next_step(run: &RunRecord) -> String {
+    match run.outcome_kind.as_deref() {
+        Some("success") => "No action is required.".to_owned(),
+        Some("success_with_conflicts") => "Review the conflicting files in Attention.".to_owned(),
+        Some("drive_upload_limit" | "retryable") => run
+            .retry_not_before
+            .map(|at| {
+                format!(
+                    "FolderSync can continue after {}.",
+                    at.with_timezone(&chrono::Local).format("%b %-d, %-I:%M %p")
+                )
+            })
+            .unwrap_or_else(|| "Leave FolderSync running to continue automatically.".to_owned()),
+        Some("auth_failure" | "authentication_failure") => {
+            "Reconnect Google Drive in Accounts.".to_owned()
+        }
+        Some("volume_mismatch") => "Reconnect the original local drive.".to_owned(),
+        Some("access_check_failed" | "endpoint_mismatch") => {
+            "Check the local and Google Drive folders, then choose Check again.".to_owned()
+        }
+        Some("stopped" | "first_sync_stopped" | "canceled_before_spawn") => {
+            "Continue from the mapping when both folders are available.".to_owned()
+        }
+        None if run.finished_at.is_none() => "Wait for the sync to finish.".to_owned(),
+        _ => "Open Recovery for this mapping to review the saved sync state.".to_owned(),
+    }
+}
+
+fn run_totals(run: &RunRecord, stats: Option<TransferStats>) -> Option<String> {
+    let files = run.first_sync_total_files.or_else(|| {
+        stats
+            .as_ref()
+            .map(|stats| stats.total_transfers)
+            .filter(|total| *total > 0)
+    });
+    let bytes = run.first_sync_total_bytes.or_else(|| {
+        stats
+            .map(|stats| stats.total_bytes)
+            .filter(|total| *total > 0)
+    });
+    match (files, bytes) {
+        (Some(files), Some(bytes)) => Some(format!(
+            "{} files · {}",
+            format_count(files),
+            format_bytes(bytes)
+        )),
+        (Some(files), None) => Some(format!("{} files", format_count(files))),
+        (None, Some(bytes)) => Some(format_bytes(bytes)),
+        (None, None) => None,
+    }
+}
+
+fn run_log_summary(lines: &[String]) -> (Vec<String>, Option<TransferStats>) {
+    const MAX_ERROR_GROUPS: usize = 20;
+    let mut groups = BTreeMap::new();
+    let mut last_stats = None;
+    for (index, line) in lines.iter().enumerate() {
+        let LogEvent::Structured(event) = parse_log_line(line) else {
+            continue;
+        };
+        if let Some(stats) = event.stats {
+            last_stats = Some(stats);
+        }
+        let decisive = matches!(
+            event.marker,
+            Some(
+                BisyncMarker::DriveUploadLimit
+                    | BisyncMarker::MaxDeleteAborted { .. }
+                    | BisyncMarker::AccessCheckFailed { .. }
+                    | BisyncMarker::AuthFailure { .. }
+                    | BisyncMarker::InvalidConfig { .. }
+                    | BisyncMarker::EndpointMismatch { .. }
+            )
+        );
+        if decisive || matches!(event.level, LogLevel::Error | LogLevel::Critical) {
+            let message = event.plain_msg.trim().to_owned();
+            let priority = if decisive {
+                0
+            } else if event.level == LogLevel::Critical {
+                1
+            } else {
+                2
+            };
+            let entry = groups
+                .entry((message, event.object))
+                .or_insert((priority, index, 0_usize));
+            entry.0 = entry.0.min(priority);
+            entry.2 += 1;
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_unstable_by_key(|(_, (priority, first_index, _))| (*priority, *first_index));
+    let omitted = groups.len().saturating_sub(MAX_ERROR_GROUPS);
+    let mut errors: Vec<_> = groups
+        .into_iter()
+        .take(MAX_ERROR_GROUPS)
+        .map(|((message, object), (_, _, count))| {
+            let line = match object.filter(|path| !path.is_empty()) {
+                Some(path) => format!("{path} · {message}"),
+                None => message,
+            };
+            if count > 1 {
+                format!("{line} ({count} occurrences)")
+            } else {
+                line
+            }
+        })
+        .collect();
+    if omitted > 0 {
+        errors.push(format!("{omitted} more distinct errors in the saved log."));
+    }
+    (errors, last_stats)
+}
+
+#[cfg(test)]
+#[test]
+fn run_log_summary_prioritizes_decisive_errors_and_counts_repeated_paths() {
+    let lines = [
+        r#"{"level":"info","msg":"Starting transfer"}"#,
+        r#"{"level":"error","msg":"temporary error","object":"draft.txt"}"#,
+        r#"{"level":"error","msg":"Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded","object":"Projects/example.bin"}"#,
+        r#"{"level":"error","msg":"Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded","object":"Projects/example.bin"}"#,
+        r#"{"level":"info","msg":"Transfer stats","stats":{"totalBytes":12,"totalTransfers":3}}"#,
+    ].map(str::to_owned);
+    let (errors, stats) = run_log_summary(&lines);
+    assert_eq!(errors.len(), 2);
+    assert_eq!(
+        errors[0],
+        "Projects/example.bin · Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded (2 occurrences)"
+    );
+    assert_eq!(errors[1], "draft.txt · temporary error");
+    let stats = stats.unwrap();
+    assert_eq!((stats.total_transfers, stats.total_bytes), (3, 12));
 }
 
 fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
@@ -3821,10 +4149,8 @@ fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
                 .unwrap_or_else(|| "Recovery review requested.".to_owned());
             let next_step = first_case
                 .map(|c| c.case.next_step.clone())
-                .unwrap_or_else(|| "Inspect the run log and recovery copies.".to_owned());
-            let latest_run_id = first_case
-                .and_then(|c| c.case.run_id.clone())
-                .or_else(|| report.recent_runs.first().map(|r| r.id.clone()));
+                .unwrap_or_else(|| "Check the saved sync state before continuing.".to_owned());
+            let latest_run_id = first_case.and_then(|c| c.case.run_id.clone());
 
             let recovery_copies = match latest_run_id.as_ref().filter(|_| archive_case.is_none()) {
                 Some(rid) => match mgr.list_recovery_copies(rid) {
@@ -5653,6 +5979,9 @@ fn project_ui_snapshot(
             state: mapping_state,
             last_run,
             last_engine_run_id: m.last_run_id.clone(),
+            recovery_run_id: m.recovery_run_id.clone(),
+            upload_limit_resume_at: m.upload_limit_resume_at,
+            first_sync_progress: m.first_sync_progress,
             last_completed_label: m
                 .last_run_completed_at
                 .as_deref()
@@ -6238,6 +6567,7 @@ fn default_real_wizard() -> WizardDraft {
         first_sync_elapsed_secs: 0,
         first_sync_completed: false,
         first_sync_error: None,
+        first_sync_error_run_id: None,
     }
 }
 

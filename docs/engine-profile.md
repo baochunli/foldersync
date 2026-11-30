@@ -116,12 +116,12 @@ again before launch.
   actual syncs still apply.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
-  bounded, nonblocking `SyncSender::try_send` with drop accounting. Recognized
-  diagnostic events (conflicts, critical errors, deletion-guard aborts, access
-  check failures, auth/config errors, interrupts, and raw lines) are retained in
-  a separate bounded store so high-volume `INFO` output cannot evict early
-  conflicts; if diagnostic events are dropped or lines are truncated, outcome
-  classification returns `Outcome::IncompleteDiagnosis`.
+  bounded, nonblocking `SyncSender::try_send` with drop accounting. Capture
+  preserves the beginning and end of the output and reserves space for
+  fatal, critical, and error messages. The adapter keeps recognized diagnostics
+  separately from progress traffic and records capture loss alongside the
+  retained output. A decisive retained diagnostic can establish the outcome
+  even when earlier messages were dropped.
 
 ## Implemented argument profile (`BisyncRequest`)
 
@@ -157,7 +157,7 @@ bisync
   --log-level INFO
   --stats 2s
   [--bwlimit <N>M]                                       # optional device cap in MiB/s
-  [--fast-list --drive-skip-gdocs --drive-skip-shortcuts]   # Drive only
+  [--fast-list --drive-skip-gdocs --drive-skip-shortcuts --drive-stop-on-upload-limit]  # Drive only
 ```
 
 ### Initialization run (`RunMode::Initialize(InitPreference::Path1 | Path2)`)
@@ -165,8 +165,9 @@ bisync
 Initialization uses the same validated base profile, except:
 
 - `--resilient` and `--recover` are omitted.
-- `--resync-mode path1` (local has data, remote is newly empty) or
-  `--resync-mode path2` (remote has data, local is empty) is emitted instead.
+- `--resync-mode path1` for a first upload or `--resync-mode path2` for a
+  first download is emitted instead. A continuation uses the original
+  direction after the manager verifies the partially copied destination.
 - Ordinary runs never carry `--resync` or `--resync-mode`.
 
 ### Adopt two populated folders
@@ -260,6 +261,28 @@ disposable local directories.
 [Resync copy passes](https://github.com/rclone/rclone/blob/v1.76.0/cmd/bisync/resync.go#L104-L119) ·
 [Local file publication](https://github.com/rclone/rclone/blob/v1.76.0/backend/local/local.go#L1114-L1148)
 
+### Google Drive daily upload limit
+
+The pinned Drive backend's `--drive-stop-on-upload-limit` turns the specific
+upload-limit response into a fatal engine error so bisync can stop instead of
+retrying transfers in the same window. The flag also stops on storage and
+shared-drive limits. FolderSync applies the 24-hour upload pause only when
+the Drive diagnostics identify the upload rate limit. A `403` alone is
+insufficient. The backend relies on error message text that can change.
+[Pinned Drive backend](https://github.com/rclone/rclone/blob/v1.76.0/backend/drive/drive.go#L951-L974) ·
+[Pinned flag documentation](https://github.com/rclone/rclone/blob/v1.76.0/docs/content/drive.md#--drive-stop-on-upload-limit) ·
+[Google Drive upload limits](https://developers.google.com/workspace/drive/api/guides/quotas#upload_and_storage_limits)
+
+A continued first upload reuses the original `--resync-mode path1` and
+compares files by path, size, and modification time. Matching completed
+files are skipped and the copy passes transfer the remaining files. In a
+resumable Drive transfer, an incomplete chunk response keeps the upload in
+progress. Rclone treats the file as uploaded after Drive returns a completed
+file. FolderSync rechecks the visible destination before resuming and holds
+the mapping for review if a visible file is unexpected or differs.
+[Pinned resumable upload implementation](https://github.com/rclone/rclone/blob/v1.76.0/backend/drive/upload.go) ·
+[Google Drive resumable uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads#resumable)
+
 ### Comparison policy and known `--compare size,modtime` limitation (§10)
 
 The initial profile uses `--compare size,modtime` and retains normal
@@ -327,10 +350,12 @@ and always combines exit status with pinned-prefix `--use-json-log` diagnostics:
 - Holds that never auto-retry take precedence over resilient-retry notices and
   coarse exit codes: `DeletionGuardAborted`, `AccessCheckFailed`, `AuthFailure`
   (including listing-time OAuth token expiry and `invalid_grant`),
-  `InvalidConfig` (and exit `2`), `EndpointMismatch` (and exit `3`), and
-  `Critical { requires_resync: true }` (unusable baseline: missing, unreadable,
-  or out-of-sync prior listings, changed filters hash, or explicit
-  `Must run --resync`).
+  `InvalidConfig` (and exit `2`), `EndpointMismatch` (and exit `3`), and an
+  unusable baseline (missing, unreadable, or out-of-sync prior listings or a
+  changed filters hash).
+- A recognized Drive upload-limit error yields `DriveUploadLimit`. That
+  diagnosis also applies when bisync appends its generic resync instruction
+  after the failed transfer.
 - When none of those hold conditions are present (and exit code is not `6`),
   rclone's explicit `--resilient` retryable notice (e.g. transient listing
   failure exiting `7`) classifies as `Outcome::Retryable`.
@@ -338,9 +363,8 @@ and always combines exit status with pinned-prefix `--use-json-log` diagnostics:
   `Retryable`.
 - Exit `6` is `NoRetryError` in rclone `v1.76.0` and is **never** classified as
   `Retryable`, regardless of `stats.retryError`.
-- When diagnostic events are dropped or lines are truncated,
-  `classify_run_outcome` returns `Outcome::IncompleteDiagnosis` wrapping the
-  preliminary outcome.
+- If diagnostics were lost and the retained evidence cannot establish the
+  cause, `classify_run_outcome` reports `IncompleteDiagnosis`.
 
 ## Observed local qualification results (rclone `1.76.0`)
 
@@ -355,6 +379,7 @@ verification, and a second clean sync cycle
 | Binary SHA-256 + isolated `version` qualification + launch digest check | Passed | Exact host manifest digest and `rclone v1.76.0` match using throwaway `--config` and isolated env; binary replacement detected both before qualification and between qualification and sync launch. |
 | Parent `RCLONE_FORCE=true` & `RCLONE_RESYNC=true` isolation | Passed | `env_clear` + allowlist prevented parent `RCLONE_RESYNC=true` from initializing an uninitialized workdir (`Critical { requires_resync: true }`) and prevented `RCLONE_FORCE=true` from bypassing `--max-delete 10` (`DeletionGuardAborted`, zero deletes). |
 | Initialization (`--resync-mode path1` and `--resync-mode path2`) | Passed | Propagated initial tree in the chosen direction and remained clean on the second normal cycle. |
+| First upload after a partial transfer | Passed | A local transfer budget stopped `--resync-mode path1` after copying a strict subset. Repeating the original profile and workdir copied only the remainder with zero deletions. Previously copied files kept the same inode, modification time, and content, and both trees matched the expected paths and hashes. |
 | Bidirectional add / edit / delete + `--backup-dir1/2` | Passed | Changes propagated both ways; overwritten and deleted files were captured in `--backup-dir1` and `--backup-dir2` with exact pre-change SHA-256 hashes; second cycle preserved truth set without resurrection. |
 | Same-file edit conflict (`--conflict-resolve none --conflict-loser num`) | Passed | Exercised `notes/draft - final.txt` (containing ` - `) alongside benign `notes/must run --resync.txt`; exited `0`, classified as `SuccessWithConflicts` with exact `.conflict1`/`.conflict2` paths, preserved both contents by SHA-256 across two cycles, and did not misclassify the benign filename. |
 | Deletion guard (`--max-delete 10` as 10%) | Passed | Deleting 4 of 10 files aborted with `DeletionGuardAborted`; zero files were deleted on Path2; restoring files allowed a clean subsequent cycle. |

@@ -76,8 +76,9 @@ pub use secrets::{
     SystemSecretStore, run_credential_helper, scoped_credential_key, validate_credential_key,
 };
 pub use snapshot::{
-    ArchiveState, ArchiveStatus, FolderSizeSnapshot, FolderSizeStatus, ManagerEvent,
-    MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot, StoppedFirstSync,
+    ArchiveState, ArchiveStatus, FirstSyncProgress, FolderSizeSnapshot, FolderSizeStatus,
+    ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot,
+    StoppedFirstSync,
 };
 pub use store::{
     AccountRecord, DeviceRecord, GenerationRecord, MappingRecord, RecoveryCaseRecord,

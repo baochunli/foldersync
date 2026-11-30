@@ -2,7 +2,7 @@
 //! and the guided Start recovery checklist (`ui-spec.md` §5.6).
 
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
-use sync_core::{Execution, Intent, MappingId, Readiness, RunId};
+use sync_core::{Execution, Intent, MappingId, Readiness};
 
 use crate::contract::{
     AttentionItem, AttentionKind, IconKind, RecoveryCauseKind, ScreenRoute, StatusModifier,
@@ -51,26 +51,6 @@ pub fn attention_view(ctrl: AppController) -> impl IntoElement {
 
         root.into_element()
     })
-}
-
-fn latest_run_id_for(snap: &UiSnapshot, mid: &MappingId) -> RunId {
-    snap.mapping(mid)
-        .and_then(|mapping| {
-            mapping
-                .recent_runs
-                .iter()
-                .find(|run| run.can_inspect)
-                .map(|run| run.run_id.clone())
-                .or_else(|| mapping.last_engine_run_id.clone())
-        })
-        .unwrap_or_else(|| RunId::new(format!("run-{mid}-latest")))
-}
-
-fn conflict_run_id_for(snap: &UiSnapshot, mid: &MappingId) -> RunId {
-    snap.mapping(mid)
-        .and_then(|mapping| mapping.unreviewed_conflicts.as_ref())
-        .map(|unreviewed| unreviewed.run_id.clone())
-        .unwrap_or_else(|| latest_run_id_for(snap, mid))
 }
 
 fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) -> View {
@@ -288,121 +268,65 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
         }
         AttentionKind::RecoveryRequired { cause_kind } => {
             if let Some(mid) = &item.mapping_id {
-                let c1 = ctrl.clone();
-                let c2 = ctrl.clone();
-                let c3 = ctrl.clone();
                 let id = mid.clone();
-                let rid = latest_run_id_for(snap, mid);
-                match cause_kind {
-                    _ if snap
-                        .mapping(mid)
-                        .is_some_and(|mapping| mapping.archive_move_held) =>
-                    {
+                let c = ctrl.clone();
+                let archive_held = snap
+                    .mapping(mid)
+                    .is_some_and(|mapping| mapping.archive_move_held);
+                let (label, action) = match (archive_held, cause_kind) {
+                    (true, _) => ("Review archive…", None),
+                    (false, RecoveryCauseKind::Interrupted) => ("Start recovery…", None),
+                    (false, RecoveryCauseKind::DeletionLimit) => {
+                        ("Check again", Some(UiCommand::CheckAgain(id.clone())))
+                    }
+                    (false, RecoveryCauseKind::EarlierSyncRunning) => {
+                        ("Stop it", Some(UiCommand::StopRun(id.clone())))
+                    }
+                };
+                let action_id = if archive_held {
+                    format!("review-archive-{mid}")
+                } else {
+                    format!("start-recovery-{mid}")
+                };
+                actions = actions.child(
+                    app_button(
+                        label,
+                        BtnKind::Primary,
+                        true,
+                        false,
+                        None,
+                        None,
+                        move || {
+                            if let Some(cmd) = &action {
+                                c.send(cmd.clone());
+                            } else {
+                                c.open_recovery(id.clone());
+                            }
+                        },
+                    )
+                    .test_id(&action_id),
+                );
+                if let Some(rid) = snap.mapping(mid).and_then(|m| m.recovery_run_id.as_ref()) {
+                    actions = actions.child(
+                        super::run_details_link(&ctrl, mid, rid, S_COMPACT)
+                            .test_id(&format!("attn-show-run-{mid}")),
+                    );
+                    if !archive_held && *cause_kind == RecoveryCauseKind::Interrupted {
+                        let c = ctrl.clone();
+                        let mapping_id = mid.clone();
+                        let run_id = rid.clone();
                         actions = actions.child(
                             app_button(
-                                "Review archive…",
-                                BtnKind::Primary,
+                                "Show recovery copies",
+                                BtnKind::Default,
                                 true,
                                 false,
                                 None,
                                 None,
-                                move || c1.open_recovery(id.clone()),
+                                move || c.open_run_inspection(mapping_id.clone(), run_id.clone()),
                             )
-                            .test_id(&format!("review-archive-{mid}")),
+                            .test_id(&format!("attn-show-recovery-copies-{mid}")),
                         );
-                    }
-                    RecoveryCauseKind::Interrupted => {
-                        let id_run = mid.clone();
-                        let rid_run = rid.clone();
-                        let id_copies = mid.clone();
-                        let rid_copies = rid;
-                        actions = actions
-                            .child(
-                                app_button(
-                                    "Start recovery…",
-                                    BtnKind::Primary,
-                                    true,
-                                    false,
-                                    None,
-                                    None,
-                                    move || c1.open_recovery(id.clone()),
-                                )
-                                .test_id(&format!("start-recovery-{mid}")),
-                            )
-                            .child(
-                                app_button(
-                                    "Show run",
-                                    BtnKind::Default,
-                                    true,
-                                    false,
-                                    None,
-                                    None,
-                                    move || c2.open_run_inspection(id_run.clone(), rid_run.clone()),
-                                )
-                                .test_id(&format!("attn-show-run-{mid}")),
-                            )
-                            .child(
-                                app_button(
-                                    "Show recovery copies",
-                                    BtnKind::Default,
-                                    true,
-                                    false,
-                                    None,
-                                    None,
-                                    move || {
-                                        c3.open_run_inspection(
-                                            id_copies.clone(),
-                                            rid_copies.clone(),
-                                        )
-                                    },
-                                )
-                                .test_id(&format!("attn-show-recovery-copies-{mid}")),
-                            );
-                    }
-                    RecoveryCauseKind::DeletionLimit => {
-                        let id_chk = mid.clone();
-                        let id_run = mid.clone();
-                        actions = actions
-                            .child(app_button(
-                                "Show run",
-                                BtnKind::Default,
-                                true,
-                                false,
-                                None,
-                                None,
-                                move || c2.open_run_inspection(id_run.clone(), rid.clone()),
-                            ))
-                            .child(app_button(
-                                "Check again",
-                                BtnKind::Primary,
-                                true,
-                                false,
-                                None,
-                                None,
-                                move || c1.send(UiCommand::CheckAgain(id_chk.clone())),
-                            ));
-                    }
-                    RecoveryCauseKind::EarlierSyncRunning => {
-                        let id_run = mid.clone();
-                        actions = actions
-                            .child(app_button(
-                                "Stop it",
-                                BtnKind::Primary,
-                                true,
-                                false,
-                                None,
-                                None,
-                                move || c1.send(UiCommand::StopRun(id.clone())),
-                            ))
-                            .child(app_button(
-                                "Show details",
-                                BtnKind::Default,
-                                true,
-                                false,
-                                None,
-                                None,
-                                move || c2.open_run_inspection(id_run.clone(), rid.clone()),
-                            ));
                     }
                 }
             }
@@ -411,11 +335,8 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
             if let Some(mid) = &item.mapping_id {
                 let c_finder = ctrl.clone();
                 let c_cloud = ctrl.clone();
-                let c_run = ctrl.clone();
                 let c_rev = ctrl.clone();
                 let id_rev = mid.clone();
-                let id_run = mid.clone();
-                let rid = conflict_run_id_for(snap, mid);
                 let local_p = snap
                     .mapping(mid)
                     .map(|m| m.local_path.clone())
@@ -453,18 +374,6 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
                     ))
                     .child(
                         app_button(
-                            "Show run",
-                            BtnKind::Default,
-                            true,
-                            false,
-                            None,
-                            None,
-                            move || c_run.open_run_inspection(id_run.clone(), rid.clone()),
-                        )
-                        .test_id(&format!("attn-show-run-{mid}")),
-                    )
-                    .child(
-                        app_button(
                             "Mark as reviewed",
                             BtnKind::Default,
                             true,
@@ -475,6 +384,16 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
                         )
                         .test_id(&format!("mark-reviewed-{mid}")),
                     );
+                if let Some(rid) = snap
+                    .mapping(mid)
+                    .and_then(|m| m.unreviewed_conflicts.as_ref())
+                    .map(|run| &run.run_id)
+                {
+                    actions = actions.child(
+                        super::run_details_link(&ctrl, mid, rid, S_COMPACT)
+                            .test_id(&format!("attn-show-run-{mid}")),
+                    );
+                }
             }
         }
         AttentionKind::LowSpaceAdvisory {
@@ -547,14 +466,11 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
 
         let latest_run_id = checklist
             .and_then(|rc| rc.latest_run_id.clone())
-            .unwrap_or_else(|| latest_run_id_for(&snap, &m.id));
+            .or_else(|| m.recovery_run_id.clone());
 
         let c_back = ctrl.clone();
-        let c_log = ctrl.clone();
         let c_run = ctrl.clone();
         let c_keep = ctrl.clone();
-        let id_log = m.id.clone();
-        let rid_log = latest_run_id.clone();
         let id_run = m.id.clone();
         let id_keep = m.id.clone();
 
@@ -689,17 +605,10 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                                     .text_size(px(S_COMPACT))
                                     .text_color(p.fg),
                             )
-                            .child(link_button(
-                                if m.filter_migration_held || m.archive_move_held {
-                                    "Show run log"
-                                } else {
-                                    "Show run log and recovery copies"
-                                },
-                                S_COMPACT,
-                                move || {
-                                    c_log.open_run_inspection(id_log.clone(), rid_log.clone());
-                                },
-                            )),
+                            .children(latest_run_id.as_ref().map(|rid| {
+                                super::run_details_link(&ctrl, &m.id, rid, S_COMPACT)
+                                    .test_id("recovery-run-details")
+                            })),
                     ),
             );
 
@@ -724,7 +633,10 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
             );
         }
 
-        if !m.archive_move_held && !copies_list.is_empty() {
+        if !m.archive_move_held
+            && !copies_list.is_empty()
+            && let Some(run_id) = latest_run_id.as_ref()
+        {
             let mut copies_section = view()
                 .flex_col()
                 .gap(px(4.0))
@@ -734,7 +646,7 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                 .child(card_title("Recovery copies"));
             for copy_item in &copies_list {
                 let c_cp = ctrl.clone();
-                let rid = latest_run_id.clone();
+                let rid = run_id.clone();
                 let rel = copy_item.relative_path.clone();
                 let is_remote = copy_item.is_remote;
                 copies_section = copies_section.child(
@@ -916,7 +828,7 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                 .child(text(if archive {
                     "Finish archive checks the saved files and completes the archive. Put the moved files back returns them to available names in the synced folder."
                 } else {
-                    "The run log lists files moved to Google Drive Recovery. Finish excluding to apply the new selection, or put the moved files back to keep the previous selection."
+                    "The moved files are in Google Drive Recovery. Finish excluding to apply the new selection, or put the moved files back to keep the previous selection."
                 }).text_color(p.fg).pt(px(8.0)))
                 .child(actions);
         } else {
@@ -982,9 +894,9 @@ pub fn recovery_view(ctrl: AppController, mapping_id: MappingId) -> impl IntoEle
                 );
         }
 
-        if !m.filter_migration_held && !m.archive_move_held {
+        if !m.filter_migration_held && !m.archive_move_held && !copies_list.is_empty() {
             body = body.child(
-                text("To get back a file: choose it in Show run log and recovery copies, then Copy to inspection folder…. FolderSync never puts it back into the synced folder for you.")
+                text("To review a preserved file, choose Copy to inspection folder…. You can open the full record in Run details.")
                     .text_size(px(S_SMALL))
                     .text_color(p.muted)
                     .pt(px(8.0)),
@@ -1033,6 +945,7 @@ fn check_line(icon_kind: IconKind, tint: AdaptiveColor, line: &str) -> View {
 #[test]
 fn attention_opens_the_last_engine_run_when_skips_lead_history() {
     use crate::{contract::DemoPreset, demo::DemoSource};
+    use sync_core::RunId;
 
     let mut snap = DemoSource::new(DemoPreset::AllStates).snapshot();
     let mapping = snap
@@ -1052,14 +965,20 @@ fn attention_opens_the_last_engine_run_when_skips_lead_history() {
     skip.can_inspect = false;
     mapping.last_engine_run_id = Some(engine.run_id.clone());
     mapping.recent_runs = vec![skip, engine.clone()];
-    assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
+    assert_eq!(
+        snap.mapping(&id).unwrap().latest_inspectable_run_id(),
+        Some(&engine.run_id)
+    );
     let mapping = snap
         .mappings
         .iter_mut()
         .find(|mapping| mapping.id == id)
         .unwrap();
     mapping.recent_runs.truncate(1);
-    assert_eq!(latest_run_id_for(&snap, &id), engine.run_id);
+    assert_eq!(
+        snap.mapping(&id).unwrap().latest_inspectable_run_id(),
+        Some(&engine.run_id)
+    );
 }
 
 #[cfg(test)]

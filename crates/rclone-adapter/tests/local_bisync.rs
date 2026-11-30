@@ -18,8 +18,8 @@ use std::{
 use rclone_adapter::{
     BackupDir2, BisyncMarker, BisyncRequest, EngineIdentity, InitPreference, LaunchError, LogEvent,
     LsJsonRequest, Outcome, Path2, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
-    RunHandle, RunMode, SpawnOptions, check_filtered, classify_run_outcome, pinned_binary_path,
-    qualify_binary, render_move_filter, sha256_file,
+    RunHandle, RunMode, SpawnOptions, check_filtered, classify_run_outcome, minimal_isolated_env,
+    pinned_binary_path, qualify_binary, render_move_filter, sha256_file,
 };
 use sha2::{Digest, Sha256};
 
@@ -202,6 +202,129 @@ fn assert_trees_match_truth(ws: &TempWorkspace, expected: &BTreeMap<String, Stri
     let h2 = tree_hashes(&ws.path2);
     assert_eq!(&h1, expected, "path1 does not match truth set");
     assert_eq!(&h2, expected, "path2 does not match truth set");
+}
+
+#[test]
+fn pinned_drive_backend_exposes_the_upload_limit_flag() {
+    let Some(engine) =
+        qualified_pinned_engine("pinned_drive_backend_exposes_the_upload_limit_flag")
+    else {
+        return;
+    };
+    let ws = TempWorkspace::new("drive-option");
+    let help = Command::new(engine.path())
+        .args(["help", "backend", "drive", "--config"])
+        .arg(&ws.config_path)
+        .env_clear()
+        .envs(minimal_isolated_env(Some(&ws.root)))
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--drive-stop-on-upload-limit"));
+}
+
+#[cfg(unix)]
+#[test]
+fn first_sync_path1_continues_after_a_partial_transfer_without_replacing_uploaded_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Substitute a deterministic, local transfer cutoff for a remote upload
+    // rejection, without changing the actual initial bisync mode or workdir.
+    struct PartialTransfer;
+    impl ProcessRunner for PartialTransfer {
+        fn spawn(
+            &self,
+            spec: &ProcessSpec,
+            options: SpawnOptions,
+        ) -> Result<RunHandle, ProcessError> {
+            let mut spec = spec.clone();
+            spec.args.extend(
+                ["--max-transfer=32B", "--cutoff-mode=soft", "--transfers=1"].map(Into::into),
+            );
+            RealProcessRunner.spawn(&spec, options)
+        }
+    }
+
+    let Some(engine) = qualified_pinned_engine("first_sync_path1_continues_after_partial_transfer")
+    else {
+        return;
+    };
+    let mut ws = TempWorkspace::new("resume-init-path1");
+    let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for marker in [&ws.path1, &ws.path2] {
+        File::options()
+            .write(true)
+            .open(marker.join("RCLONE_TEST"))
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+    }
+    for (index, name) in ["alpha", "bravo", "charlie", "delta"]
+        .into_iter()
+        .enumerate()
+    {
+        write_file(&ws.path1, name, &[b'A' + index as u8; 32]);
+    }
+    let expected = tree_hashes(&ws.path1);
+    let mode = RunMode::Initialize(InitPreference::Path1);
+    let (initial, _, _) = ws.build_request(&engine, mode, 10);
+    let stopped = initial
+        .spawn(&PartialTransfer, SpawnOptions::default())
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(
+        !stopped.exit_status.is_success(),
+        "expected a failed first attempt: {}",
+        stopped.output.stderr_text()
+    );
+    let partial = tree_hashes(&ws.path2);
+    assert!(
+        !partial.is_empty() && partial.len() < expected.len(),
+        "expected a partially populated destination: {partial:?}\n{}",
+        stopped.output.stderr_text()
+    );
+    let already_uploaded: BTreeMap<_, _> = partial
+        .iter()
+        .map(|(name, hash)| {
+            assert_eq!(expected.get(name), Some(hash));
+            let meta = fs::metadata(ws.path2.join(name)).unwrap();
+            (name, (meta.ino(), meta.modified().unwrap()))
+        })
+        .collect();
+
+    let (continued, b1, b2) = ws.build_request(&engine, mode, 10);
+    let (outcome, continued) = run_bisync(&continued);
+    assert_eq!(
+        outcome,
+        Outcome::Success,
+        "{}",
+        continued.output.stderr_text()
+    );
+    assert_trees_match_truth(&ws, &expected);
+    assert!(!b1.exists() || tree_hashes(&b1).is_empty());
+    assert!(!b2.exists() || tree_hashes(&b2).is_empty());
+    for (name, original_metadata) in already_uploaded {
+        let meta = fs::metadata(ws.path2.join(name)).unwrap();
+        assert_eq!((meta.ino(), meta.modified().unwrap()), original_metadata);
+    }
+    let stats = continued
+        .output
+        .lines
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let LogEvent::Structured(event) = rclone_adapter::parse_log_line(&line.text) else {
+                return None;
+            };
+            event.stats
+        })
+        .unwrap();
+    let remaining = (expected.len() - partial.len()) as u64;
+    assert_eq!(
+        (stats.transfers, stats.bytes, stats.deletes),
+        (remaining, 32 * remaining, 0)
+    );
 }
 
 #[test]

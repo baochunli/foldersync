@@ -417,6 +417,9 @@ fn reused_pid_with_different_start_time_is_not_trusted_on_restart() {
             files_transferred: 0,
             first_sync_total_files: None,
             files_already_present: 0,
+            first_sync_total_bytes: None,
+            first_sync_bytes_copied: None,
+            retry_not_before: None,
             bytes_transferred: 0,
             conflict_count: 0,
         };
@@ -550,6 +553,9 @@ fn live_matching_orphan_is_detected_and_blocks_second_job() {
             files_transferred: 0,
             first_sync_total_files: None,
             files_already_present: 0,
+            first_sync_total_bytes: None,
+            first_sync_bytes_copied: None,
+            retry_not_before: None,
             bytes_transferred: 0,
             conflict_count: 0,
         };

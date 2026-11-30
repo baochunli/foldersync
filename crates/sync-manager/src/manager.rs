@@ -18,9 +18,10 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rclone_adapter::{
-    AccountConfigLock, AuthUrlCallback, BackupDir2, InitPreference, LogEvent, LsJsonRequest,
-    Outcome, OutputLimits, OutputLine, Path2, ProcessControl, RealProcessRunner, RunMode,
-    SpawnOptions, StreamKind, classify_run_outcome, parse_log_line,
+    AccountConfigLock, AuthUrlCallback, BackupDir2, BoundedLineBuffer, DRIVE_UPLOAD_LIMIT_MESSAGE,
+    ExitStatusInfo, InitPreference, LogEvent, LsJsonRequest, Outcome, OutputLimits, OutputLine,
+    Path2, ProcessControl, RealProcessRunner, RunMode, SpawnOptions, StreamKind,
+    classify_initialization_outcome, classify_outcome, classify_run_outcome, parse_log_line,
     request::MAX_BANDWIDTH_LIMIT_MIB_S,
 };
 use serde::{Deserialize, Serialize};
@@ -84,9 +85,9 @@ use crate::{
     },
     snapshot::{
         ArchiveState, ArchiveStatus, ChangeCause, ChangeWatchSnapshot,
-        DEFAULT_EVENT_BUFFER_CAPACITY, EventBus, FolderSizeSnapshot, FolderSizeStatus,
-        ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot,
-        StoppedFirstSync,
+        DEFAULT_EVENT_BUFFER_CAPACITY, EventBus, FirstSyncProgress, FolderSizeSnapshot,
+        FolderSizeStatus, ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver,
+        StatusSnapshot, StoppedFirstSync,
     },
     store::{
         AccountRecord, DeviceRecord, GenerationRecord, MappingRecord, RecoveryCaseRecord,
@@ -109,6 +110,7 @@ const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
 const NAME_CHECK_PHASE: &str = "checking_local_names";
 const STOPPED_DETAIL: &str =
     "Stopped. Nothing was lost — the next sync picks up where this one stopped.";
+const UPLOAD_LIMIT_STATUS: &str = "Paused — Google Drive daily upload limit";
 
 fn plain_readiness_label(readiness: Readiness) -> &'static str {
     match readiness {
@@ -1701,6 +1703,7 @@ impl SyncManager {
             config.clock.as_ref(),
             &event_bus,
         )?;
+        reclassify_first_sync_upload_limits(&state_dir, &mut store, config.clock.as_ref())?;
 
         let (archive_originals, archive_problems) =
             recover_setup_archives(&state_dir, &store, volume_probe.as_ref())?;
@@ -3349,7 +3352,8 @@ impl SyncManager {
     }
 
     /// Reads up to `max_lines` lines from a specific run's `output.ndjson` file
-    /// strictly inside `<state_dir>/runs/` (refusing symlinks).
+    /// strictly inside the state directory, newest portion first when reading
+    /// an oversized live or interrupted log. Returned lines are chronological.
     pub fn read_run_log(
         &self,
         run_id: &RunId,
@@ -3362,20 +3366,35 @@ impl SyncManager {
                 next_step: "Select a run from recent history.".to_string(),
             })?;
         let checked = reject_symlinks_under_root("log_path", &self.inner.state_dir, &run.log_path)?;
-        if !checked.exists() {
-            return Ok(Vec::new());
-        }
-        let content = fs::read_to_string(&checked).map_err(|err| ManagerError::Io {
+        let read_error = |err| ManagerError::Io {
             cause: format!("Could not read run log `{}`: {err}.", checked.display()),
             next_step: "Check permissions inside FolderSync's state directory.".to_string(),
-        })?;
-        let lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
-        let cap = max_lines.max(1);
-        if lines.len() > cap {
-            Ok(lines[lines.len() - cap..].to_vec())
-        } else {
-            Ok(lines)
+        };
+        let mut file = match open_work_file(&checked) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(read_error(err)),
+        };
+        // Allow for the separate error reserve and JSON escaping in finalized
+        // capture. Live and unfinalized logs can grow beyond that budget.
+        let budget = 8 * OutputLimits::default().max_captured_bytes() as u64;
+        let len = file.metadata().map_err(read_error)?.len();
+        let start = len.saturating_sub(budget);
+        file.seek(io::SeekFrom::Start(start.saturating_sub(1)))
+            .map_err(read_error)?;
+        let mut reader = BufReader::new(file.take(len.min(budget + 1)));
+        if start > 0 {
+            reader.skip_until(b'\n').map_err(read_error)?;
         }
+        let cap = max_lines.max(1);
+        let mut lines = VecDeque::new();
+        for line in reader.lines() {
+            if lines.len() == cap {
+                lines.pop_front();
+            }
+            lines.push_back(line.map_err(read_error)?);
+        }
+        Ok(lines.into())
     }
 
     /// Lists preserved recovery copies for a specific run (local `backup_dir1`
@@ -6133,6 +6152,7 @@ fn restore_schedules(
             .and_then(|ts| ts.parse::<DateTime<Utc>>().ok())
             .unwrap_or(now);
         let mut schedule = Schedule::new(generation, finished);
+        schedule.quota_retry_at = recent.first().and_then(|run| run.retry_not_before);
         let streak = recent
             .iter()
             .take_while(|run| run.outcome_kind.as_deref() == Some("retryable"))
@@ -6551,6 +6571,7 @@ fn schedule_tick(
                 schedule.hint_at = Some(now);
             }
             let safety_check_due = !stopped
+                && schedule.retry_deadline().is_none()
                 && guard
                     .skip_baselines
                     .get(&mapping.id)
@@ -6558,7 +6579,7 @@ fn schedule_tick(
             let debounce = schedule
                 .pending
                 .as_ref()
-                .filter(|_| live_supported && schedule.retry_at.is_none());
+                .filter(|_| live_supported && schedule.retry_deadline().is_none());
             // Give the account poll one bounded turn before an ordinary fallback.
             // An overdue full safety check still enters the queue immediately.
             let fallback_due =
@@ -6579,20 +6600,36 @@ fn schedule_tick(
                 ),
                 cause,
             )
-        } else if stopped
-            && mapping.state.readiness() == Readiness::NeedsInitialization
+        } else if mapping.state.readiness() == Readiness::NeedsInitialization
             && !guard.scheduling_paused
             && mapping.state.execution == Execution::Idle
+            && matches!(
+                mapping.last_run_outcome,
+                Some(RunOutcome::Stopped | RunOutcome::RetryableFailure)
+            )
         {
             let latest = guard.store.get_latest_run_for_mapping(&mapping.id)?;
             let cases = guard.store.list_open_recovery_cases(&mapping.id)?;
             let Some(run) = stopped_first_sync(&mapping, latest.as_ref(), &cases) else {
                 continue;
             };
-            if first_sync_next_poll(&mapping, run).is_none_or(|due| due > now) {
+            if !cases.is_empty()
+                || first_sync_retry_at(&guard.store, run)?
+                    .or_else(|| {
+                        stopped
+                            .then(|| first_sync_next_poll(&mapping, run))
+                            .flatten()
+                    })
+                    .is_none_or(|due| due > now)
+            {
                 continue;
             }
             let direction = first_sync_direction(run).expect("stopped first sync has a direction");
+            match resume_generation(&guard.store, &mapping, run, direction) {
+                Ok(_) => {}
+                Err(ManagerError::InvalidState { .. }) => continue,
+                Err(err) => return Err(err),
+            }
             (
                 QueuedJobKind::Prepared {
                     generation_id: run.generation_id.clone(),
@@ -7276,10 +7313,14 @@ fn write_run_outcome_json(state_dir: &Path, run: &RunRecord) {
         "files_checked": run.files_checked,
         "files_transferred": run.files_transferred,
         "bytes_transferred": run.bytes_transferred,
+        "first_sync_total_files": run.first_sync_total_files,
+        "first_sync_total_bytes": run.first_sync_total_bytes,
+        "first_sync_bytes_copied": run.first_sync_bytes_copied,
+        "retry_not_before": run.retry_not_before,
         "finished_at": run.finished_at,
     });
     if let Ok(bytes) = serde_json::to_vec_pretty(&outcome_doc)
-        && let Err(err) = write_private_file_under(
+        && let Err(err) = write_private_file_atomic_under(
             "outcome_json",
             state_dir,
             &run.run_dir.join("outcome.json"),
@@ -8059,6 +8100,106 @@ fn first_sync_direction(run: &RunRecord) -> Option<InitPreference> {
     }
 }
 
+fn set_upload_limit_deadline(
+    run: &mut RunRecord,
+    first_seen: Option<&str>,
+    finished: DateTime<Utc>,
+) {
+    let started = run.started_at.parse::<DateTime<Utc>>().ok();
+    let observed = first_seen
+        .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+        .filter(|time| *time <= finished && started.is_none_or(|start| *time >= start))
+        .unwrap_or(finished);
+    run.retry_not_before = run
+        .retry_not_before
+        .filter(|deadline| *deadline > observed)
+        .or_else(|| observed.checked_add_signed(TimeDelta::days(1)));
+}
+
+/// Upgrade only the latest first sync when its saved output positively identifies
+/// the quota. Every unrelated or ambiguous recovery hold stays in place.
+fn reclassify_first_sync_upload_limits(
+    state_dir: &Path,
+    store: &mut SqliteStateStore,
+    clock: &dyn Clock,
+) -> Result<(), ManagerError> {
+    for mut mapping in store.list_mappings()? {
+        if mapping.active_generation_id.is_some()
+            || mapping.state.readiness() != Readiness::RecoveryRequired
+            || mapping.state.execution != Execution::Idle
+        {
+            continue;
+        }
+        let cases = store.list_open_recovery_cases(&mapping.id)?;
+        let [case] = cases.as_slice() else { continue };
+        if case.reason_kind != "incomplete_diagnosis" {
+            continue;
+        }
+        let Some(mut run) = store.get_latest_run_for_mapping(&mapping.id)? else {
+            continue;
+        };
+        if mapping.last_run_id.as_ref() != Some(&run.id)
+            || case.run_id.as_ref() != Some(&run.id)
+            || run.status != "failed"
+            || run.last_verified_phase != "completed"
+            || run.outcome_kind.as_deref() != Some("incomplete_diagnosis")
+        {
+            continue;
+        }
+        let Some(direction) = first_sync_direction(&run) else {
+            continue;
+        };
+        match resume_generation(store, &mapping, &run, direction) {
+            Ok(_) => {}
+            Err(ManagerError::InvalidState { .. }) => continue,
+            Err(err) => return Err(err),
+        }
+        let Some(finished) = run
+            .finished_at
+            .as_deref()
+            .and_then(|time| time.parse().ok())
+        else {
+            continue;
+        };
+        let Some(lines) = saved_run_output(state_dir, &run) else {
+            continue;
+        };
+        let mut capture = BoundedLineBuffer::new(OutputLimits::default());
+        for line in lines {
+            capture.push(line);
+        }
+        let outcome = classify_outcome(
+            ExitStatusInfo {
+                code: run.exit_code,
+                signal: run.exit_signal,
+            },
+            &capture.into_captured().diagnostic_events,
+            false,
+        );
+        let Outcome::DriveUploadLimit { first_seen_at } = &outcome else {
+            continue;
+        };
+        set_upload_limit_deadline(&mut run, first_seen_at.as_deref(), finished);
+        let (core_outcome, kind, detail, _, _) = map_adapter_outcome(&outcome);
+        run.outcome_kind = Some(kind.to_owned());
+        run.outcome_detail = Some(detail.clone());
+        mapping.state = apply_event(
+            mapping.state,
+            ObservedEvent::RecoveryCompleted {
+                next_readiness: sync_core::PostRecoveryReadiness::NeedsInitialization,
+            },
+        )
+        .state;
+        mapping.last_run_outcome = Some(core_outcome);
+        mapping.last_run_summary_text = Some(detail);
+        mapping.updated_at = clock.now_rfc3339();
+
+        write_run_outcome_json(state_dir, &run);
+        store.reclassify_first_sync_upload_limit(&run, &mapping, case)?;
+    }
+    Ok(())
+}
+
 fn first_sync_was_stopped(run: &RunRecord) -> bool {
     matches!(run.outcome_kind.as_deref(), Some("stopped" | "first_sync_stopped" | "canceled_before_spawn"))
         // Earlier versions persisted the signal and mode but no separate user
@@ -8102,6 +8243,29 @@ fn first_sync_next_poll(mapping: &MappingRecord, run: &RunRecord) -> Option<Date
         Schedule::new(run.generation_id.clone(), finished)
             .next_poll(mapping.schedule_interval_secs),
     )
+}
+
+fn first_sync_retry_at(
+    store: &SqliteStateStore,
+    run: &RunRecord,
+) -> Result<Option<DateTime<Utc>>, ManagerError> {
+    let mut due = run.retry_not_before;
+    if run.outcome_kind.as_deref() == Some("retryable")
+        && let Some(finished) = run
+            .finished_at
+            .as_deref()
+            .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+    {
+        let streak = store
+            .retry_runs(&run.generation_id)?
+            .iter()
+            .take_while(|attempt| attempt.outcome_kind.as_deref() == Some("retryable"))
+            .count() as u32;
+        due = due.max(Some(
+            finished + backoff(streak.clamp(1, MAX_RETRY_COUNT), run.id.as_str()),
+        ));
+    }
+    Ok(due)
 }
 
 fn resume_state_error(mapping: &MappingRecord, cause: &str) -> ManagerError {
@@ -8360,7 +8524,29 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                 .then(|| run.outcome_detail.clone())
                 .flatten(),
         });
-        if let Some(stopped) = &stopped_first_sync
+        let first_sync_progress = resume_run.map(|run| FirstSyncProgress {
+            files_copied: run
+                .files_already_present
+                .saturating_add(run.files_transferred),
+            total_files: run.first_sync_total_files,
+            bytes_copied: run.first_sync_bytes_copied,
+            total_bytes: run.first_sync_total_bytes,
+        });
+        let upload_limit_resume_at = latest_run
+            .as_ref()
+            .filter(|run| {
+                run.finished_at.is_some()
+                    && open_cases.is_empty()
+                    && matches!(
+                        m.state.readiness(),
+                        Readiness::NeedsInitialization | Readiness::Ready
+                    )
+                    && m.state.execution == Execution::Idle
+            })
+            .and_then(|run| run.retry_not_before);
+        if upload_limit_resume_at.is_some() {
+            text = UPLOAD_LIMIT_STATUS.to_owned();
+        } else if let Some(stopped) = &stopped_first_sync
             && m.last_run_outcome != Some(RunOutcome::Stopped)
         {
             text = stopped.status_text();
@@ -8393,7 +8579,16 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                 && m.active_generation_id.as_ref() == Some(&schedule.generation)
                 && !guard.storage_blocked_mappings.contains(&m.id)
         });
-        let retry_at = schedule.and_then(|schedule| schedule.retry_at);
+        let first_sync_automatic = !scheduling_paused
+            && m.state.intent == Intent::Enabled
+            && m.state.readiness() == Readiness::NeedsInitialization
+            && open_cases.is_empty()
+            && !guard.storage_blocked_mappings.contains(&m.id);
+        let retry_at = if first_sync_automatic && let Some(run) = resume_run {
+            first_sync_retry_at(store, run)?
+        } else {
+            schedule.and_then(Schedule::retry_deadline)
+        };
         let stopped = m.last_run_outcome == Some(RunOutcome::Stopped);
         let change_watch_unavailable_reason = if schedule.is_some() && !stopped {
             change_detection::fallback_reason(guard, &m, clock.now_utc(), !open_cases.is_empty())?
@@ -8417,11 +8612,9 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                 })
             })
             .or_else(|| {
-                if !scheduling_paused
-                    && m.state.intent == Intent::Enabled
-                    && m.state.readiness() == Readiness::NeedsInitialization
+                if first_sync_automatic
+                    && retry_at.is_none()
                     && m.last_run_outcome == Some(RunOutcome::Stopped)
-                    && !guard.storage_blocked_mappings.contains(&m.id)
                 {
                     resume_run.and_then(|run| first_sync_next_poll(&m, run))
                 } else {
@@ -8442,10 +8635,11 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                     return None;
                 }
                 Some(ChangeWatchSnapshot {
-                    pending_at: schedule
-                        .pending
-                        .as_ref()
-                        .map(|pending| schedule.retry_at.unwrap_or_else(|| pending.due_at())),
+                    pending_at: schedule.pending.as_ref().map(|pending| {
+                        schedule
+                            .retry_deadline()
+                            .unwrap_or_else(|| pending.due_at())
+                    }),
                     local_checked_at: schedule.local_checked_at,
                     drive_checked_at: drive.last_checked,
                 })
@@ -8508,6 +8702,7 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             schedule_interval_secs: m.schedule_interval_secs,
             next_poll_at,
             retry_at,
+            upload_limit_resume_at,
             change_watch,
             change_watch_unavailable_reason: change_watch_unavailable_reason.map(str::to_owned),
             active_generation_id: m.active_generation_id,
@@ -8517,6 +8712,10 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             last_run_completed_at: m.last_run_completed_at,
             last_run_summary: m.last_run_summary_text,
             stopped_first_sync,
+            first_sync_progress,
+            recovery_run_id: archive_case
+                .or_else(|| open_cases.first())
+                .and_then(|case| case.run_id.clone()),
             unreviewed_conflict_run_id: m.unreviewed_conflict_run_id,
             unreviewed_conflict_paths,
             exclusions: m.exclusions,
@@ -10071,6 +10270,27 @@ fn prepare_run_locked(
             run.files_already_present
                 .saturating_add(run.files_transferred)
         }),
+        first_sync_total_bytes: match first_sync {
+            Some(FirstSyncRequest::Fresh { inventory }) => Some(inventory.bytes),
+            Some(FirstSyncRequest::Resume(run)) => run.first_sync_total_bytes,
+            None => None,
+        },
+        first_sync_bytes_copied: resume_from.and_then(|run| run.first_sync_bytes_copied),
+        // A manual attempt can start during the wait. It does not reset an
+        // outstanding Drive quota window if it hits the same failure again.
+        retry_not_before: resume_from
+            .and_then(|run| run.retry_not_before)
+            .or_else(|| {
+                if matches!(purpose, RunPurpose::Bisync(RunMode::Normal)) {
+                    guard
+                        .schedules
+                        .get(&mapping.id)
+                        .and_then(|schedule| schedule.quota_retry_at)
+                } else {
+                    None
+                }
+            })
+            .filter(|deadline| *deadline > inner.clock.now_utc()),
         bytes_transferred: 0,
         conflict_count: 0,
     };
@@ -10230,6 +10450,7 @@ fn abort_before_spawn_locked(inner: &ManagerInner, guard: &mut SharedState, mut 
 
     if let Some(schedule) = guard.schedules.get_mut(&run.mapping_id) {
         schedule.finish(inner.clock.now_utc(), false, run.id.as_str());
+        schedule.quota_retry_at = run.retry_not_before;
         schedule.hint_at = None;
     }
     let _ = publish_updated_snapshot(inner, guard);
@@ -10267,6 +10488,9 @@ fn abort_endpoint_check_failed_locked(
     run.outcome_kind = Some(outcome_kind.to_string());
     run.outcome_detail = Some(err.cause());
     run.last_verified_phase = "pre_spawn_endpoint_check_failed".to_string();
+    if outcome_kind != "retryable" {
+        run.retry_not_before = None;
+    }
 
     let updated_mapping = match guard.store.get_mapping(&run.mapping_id) {
         Ok(Some(mut mapping)) => {
@@ -10314,6 +10538,7 @@ fn abort_endpoint_check_failed_locked(
             outcome_kind == "retryable",
             run.id.as_str(),
         );
+        schedule.quota_retry_at = run.retry_not_before;
     }
     let _ = publish_updated_snapshot(inner, guard);
     if outcome_kind == "preflight_failed" {
@@ -11050,6 +11275,8 @@ fn execute_prepared_job(
         Ok(Some(inventory)) => {
             run.first_sync_total_files = Some(inventory.total_files);
             run.files_already_present = inventory.files_already_present;
+            run.first_sync_total_bytes = inventory.total_bytes;
+            run.first_sync_bytes_copied = Some(inventory.bytes_already_present);
             bytes_already_present = inventory.bytes_already_present;
             expected = inventory.total_bytes.map(|bytes| RunInventory {
                 files: inventory.total_files,
@@ -11279,18 +11506,24 @@ fn execute_prepared_job(
 
     match wait_res {
         Ok(run_out) => {
-            // Recount local fixtures when a stopped process exits before its
-            // final stats interval. A Drive stop completes from recorded
-            // evidence. Resume gets a fresh verified count.
-            let observe_stopped = prepared.is_init && drive.is_none() && {
+            let classified = if prepared.is_init {
+                classify_initialization_outcome(&run_out)
+            } else {
+                classify_run_outcome(&run_out)
+            };
+            // Recount after a Drive limit, or for a stopped local fixture
+            // that may have exited before its final stats interval.
+            let observe_partial = prepared.is_init && {
                 let guard = inner.state.lock().unwrap();
                 !guard.shutdown
-                    && guard
-                        .active_run
-                        .as_ref()
-                        .is_some_and(|active| active.stop_requested && !active.volume_lost)
+                    && guard.active_run.as_ref().is_some_and(|active| {
+                        !active.volume_lost
+                            && ((active.stop_requested && drive.is_none())
+                                || (!active.stop_requested
+                                    && matches!(&classified, Outcome::DriveUploadLimit { .. })))
+                    })
             };
-            let stopped_inventory = if observe_stopped {
+            let partial_inventory = if observe_partial {
                 inspect_resume_subset(
                     inner,
                     &prepared.mapping,
@@ -11315,7 +11548,8 @@ fn execute_prepared_job(
                 resume,
                 run_out,
                 RunCompletionEvidence {
-                    stopped_inventory,
+                    classified,
+                    partial_inventory,
                     local_checkpoint,
                     remote_version,
                     change_environment,
@@ -11477,6 +11711,13 @@ fn map_adapter_outcome(
             Vec::new(),
             None,
         ),
+        Outcome::DriveUploadLimit { .. } => (
+            RunOutcome::RetryableFailure,
+            "drive_upload_limit",
+            DRIVE_UPLOAD_LIMIT_MESSAGE.to_owned(),
+            Vec::new(),
+            None,
+        ),
         Outcome::AuthFailure { reason } => (
             RunOutcome::AuthenticationFailure,
             "auth_failure",
@@ -11616,45 +11857,65 @@ fn first_sync_transfer_counts(
     (checked, transferred.max(copied.len() as u64), bytes)
 }
 
-fn read_interrupted_first_sync_progress(state_dir: &Path, run: &mut RunRecord) {
+fn saved_run_output(state_dir: &Path, run: &RunRecord) -> Option<impl Iterator<Item = OutputLine>> {
     #[derive(Deserialize)]
     struct LoggedLine {
         raw: String,
+        #[serde(default)]
+        truncated: bool,
     }
 
-    if first_sync_direction(run).is_none()
-        || reject_symlinks_under_root("first-sync log", state_dir, &run.log_path).is_err()
-    {
-        return;
+    validate_safe_path_id("run ID", run.id.as_str()).ok()?;
+    let expected = state_dir
+        .join("runs")
+        .join(run.id.as_str())
+        .join("output.ndjson");
+    let expected = reject_symlinks_under_root("saved run log", state_dir, &expected).ok()?;
+    if run.log_path != expected {
+        return None;
     }
-    let Ok(file) = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&run.log_path)
-    else {
-        return;
-    };
-    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        .open(expected)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(
+        BufReader::new(file.take(128 * 1024 * 1024))
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| {
+                let line: LoggedLine = serde_json::from_str(&line).ok()?;
+                Some(OutputLine {
+                    stream: StreamKind::Stderr,
+                    text: line.raw,
+                    truncated: line.truncated,
+                })
+            }),
+    )
+}
+
+fn read_interrupted_first_sync_progress(state_dir: &Path, run: &mut RunRecord) {
+    if first_sync_direction(run).is_none() {
         return;
     }
+    let Some(lines) = saved_run_output(state_dir, run) else {
+        return;
+    };
     // Startup can recover an observed count even if rclone died between
     // statistics intervals. A verified inventory supersedes it on Resume.
-    let lines = BufReader::new(file.take(128 * 1024 * 1024))
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| {
-            serde_json::from_str::<LoggedLine>(&line)
-                .ok()
-                .map(|line| line.raw)
-        });
-    let (checked, transferred, bytes) = first_sync_transfer_counts(lines, true);
+    let (checked, transferred, bytes) =
+        first_sync_transfer_counts(lines.map(|line| line.text), true);
     run.files_checked = run.files_checked.max(checked);
     run.files_transferred = run.files_transferred.max(transferred);
     run.bytes_transferred = run.bytes_transferred.max(bytes);
 }
 
 struct RunCompletionEvidence {
-    stopped_inventory: Option<ResumeInventory>,
+    classified: Outcome,
+    partial_inventory: Option<ResumeInventory>,
     local_checkpoint: Option<LocalCheckpoint>,
     remote_version: Option<i64>,
     change_environment: u64,
@@ -11671,7 +11932,8 @@ fn finalize_completed_run(
     evidence: RunCompletionEvidence,
 ) {
     let RunCompletionEvidence {
-        stopped_inventory,
+        classified,
+        partial_inventory,
         local_checkpoint,
         remote_version,
         change_environment,
@@ -11713,7 +11975,6 @@ fn finalize_completed_run(
         );
     }
 
-    let classified = classify_run_outcome(&run_out);
     let volume = observe_binding(inner.volume_probe.as_ref(), &mapping.local_binding);
     let mut guard = inner.state.lock().unwrap();
     let already_timed_out = guard
@@ -11780,10 +12041,12 @@ fn finalize_completed_run(
         };
 
     if is_init
-        && core_outcome == RunOutcome::Stopped
-        && let Some(inventory) = stopped_inventory
+        && (core_outcome == RunOutcome::Stopped || outcome_kind == "drive_upload_limit")
+        && let Some(inventory) = partial_inventory
     {
         run.first_sync_total_files = Some(inventory.total_files);
+        run.first_sync_total_bytes = inventory.total_bytes;
+        run.first_sync_bytes_copied = Some(inventory.bytes_already_present);
         // The verified destination count supersedes transfer counters, which
         // may count marker work or lag behind the last completed copy.
         files_transferred = inventory
@@ -11792,6 +12055,19 @@ fn finalize_completed_run(
         run.files_already_present = run
             .files_already_present
             .min(inventory.files_already_present);
+    }
+    if is_init && core_outcome == RunOutcome::Success {
+        run.first_sync_bytes_copied = run.first_sync_total_bytes;
+    }
+    let finished = inner.clock.now_utc();
+    if outcome_kind == "drive_upload_limit"
+        && let Outcome::DriveUploadLimit { first_seen_at } = &classified
+    {
+        set_upload_limit_deadline(&mut run, first_seen_at.as_deref(), finished);
+    } else if core_outcome == RunOutcome::RetryableFailure || core_outcome == RunOutcome::Stopped {
+        run.retry_not_before = run.retry_not_before.filter(|deadline| *deadline > finished);
+    } else {
+        run.retry_not_before = None;
     }
     let now = inner.clock.now_rfc3339();
     run.status = match core_outcome {
@@ -11971,6 +12247,7 @@ fn finalize_completed_run(
             schedule.pending = None;
         }
         schedule.finish(now, outcome_kind == "retryable", run.id.as_str());
+        schedule.quota_retry_at = run.retry_not_before;
         if core_outcome == RunOutcome::Stopped {
             schedule.hint_at = None;
         }

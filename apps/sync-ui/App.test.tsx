@@ -4,6 +4,34 @@ import { expect, open, test } from "nsh/test";
 
 const DESKTOP = { width: 1120, height: 760, platform: "macos" as const };
 
+test("The same interrupted run opens from Overview, Detail, Attention, Recovery, and Activity", async () => {
+  const app = await open(".", DESKTOP);
+  const checkRun = async (target: string) => {
+    await app.press(target);
+    const details = app.texts().join("\n");
+    expect(details).toContain("Run details · Teaching");
+    expect(details).toContain("The sync was interrupted before it could finish.");
+    expect(details).toContain("09:14:19");
+    expect(details).toContain("Key errors");
+    expect(details).toContain("Lectures/week-04-slides.pdf");
+    expect(details).toContain("Run log");
+    expect(details).toContain("Next step");
+    expect(app.enabled("id:copy-run-details")).toBe(true);
+  };
+
+  await checkRun("id:overview-run-details-teaching");
+  await app.press("id:nav-overview");
+  await app.press("id:open-detail-teaching");
+  await checkRun("id:detail-last-run-teaching");
+  await app.press("id:nav-attention");
+  await checkRun("id:attn-show-run-teaching");
+  await app.press("id:nav-attention");
+  await app.press("id:start-recovery-teaching");
+  await checkRun("id:recovery-run-details");
+  await app.press("id:nav-activity");
+  await checkRun("id:activity-run-details-1");
+});
+
 test("Sync all shows queued folders immediately on Overview", async () => {
   const app = await open(".", DESKTOP);
   expect(app.shows("id:overview-queued")).toBe(false);

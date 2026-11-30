@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rclone_adapter::ProcessStartTime;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 11;
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 
 struct Migration {
     version: i64,
@@ -248,6 +248,15 @@ CREATE INDEX idx_engine_runs_mapping_started ON runs(mapping_id, started_at DESC
     WHERE status <> 'skipped_unchanged';
 "#,
     },
+    Migration {
+        version: 12,
+        name: "first_sync_continuation",
+        sql: r#"
+ALTER TABLE runs ADD COLUMN first_sync_total_bytes INTEGER;
+ALTER TABLE runs ADD COLUMN first_sync_bytes_copied INTEGER;
+ALTER TABLE runs ADD COLUMN retry_not_before TEXT;
+"#,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +375,13 @@ pub struct RunRecord {
     pub first_sync_total_files: Option<u64>,
     #[serde(default)]
     pub files_already_present: u64,
+    #[serde(default)]
+    pub first_sync_total_bytes: Option<u64>,
+    /// Bytes verified on the first-sync destination, when an inventory is available.
+    #[serde(default)]
+    pub first_sync_bytes_copied: Option<u64>,
+    #[serde(default)]
+    pub retry_not_before: Option<DateTime<Utc>>,
     pub bytes_transferred: u64,
     pub conflict_count: u64,
 }
@@ -1180,7 +1196,8 @@ impl SqliteStateStore {
                     engine_version, engine_sha256, engine_platform,
                     exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                     last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                    first_sync_total_files, files_already_present, first_sync_total_bytes,
+                    first_sync_bytes_copied, retry_not_before
              FROM runs WHERE generation_id = ?1 AND finished_at IS NOT NULL
                AND (child_pid IS NOT NULL OR last_verified_phase IN
                     ('pre_spawn_endpoint_check_failed', 'aborted_pre_spawn'))
@@ -1543,11 +1560,12 @@ impl SqliteStateStore {
                     engine_version, engine_sha256, engine_platform,
                     exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                     last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26, ?27, ?28, ?29, ?30, ?31
+                    ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34
                 )",
                 params![
                     run.id.as_str(),
@@ -1583,6 +1601,9 @@ impl SqliteStateStore {
                     run.conflict_count as i64,
                     run.first_sync_total_files.map(|n| n as i64),
                     run.files_already_present as i64,
+                    run.first_sync_total_bytes.map(|n| n as i64),
+                    run.first_sync_bytes_copied.map(|n| n as i64),
+                    run.retry_not_before.map(|time| time.to_rfc3339()),
                 ],
             )
             .map_err(|e| storage_err("Failed to persist run-start row", e))?;
@@ -1639,10 +1660,19 @@ impl SqliteStateStore {
     }
 
     pub(crate) fn update_first_sync_progress(&self, run: &RunRecord) -> Result<(), ManagerError> {
-        self.conn.execute(
-            "UPDATE runs SET first_sync_total_files = ?2, files_already_present = ?3 WHERE id = ?1",
-            params![run.id.as_str(), run.first_sync_total_files.map(|n| n as i64), run.files_already_present as i64],
-        ).map_err(|err| storage_err("Failed to record first-sync progress", err))?;
+        self.conn
+            .execute(
+                "UPDATE runs SET first_sync_total_files = ?2, files_already_present = ?3,
+                first_sync_total_bytes = ?4, first_sync_bytes_copied = ?5 WHERE id = ?1",
+                params![
+                    run.id.as_str(),
+                    run.first_sync_total_files.map(|n| n as i64),
+                    run.files_already_present as i64,
+                    run.first_sync_total_bytes.map(|n| n as i64),
+                    run.first_sync_bytes_copied.map(|n| n as i64),
+                ],
+            )
+            .map_err(|err| storage_err("Failed to record first-sync progress", err))?;
         Ok(())
     }
 
@@ -1722,6 +1752,11 @@ impl SqliteStateStore {
             conflict_count: row.get::<_, i64>(28)? as u64,
             first_sync_total_files: row.get::<_, Option<i64>>(29)?.map(|n| n as u64),
             files_already_present: row.get::<_, i64>(30)? as u64,
+            first_sync_total_bytes: row.get::<_, Option<i64>>(31)?.map(|n| n as u64),
+            first_sync_bytes_copied: row.get::<_, Option<i64>>(32)?.map(|n| n as u64),
+            retry_not_before: row
+                .get::<_, Option<String>>(33)?
+                .and_then(|time| time.parse().ok()),
         })
     }
 
@@ -1734,7 +1769,8 @@ impl SqliteStateStore {
                         engine_version, engine_sha256, engine_platform,
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                  FROM runs WHERE id = ?1 AND status <> 'skipped_unchanged'",
                 params![run_id.as_str()],
                 Self::map_run_row,
@@ -1753,7 +1789,8 @@ impl SqliteStateStore {
                         engine_version, engine_sha256, engine_platform,
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                  FROM runs WHERE status IN ('starting', 'running') ORDER BY started_at ASC",
             )
             .map_err(|e| storage_err("Failed to query unfinished runs", e))?;
@@ -1774,7 +1811,8 @@ impl SqliteStateStore {
                         engine_version, engine_sha256, engine_platform,
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                  FROM runs WHERE status NOT IN ('starting', 'running', 'skipped_unchanged') ORDER BY started_at DESC",
             )
             .map_err(|e| storage_err("Failed to query terminal runs", e))?;
@@ -1798,7 +1836,8 @@ impl SqliteStateStore {
                         engine_version, engine_sha256, engine_platform,
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                  FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
                  ORDER BY started_at DESC, rowid DESC",
             )
@@ -1825,7 +1864,8 @@ impl SqliteStateStore {
                         engine_version, engine_sha256, engine_platform,
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                  FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
                  ORDER BY started_at DESC, rowid DESC LIMIT ?2",
             )
@@ -1853,7 +1893,8 @@ impl SqliteStateStore {
                         engine_version, engine_sha256, engine_platform,
                         exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
-                        first_sync_total_files, files_already_present
+                        first_sync_total_files, files_already_present, first_sync_total_bytes,
+                        first_sync_bytes_copied, retry_not_before
                  FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
                  ORDER BY started_at DESC, rowid DESC LIMIT 1",
                 params![mapping_id.as_str()],
@@ -1930,7 +1971,8 @@ impl SqliteStateStore {
                 engine_version, engine_sha256, engine_platform, exit_code, exit_signal,
                 outcome_kind, outcome_detail, conflict_paths_json, last_verified_phase,
                 files_checked, files_transferred, bytes_transferred, conflict_count,
-                first_sync_total_files, files_already_present, last_full_check_at
+                first_sync_total_files, files_already_present, first_sync_total_bytes,
+                first_sync_bytes_copied, retry_not_before, last_full_check_at
              FROM runs WHERE mapping_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2",
             )
             .map_err(failure)?;
@@ -1941,7 +1983,7 @@ impl SqliteStateStore {
                         id: RunId::new(row.get::<_, String>(0)?),
                         mapping_id: MappingId::new(row.get::<_, String>(1)?),
                         checked_at: row.get(5)?,
-                        last_full_check_at: row.get(31)?,
+                        last_full_check_at: row.get(34)?,
                     }))
                 } else {
                     Ok(RunHistoryEntry::Engine(Box::new(Self::map_run_row(row)?)))
@@ -2088,7 +2130,10 @@ impl SqliteStateStore {
                 bytes_transferred = ?12,
                 conflict_count = ?13,
                 first_sync_total_files = ?14,
-                files_already_present = ?15
+                files_already_present = ?15,
+                first_sync_total_bytes = ?16,
+                first_sync_bytes_copied = ?17,
+                retry_not_before = ?18
              WHERE id = ?1",
             params![
                 run.id.as_str(),
@@ -2106,6 +2151,9 @@ impl SqliteStateStore {
                 run.conflict_count as i64,
                 run.first_sync_total_files.map(|n| n as i64),
                 run.files_already_present as i64,
+                run.first_sync_total_bytes.map(|n| n as i64),
+                run.first_sync_bytes_copied.map(|n| n as i64),
+                run.retry_not_before.map(|time| time.to_rfc3339()),
             ],
         )
         .map_err(|e| storage_err("Failed to update finished run row in transaction", e))?;
@@ -2348,6 +2396,53 @@ impl SqliteStateStore {
         tx.commit()
             .map_err(|e| storage_err("Failed to commit resolve-recovery transaction", e))?;
         Ok(())
+    }
+
+    /// Replaces one obsolete diagnosis while preserving its case and run history.
+    pub(crate) fn reclassify_first_sync_upload_limit(
+        &mut self,
+        run: &RunRecord,
+        mapping: &MappingRecord,
+        case: &RecoveryCaseRecord,
+    ) -> Result<(), ManagerError> {
+        let failure =
+            |err| storage_err("Failed to replace the incomplete first-sync diagnosis", err);
+        let tx = self.conn.transaction().map_err(failure)?;
+        let updated = tx
+            .execute(
+                "UPDATE runs SET outcome_kind = ?2, outcome_detail = ?3, retry_not_before = ?4
+                 WHERE id = ?1 AND mapping_id = ?5 AND outcome_kind = 'incomplete_diagnosis'",
+                params![
+                    run.id.as_str(),
+                    run.outcome_kind,
+                    run.outcome_detail,
+                    run.retry_not_before.map(|time| time.to_rfc3339()),
+                    mapping.id.as_str(),
+                ],
+            )
+            .map_err(failure)?;
+        let resolved = tx
+            .execute(
+                "UPDATE recovery_cases SET status = 'resolved', resolved_at = ?2,
+                    resolution_note = 'Saved output identified the Google Drive daily upload limit.'
+                 WHERE id = ?1 AND status = 'open' AND mapping_id = ?3 AND run_id = ?4
+                    AND reason_kind = 'incomplete_diagnosis'",
+                params![
+                    case.id,
+                    mapping.updated_at,
+                    mapping.id.as_str(),
+                    run.id.as_str(),
+                ],
+            )
+            .map_err(failure)?;
+        if updated != 1 || resolved != 1 {
+            return Err(storage_err(
+                "Failed to replace the incomplete first-sync diagnosis",
+                "The run or its recovery case changed.",
+            ));
+        }
+        Self::write_mapping_runtime(&tx, mapping)?;
+        tx.commit().map_err(failure)
     }
 
     /// Test helper to insert a synthetic schema version row for downgrade checks.
@@ -2752,6 +2847,9 @@ mod tests {
             files_transferred: 0,
             first_sync_total_files: None,
             files_already_present: 0,
+            first_sync_total_bytes: None,
+            first_sync_bytes_copied: None,
+            retry_not_before: None,
             bytes_transferred: 0,
             conflict_count: 0,
         };

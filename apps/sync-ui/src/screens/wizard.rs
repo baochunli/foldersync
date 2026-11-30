@@ -2861,6 +2861,17 @@ fn render_step_review(
             .child(archive_destination_row(ctrl.clone(), draft, "wizard-review-change-archived-originals"));
         root = root.child(archives);
     }
+    if draft.review_scenario == ReviewScenario::LocalToCloud
+        && draft.remote_folder_path.is_none()
+        && draft.included_gb() > 750.0
+    {
+        root = root.child(
+            accented_card(p.attn_bd)
+                .test_id("wizard-daily-upload-limit")
+                .child(card_title("This first sync will take more than one day"))
+                .child(text("Google Drive limits uploads to about 750 GB per day. FolderSync continues automatically after the limit resets.")),
+        );
+    }
     root = root.child(details);
     if draft.first_sync_exceeds_free_space() {
         root = root.child(
@@ -2920,16 +2931,60 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
     let c_done = ctrl.clone();
     let c_open_detail = ctrl.clone();
     let c_demo_finish = ctrl.clone();
-    if let Some(mapping) = draft
+    let first_sync_mapping = draft
         .first_sync_mapping_id
         .as_ref()
-        .and_then(|id| snap.mapping(id))
+        .and_then(|id| snap.mapping(id));
+    if let Some(mapping) = first_sync_mapping.filter(|mapping| mapping.awaiting_first_sync_retry())
+    {
+        let presented = mapping.presented_status(snap.active_run.as_ref(), snap.scheduling_paused);
+        let mut status = card().child(card_title(presented.status_line));
+        if let Some(cause) = presented.why_line {
+            status = status.child(text(cause).text_color(p.muted));
+        }
+        if mapping.upload_limit_resume_at.is_some() {
+            status = status.child(text(rclone_adapter::DRIVE_UPLOAD_LIMIT_MESSAGE));
+        }
+        if let Some(progress) = mapping.first_sync_progress_label() {
+            status = status.child(text(progress));
+        }
+        status = status.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(super::continue_first_sync_now(&ctrl, &mapping.id))
+                .children(mapping.latest_inspectable_run_id().map(|run_id| {
+                    super::run_details_link(&ctrl, &mapping.id, run_id, S_COMPACT)
+                        .test_id("wizard-first-sync-run-details")
+                })),
+        );
+        return view()
+            .flex_col()
+            .gap(px(14.0))
+            .child(page_title(format!("First sync · {}", mapping.display_name)))
+            .child(status)
+            .child(link_button("Back to Overview", S_SMALL, move || {
+                c_done.navigate(ScreenRoute::Overview)
+            }));
+    }
+    if let Some(mapping) = first_sync_mapping
         && let crate::contract::StatusModifier::StoppedFirstSync(stopped) = &mapping.modifier
     {
         let presented = mapping.presented_status(snap.active_run.as_ref(), snap.scheduling_paused);
         let mut status = card().child(card_title(presented.status_line));
         if let Some(cause) = draft.first_sync_error.as_ref().or(stopped.cause.as_ref()) {
             status = status.child(text(cause.clone()).text_color(p.muted));
+        }
+        if let Some(run_id) = draft
+            .first_sync_error_run_id
+            .as_ref()
+            .or_else(|| mapping.latest_inspectable_run_id())
+        {
+            status = status.child(
+                super::run_details_link(&ctrl, &mapping.id, run_id, S_COMPACT)
+                    .test_id("wizard-first-sync-run-details"),
+            );
         }
         if mapping.uses_manual_first_sync_resume() {
             status = status.child(super::stopped_first_sync_actions(
@@ -3046,6 +3101,14 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
 
     if let Some(err) = &draft.first_sync_error {
         progress_card = progress_card.child(check_row(IconKind::Octagon, p.err, err));
+        if let (Some(mapping_id), Some(run_id)) =
+            (&draft.first_sync_mapping_id, &draft.first_sync_error_run_id)
+        {
+            progress_card = progress_card.child(
+                super::run_details_link(&ctrl, mapping_id, run_id, S_COMPACT)
+                    .test_id("wizard-first-sync-run-details"),
+            );
+        }
     } else if draft.first_sync_completed {
         if migration.is_none() {
             progress_card = progress_card
@@ -4202,6 +4265,52 @@ mod tests {
     #[test]
     fn archive_one_file_uses_singular() {
         assert_eq!(archive_file_summary(1, 25), "1 file · 25 B");
+    }
+
+    #[component]
+    fn LargeUploadReviewFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let upload = signal(true);
+        view()
+            .child(
+                nsh_base::button()
+                    .on_press(move || upload.set(false))
+                    .child(text("Switch to download")),
+            )
+            .child(dynamic(move || {
+                let mut draft = ctrl.snapshot.get().wizard;
+                draft.review_scenario = if upload.get() {
+                    ReviewScenario::LocalToCloud
+                } else {
+                    ReviewScenario::CloudToLocal
+                };
+                draft.subfolders.clear();
+                draft.local_total_bytes = Some(751_000_000_000);
+                draft.cloud_total_bytes = Some(0);
+                draft.drive_collection = Some(sync_core::CloudCollection {
+                    display_path: "Data/Projects".into(),
+                    folder_id: "projects".into(),
+                    ancestor_ids: vec!["data".into()],
+                });
+                render_step_review(ctrl.clone(), &draft, false, signal(false))
+            }))
+    }
+
+    #[test]
+    fn review_shows_daily_upload_limit_for_large_first_uploads_only() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<LargeUploadReviewFixture>())).unwrap();
+        app.first_render().unwrap();
+        let warning = "Google Drive limits uploads to about 750 GB per day.";
+        let joined = app.screen().texts().join("\n");
+        assert!(joined.contains(warning));
+        assert!(joined.contains("FolderSync continues automatically"));
+        app.press("text:Switch to download").unwrap();
+        assert!(!app.screen().texts().join("\n").contains(warning));
     }
 
     #[test]

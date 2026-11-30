@@ -207,6 +207,19 @@ pub fn App() -> impl IntoElement {
     // Consume coalesced latest snapshots & control events off the NSH thread via
     // `blocking` and marshal every update onto the main thread via `run_on_main_thread` (HIGH #8, #14).
     if let Some(mgr) = manager_for_updates {
+        mgr.check_notification_permission();
+        let mgr_for_notifications = Rc::clone(&mgr);
+        let notification_listener = spawn(async move {
+            loop {
+                let id = next_notification_press().await;
+                if id.is_empty() {
+                    break;
+                }
+                mgr_for_notifications.open_run_notification(&id);
+            }
+        });
+        cleanup(move || notification_listener.cancel());
+
         let slot = mgr.ui_slot();
         let mgr_for_sys = Rc::clone(&mgr);
         let c_updates = ctrl.clone();

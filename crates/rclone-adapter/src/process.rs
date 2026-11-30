@@ -20,10 +20,14 @@ use std::{
 
 use thiserror::Error;
 
-use crate::log_parser::{LogEvent, LogLevel, parse_log_line, strip_ansi_codes};
+use crate::log_parser::{
+    BisyncMarker, LogEvent, LogLevel, is_raw_usage_error, parse_log_line, strip_ansi_codes,
+};
 
 const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
 const PW_CMD_STDERR_PREFIX: &str = "--password-command stderr:";
+const SEVERE_LOG_LINES: usize = 4_095;
+const SEVERE_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Builds a minimal isolated environment for child processes: starts from an
 /// empty environment, forwards only a small allowlist (`PATH`, `TMPDIR`,
@@ -74,14 +78,15 @@ pub struct OutputLine {
 /// Memory bounds for line-by-line stdout/stderr capture and retained diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputLimits {
-    /// Maximum total retained bytes across all stored ordinary lines.
+    /// Maximum retained bytes in the ordinary capture, before the severe
+    /// diagnostic reserve.
     pub max_total_bytes: usize,
-    /// Maximum number of retained ordinary lines.
+    /// Maximum number of ordinary capture lines, before the severe reserve.
     pub max_lines: usize,
     /// Maximum bytes retained for any individual line.
     pub max_line_bytes: usize,
-    /// Maximum number of recognized diagnostic events retained separately from
-    /// ordinary lines so early conflicts/errors survive ring-buffer eviction.
+    /// Maximum number of routine diagnostic lines kept in a separate
+    /// start/end buffer. Severe errors have their own bounded reserve.
     pub max_diagnostic_events: usize,
 }
 
@@ -93,6 +98,21 @@ impl Default for OutputLimits {
             max_line_bytes: 64 * 1024,
             max_diagnostic_events: 4_096,
         }
+    }
+}
+
+impl OutputLimits {
+    /// Upper bound for `CapturedOutput::lines`, including the severe reserve
+    /// and a dedicated line for the earliest Drive upload-limit evidence.
+    pub fn max_captured_lines(self) -> usize {
+        self.max_lines.saturating_add(SEVERE_LOG_LINES + 1)
+    }
+
+    /// Upper bound for retained raw line text, before on-disk JSON encoding.
+    pub fn max_captured_bytes(self) -> usize {
+        self.max_total_bytes
+            .saturating_add(SEVERE_LOG_BYTES)
+            .saturating_add(self.max_line_bytes)
     }
 }
 
@@ -148,33 +168,89 @@ pub(crate) fn sanitize_captured_line(text: &str) -> String {
     text.to_string()
 }
 
-fn is_diagnostic_event(event: &LogEvent) -> bool {
-    match event {
-        LogEvent::Raw(raw) => !raw.trim().is_empty(),
-        LogEvent::Structured(ev) => {
-            ev.marker.is_some()
-                || matches!(ev.level, LogLevel::Error | LogLevel::Critical)
-                || ev
-                    .stats
-                    .as_ref()
-                    .is_some_and(|s| s.fatal_error || s.retry_error || s.errors > 0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineImportance {
+    Ordinary,
+    Diagnostic,
+    Severe,
+    UploadLimit,
+}
+
+#[derive(Debug, Clone)]
+struct RetainedLine {
+    sequence: u64,
+    importance: LineImportance,
+    line: OutputLine,
+}
+
+/// Keeps the start of a stream and the most recent entries in arrival order.
+#[derive(Debug, Clone)]
+struct BookendLines {
+    head: Vec<RetainedLine>,
+    tail: VecDeque<RetainedLine>,
+    head_bytes: usize,
+    tail_bytes: usize,
+    max_bytes: usize,
+    max_lines: usize,
+}
+
+impl BookendLines {
+    fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_bytes: 0,
+            tail_bytes: 0,
+            max_bytes,
+            max_lines,
         }
+    }
+
+    fn push(&mut self, entry: RetainedLine) {
+        let bytes = entry.line.text.len();
+        if self.tail.is_empty()
+            && self.head.len() < self.max_lines / 2
+            && self.head_bytes + bytes <= self.max_bytes / 2
+        {
+            self.head_bytes += bytes;
+            self.head.push(entry);
+            return;
+        }
+
+        let tail_budget = self.max_bytes - self.head_bytes;
+        let tail_slots = self.max_lines - self.head.len();
+        if bytes > tail_budget || tail_slots == 0 {
+            return;
+        }
+        while self.tail.len() >= tail_slots || self.tail_bytes + bytes > tail_budget {
+            if let Some(evicted) = self.tail.pop_front() {
+                self.tail_bytes -= evicted.line.text.len();
+            }
+        }
+        self.tail_bytes += bytes;
+        self.tail.push_back(entry);
+    }
+
+    fn into_entries(self) -> Vec<RetainedLine> {
+        self.head.into_iter().chain(self.tail).collect()
     }
 }
 
-/// Bounded ring buffer of captured output lines plus separate bounded retention
-/// of recognized diagnostic events and drop/truncation counters.
+/// Bounded head and tail capture with independent reserves for recognized
+/// diagnostics and severe errors that must survive routine output.
 #[derive(Debug, Clone)]
 pub struct BoundedLineBuffer {
     limits: OutputLimits,
-    lines: VecDeque<OutputLine>,
-    retained_bytes: usize,
-    dropped_lines: u64,
-    dropped_bytes: u64,
+    lines: BookendLines,
+    diagnostics: BookendLines,
+    severe: BookendLines,
+    first_upload_limit: Option<RetainedLine>,
+    lines_seen: u64,
+    bytes_seen: u64,
+    diagnostics_seen: u64,
     truncated_lines: u64,
-    diagnostic_events: Vec<LogEvent>,
-    dropped_diagnostic_events: u64,
     observer_dropped_lines: u64,
+    last_stats_error: Option<(bool, bool, Option<String>)>,
 }
 
 fn truncate_utf8(s: &mut String, max_bytes: usize) -> bool {
@@ -193,14 +269,16 @@ impl BoundedLineBuffer {
     pub fn new(limits: OutputLimits) -> Self {
         Self {
             limits,
-            lines: VecDeque::new(),
-            retained_bytes: 0,
-            dropped_lines: 0,
-            dropped_bytes: 0,
+            lines: BookendLines::new(limits.max_lines, limits.max_total_bytes),
+            diagnostics: BookendLines::new(limits.max_diagnostic_events, limits.max_total_bytes),
+            severe: BookendLines::new(SEVERE_LOG_LINES, SEVERE_LOG_BYTES),
+            first_upload_limit: None,
+            lines_seen: 0,
+            bytes_seen: 0,
+            diagnostics_seen: 0,
             truncated_lines: 0,
-            diagnostic_events: Vec::new(),
-            dropped_diagnostic_events: 0,
             observer_dropped_lines: 0,
+            last_stats_error: None,
         }
     }
 
@@ -208,61 +286,123 @@ impl BoundedLineBuffer {
         self.observer_dropped_lines += 1;
     }
 
+    fn importance(&mut self, line: &OutputLine) -> LineImportance {
+        if line.stream != StreamKind::Stderr {
+            return LineImportance::Ordinary;
+        }
+        match parse_log_line(&line.text) {
+            LogEvent::Raw(raw) => {
+                if is_raw_usage_error(&raw)
+                    || raw.contains(" ERROR : ")
+                    || raw.contains(" FATAL : ")
+                    || raw.contains(" CRITICAL : ")
+                {
+                    LineImportance::Severe
+                } else {
+                    LineImportance::Ordinary
+                }
+            }
+            LogEvent::Structured(ev) => {
+                if matches!(ev.marker, Some(BisyncMarker::DriveUploadLimit)) {
+                    return LineImportance::UploadLimit;
+                }
+                if matches!(ev.level, LogLevel::Error | LogLevel::Critical) {
+                    return LineImportance::Severe;
+                }
+                match ev.marker {
+                    Some(
+                        BisyncMarker::ConflictCopyCreated { .. }
+                        | BisyncMarker::ConflictDetected { .. }
+                        | BisyncMarker::BisyncSuccessful,
+                    ) => return LineImportance::Diagnostic,
+                    Some(_) => return LineImportance::Severe,
+                    None => {}
+                }
+                if let Some(stats) = ev.stats {
+                    // Stats repeat cumulative counters every two seconds. An
+                    // error count alone says nothing about what caused the run
+                    // to fail. Keep a change in classifier-relevant evidence.
+                    let error = (stats.fatal_error, stats.retry_error, stats.last_error);
+                    if (error.0 || error.1 || error.2.is_some())
+                        && self.last_stats_error.as_ref() != Some(&error)
+                    {
+                        self.last_stats_error = Some(error);
+                        return LineImportance::Diagnostic;
+                    }
+                }
+                LineImportance::Ordinary
+            }
+        }
+    }
+
     pub fn push(&mut self, mut line: OutputLine) {
         line.text = sanitize_captured_line(&line.text);
         if truncate_utf8(&mut line.text, self.limits.max_line_bytes) {
             line.truncated = true;
         }
-        if line.truncated {
-            self.truncated_lines += 1;
-        }
+        self.truncated_lines += u64::from(line.truncated);
 
-        // Retain recognized diagnostics separately before ordinary-line eviction
-        // so early conflicts/critical errors survive high-volume INFO output.
-        if line.stream == StreamKind::Stderr {
-            let parsed = parse_log_line(&line.text);
-            if is_diagnostic_event(&parsed) {
-                if self.diagnostic_events.len() < self.limits.max_diagnostic_events {
-                    self.diagnostic_events.push(parsed);
-                } else {
-                    self.dropped_diagnostic_events += 1;
+        let importance = self.importance(&line);
+        let entry = RetainedLine {
+            sequence: self.lines_seen,
+            importance,
+            line,
+        };
+        self.lines_seen += 1;
+        self.bytes_seen += entry.line.text.len() as u64;
+
+        match importance {
+            LineImportance::Severe => self.severe.push(entry.clone()),
+            LineImportance::UploadLimit => {
+                if self.first_upload_limit.is_none() {
+                    self.first_upload_limit = Some(entry.clone());
                 }
+                self.severe.push(entry.clone());
             }
+            LineImportance::Diagnostic => self.diagnostics.push(entry.clone()),
+            LineImportance::Ordinary => {}
         }
-
-        let line_len = line.text.len();
-        if self.limits.max_lines == 0 || line_len > self.limits.max_total_bytes {
-            self.dropped_lines += 1;
-            self.dropped_bytes += line_len as u64;
-            return;
-        }
-
-        while self.lines.len() >= self.limits.max_lines
-            || self.retained_bytes + line_len > self.limits.max_total_bytes
-        {
-            if let Some(evicted) = self.lines.pop_front() {
-                let evicted_len = evicted.text.len();
-                self.retained_bytes = self.retained_bytes.saturating_sub(evicted_len);
-                self.dropped_lines += 1;
-                self.dropped_bytes += evicted_len as u64;
-            } else {
-                break;
-            }
-        }
-
-        self.retained_bytes += line_len;
-        self.lines.push_back(line);
+        self.diagnostics_seen += u64::from(importance != LineImportance::Ordinary);
+        self.lines.push(entry);
     }
 
     pub fn into_captured(self) -> CapturedOutput {
+        let mut lines = self.lines.into_entries();
+        lines.extend(self.severe.into_entries());
+        lines.extend(self.first_upload_limit);
+        lines.sort_unstable_by_key(|entry| entry.sequence);
+        lines.dedup_by_key(|entry| entry.sequence);
+
+        let retained_bytes = lines
+            .iter()
+            .map(|entry| entry.line.text.len())
+            .sum::<usize>();
+        let dropped_lines = self.lines_seen - lines.len() as u64;
+        let dropped_bytes = self.bytes_seen - retained_bytes as u64;
+
+        let mut diagnostics = self.diagnostics.into_entries();
+        diagnostics.extend(
+            lines
+                .iter()
+                .filter(|entry| entry.importance != LineImportance::Ordinary)
+                .cloned(),
+        );
+        diagnostics.sort_unstable_by_key(|entry| entry.sequence);
+        diagnostics.dedup_by_key(|entry| entry.sequence);
+        let dropped_diagnostic_events = self.diagnostics_seen - diagnostics.len() as u64;
+        let diagnostic_events = diagnostics
+            .into_iter()
+            .map(|entry| parse_log_line(&entry.line.text))
+            .collect();
+
         CapturedOutput {
-            lines: self.lines.into_iter().collect(),
-            retained_bytes: self.retained_bytes,
-            dropped_lines: self.dropped_lines,
-            dropped_bytes: self.dropped_bytes,
+            lines: lines.into_iter().map(|entry| entry.line).collect(),
+            retained_bytes,
+            dropped_lines,
+            dropped_bytes,
             truncated_lines: self.truncated_lines,
-            diagnostic_events: self.diagnostic_events,
-            dropped_diagnostic_events: self.dropped_diagnostic_events,
+            diagnostic_events,
+            dropped_diagnostic_events,
             observer_dropped_lines: self.observer_dropped_lines,
         }
     }
@@ -1368,6 +1508,85 @@ mod tests {
     }
 
     #[test]
+    fn bounded_buffer_keeps_start_tail_and_errors_with_their_original_order() {
+        let mut buf = BoundedLineBuffer::new(OutputLimits {
+            max_total_bytes: 1024,
+            max_lines: 4,
+            max_line_bytes: 256,
+            max_diagnostic_events: 2,
+        });
+        for text in [
+            "start",
+            "configured",
+            "scanning",
+            r#"{"level":"fatal","msg":"decisive error"}"#,
+            "writing",
+            "finishing",
+            "end",
+        ] {
+            buf.push(OutputLine {
+                stream: StreamKind::Stderr,
+                text: text.to_owned(),
+                truncated: false,
+            });
+        }
+        let captured = buf.into_captured();
+        let texts: Vec<_> = captured
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "start",
+                "configured",
+                r#"{"level":"fatal","msg":"decisive error"}"#,
+                "finishing",
+                "end"
+            ]
+        );
+        assert_eq!(captured.dropped_lines, 2);
+        assert_eq!(captured.dropped_bytes, 15);
+    }
+
+    #[test]
+    fn retains_the_first_upload_limit_even_when_the_severe_reserve_overflows() {
+        let limits = OutputLimits {
+            max_lines: 1,
+            max_total_bytes: 4096,
+            max_line_bytes: 256,
+            max_diagnostic_events: 1,
+        };
+        let mut buf = BoundedLineBuffer::new(limits);
+        let quota = r#"{"level":"error","msg":"Failed to upload: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded","time":"2026-01-01T07:30:00Z"}"#;
+        for i in 0..(SEVERE_LOG_LINES * 2) {
+            let text = if i == SEVERE_LOG_LINES {
+                quota.to_string()
+            } else {
+                format!(r#"{{"level":"error","msg":"error {i}"}}"#)
+            };
+            buf.push(OutputLine {
+                stream: StreamKind::Stderr,
+                text,
+                truncated: false,
+            });
+        }
+        let captured = buf.into_captured();
+        assert!(captured.dropped_diagnostic_events > 0);
+        assert!(captured.lines.len() <= limits.max_captured_lines());
+        assert!(captured.retained_bytes <= limits.max_captured_bytes());
+        assert_eq!(
+            captured
+                .lines
+                .iter()
+                .filter(|line| line.text == quota)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn bounded_buffer_caps_lines_and_bytes_and_counts_drops() {
         let mut buf = BoundedLineBuffer::new(OutputLimits {
             max_total_bytes: 20,
@@ -1385,7 +1604,7 @@ mod tests {
         let captured = buf.into_captured();
         assert!(captured.retained_bytes <= 20);
         assert_eq!(captured.lines.len(), 2);
-        assert_eq!(captured.lines[0].text, "line-03");
+        assert_eq!(captured.lines[0].text, "line-00");
         assert_eq!(captured.lines[1].text, "line-04");
         assert_eq!(captured.dropped_lines, 3);
         assert_eq!(captured.dropped_bytes, 21);
