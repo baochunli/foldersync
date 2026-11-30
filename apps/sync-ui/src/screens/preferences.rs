@@ -190,17 +190,20 @@ fn render_general(
         } else {
             view()
                 .flex_col()
+                .items_start()
                 .gap(px(2.0))
                 .child(
-                    text("Notifications · not connected yet in this build")
-                        .font_weight(W_TITLE)
-                        .text_color(p.muted),
+                    text("Notifications").font_weight(W_TITLE).text_color(p.fg),
                 )
-                .child(
-                    text("Desktop notifications are not connected to sync events in this build yet.")
-                        .text_size(px(S_SMALL))
-                        .text_color(p.muted),
-                )
+                .child(text(if prefs.notifications_enabled {
+                    "On. Open Run details from a sync notification. Change permissions in System Settings → Notifications."
+                } else {
+                    "Get notified when sync needs attention. Select the notification to open Run details."
+                }).text_size(px(S_SMALL)).text_color(p.muted))
+                .children((!prefs.notifications_enabled).then(|| app_button(
+                    "Enable notifications", BtnKind::Default, true, false, None, None,
+                    move || c_notif.send(UiCommand::SetNotifications(true)),
+                )))
                 .into_element()
         })
         .child(

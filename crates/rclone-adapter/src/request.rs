@@ -502,6 +502,7 @@ impl BisyncRequest {
             args.push(OsString::from("--fast-list"));
             args.push(OsString::from("--drive-skip-gdocs"));
             args.push(OsString::from("--drive-skip-shortcuts"));
+            args.push(OsString::from("--drive-stop-on-upload-limit"));
         }
 
         args
@@ -1239,6 +1240,7 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--fast-list"));
         assert!(!args.contains(&"--drive-skip-gdocs".to_string()));
         assert!(!args.contains(&"--drive-skip-shortcuts".to_string()));
+        assert!(!args.contains(&"--drive-stop-on-upload-limit".to_string()));
         assert!(!args.contains(&"--password-command".to_string()));
         assert!(args.contains(&"--ask-password=false".to_string()));
 
@@ -1253,6 +1255,7 @@ mod tests {
         assert!(!other_args.iter().any(|arg| arg == "--fast-list"));
         assert!(!other_args.contains(&"--drive-skip-gdocs".to_string()));
         assert!(!other_args.contains(&"--drive-skip-shortcuts".to_string()));
+        assert!(!other_args.contains(&"--drive-stop-on-upload-limit".to_string()));
     }
 
     #[cfg(unix)]
@@ -1279,6 +1282,12 @@ mod tests {
         assert_eq!(args[0], "bisync");
         assert_eq!(args[2], "household:Data/Research");
         assert_eq!(args.iter().filter(|arg| *arg == "--fast-list").count(), 1);
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "--drive-stop-on-upload-limit")
+                .count(),
+            1
+        );
     }
 
     #[test]

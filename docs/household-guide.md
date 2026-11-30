@@ -42,6 +42,9 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    transfer when the expected byte total is known. FolderSync can estimate
    time left after two minutes. Keep the destination folder unchanged until
    first sync finishes, and ask others with access to wait before editing it.
+   If the estimated first upload exceeds about 750 GB, **Review** explains
+   that Google Drive's daily upload limit can spread the upload over several
+   days.
 5. If you stop after FolderSync saves your choices, choose **Continue folder
    setup** in the wizard. After reopening FolderSync,
    choose **Continue folder setup** on **Overview** or in **Mapping Detail**.
@@ -53,6 +56,19 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    already on the destination still match the source and that the folder
    selection still matches the original setup. If a check fails, preserve
    both folders and review the paths shown.
+
+### Continue a large first upload
+
+When Google Drive reaches its daily upload limit, the mapping shows
+**Paused — Google Drive daily upload limit** and the expected time it can
+continue. FolderSync keeps files that already uploaded and tries again 24 hours
+after it first saw the limit. Leave FolderSync running, scheduling enabled,
+and the required disk connected for it to continue automatically. You can
+choose **Continue now** to try sooner. If Drive still blocks uploads, the
+mapping pauses again. First-sync progress includes files already verified on
+Drive and shows the remaining bytes when the total is known.
+
+[Google Drive upload limits](https://developers.google.com/workspace/drive/api/guides/quotas#upload_and_storage_limits)
 
 ## File and folder name changes
 
@@ -181,7 +197,8 @@ move or delete in Finder. Open a ZIP to retrieve an included file.
   Mapping Detail. The default is five minutes. Shared drives and network
   volumes always use that schedule. Mapping Detail shows how often the
   folder is checked and why watching is unavailable. A skipped check stays
-  in diagnostic history. Activity and **Last run** show sync runs.
+  in diagnostic history. Activity and **Last run** show sync runs. Choose
+  **Run details** to see the result for that run.
 - Choose **Sync now** for one ready mapping or **Sync all now** in the menu
   bar or Overview to queue every ready mapping. Overview shows **Queued**
   for folders waiting their turn and tells you when FolderSync is checking them.
@@ -242,7 +259,7 @@ on the card for your folder.
   with the same Google account. If macOS Keychain is locked, unlock your login
   keychain and choose **Check access**. Ask the owner if access still fails.
 - On a **Conflicts** card, read the paths and choose **Reveal in
-  Finder** or **Show run**. Look next to the original file for numbered copies
+  Finder** or **Run details**. Look next to the original file for numbered copies
   such as `notes.txt.conflict1` and `notes.txt.conflict2`. Keep both copies in a
   separate folder while you compare them. Agree on which content to keep, save
   it under the intended name, then choose **Mark as reviewed**. This clears the
@@ -272,6 +289,18 @@ earlier versions, so keep a separate backup of files you can't replace.
    unused filename. Ask the owner to look in the shared Drive `Recovery`
    folder if the version you need is on the cloud side.
 
+## Read run details
+
+Open **Run details** from Overview, Activity, Attention, Recovery, or **Last
+run** in Mapping Detail. The page shows the result, when the run took place,
+what was copied, affected file paths, and the next step. Open the raw log for
+the latest engine messages. **Reveal log in Finder** locates the saved log.
+**Copy details** copies the details so you can share them privately with the
+owner. They can include file paths.
+
+On macOS, use **Enable notifications** in Preferences and allow the system
+prompt. Click a **Run details** notification to open the run it reports.
+
 ## When FolderSync asks for recovery
 
 FolderSync asks for recovery when it can't safely continue, such as when an
@@ -290,7 +319,7 @@ deletions ahead of time.
    running, wait for it to finish and choose **Check again**. If FolderSync
    cannot confirm the process status or the folders fail verification, get
    the owner’s help.
-3. Choose **Show run log and recovery copies**. Compare both folders with what
+3. Choose **Run details**. Compare both folders with what
    you expected and copy any needed versions to an inspection folder. Preserve
    the live folders, sync state, logs, and recovery copies while investigating.
 4. Once you understand the cause and the checklist allows it, choose **Run

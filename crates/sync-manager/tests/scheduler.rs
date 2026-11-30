@@ -7,11 +7,12 @@ use std::{
 };
 
 use chrono::{TimeDelta, Utc};
-use rclone_adapter::{ExitStatusInfo, RunMode};
-use sync_core::{Execution, MappingId, Readiness, RunOutcome};
+use rclone_adapter::{ExitStatusInfo, InitPreference, OutputLine, RunMode, StreamKind};
+use sync_core::{Execution, MappingId, ObservedEvent, Readiness, RunOutcome, apply_event};
 use sync_manager::{
     AddMappingCommand, FakeBisyncLauncher, FakeLaunchScript, FixedClock, InitializeCommand,
-    LocalChangeWatcher, ManagerConfig, OsVolumeProbe, StatusSnapshot, SyncManager,
+    LocalChangeWatcher, ManagerConfig, OsVolumeProbe, RecoveryCaseRecord, SqliteStateStore,
+    StatusSnapshot, SyncManager,
 };
 use tempfile::TempDir;
 
@@ -49,6 +50,20 @@ impl Fixture {
         let epoch = "2026-01-01T00:00:00Z".parse().unwrap();
         let clock = Arc::new(FixedClock::new(epoch));
         let launcher = Arc::new(FakeBisyncLauncher::new());
+        let fixture = Self::open(temp, epoch, clock, launcher);
+        fixture
+            .manager
+            .register_local_fixture_account("local", "Local fixture")
+            .unwrap();
+        fixture
+    }
+
+    fn open(
+        temp: TempDir,
+        epoch: chrono::DateTime<Utc>,
+        clock: Arc<FixedClock>,
+        launcher: Arc<FakeBisyncLauncher>,
+    ) -> Self {
         let mut config = ManagerConfig::with_state_dir(temp.path().join("state"));
         config.clock = clock.clone();
         config.launcher = launcher.clone();
@@ -64,9 +79,6 @@ impl Fixture {
             }),
         )
         .unwrap();
-        manager
-            .register_local_fixture_account("local", "Local fixture")
-            .unwrap();
         Self {
             changes,
             manager,
@@ -243,6 +255,422 @@ fn stopped_first_sync_continues_at_the_next_poll() {
     assert_eq!(plans.len(), 2);
     assert_eq!(plans[0].mode, plans[1].mode);
     assert_eq!(plans[0].workdir, plans[1].workdir);
+}
+
+fn upload_limit_script(
+    on_spawn: Option<sync_manager::launcher::SpawnCallback>,
+) -> FakeLaunchScript {
+    FakeLaunchScript {
+        on_spawn,
+        exit_status: ExitStatusInfo {
+            code: Some(7),
+            signal: None,
+        },
+        lines: vec![OutputLine {
+            stream: StreamKind::Stderr,
+            truncated: false,
+            text: serde_json::json!({
+                "level": "error",
+                "time": "2026-01-01T00:00:00Z",
+                "object": "note.txt",
+                "msg": "Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
+            })
+            .to_string(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn first_sync_upload_limit_resumes_only_after_the_deadline_or_continue_now() {
+    for continue_now in [false, true] {
+        let fx = Fixture::new();
+        fx.add("notes");
+        let root = fx.root("notes");
+        let copied = root.parent().unwrap().join("remote/first.txt");
+        fs::write(root.join("first.txt"), b"already copied").unwrap();
+        let copied_on_first_attempt = copied.clone();
+        fx.launcher
+            .push_script(upload_limit_script(Some(Arc::new(move |plan| {
+                let source = plan.path1.join("first.txt");
+                fs::copy(&source, &copied_on_first_attempt).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&copied_on_first_attempt)
+                    .unwrap()
+                    .set_modified(fs::metadata(source).unwrap().modified().unwrap())
+                    .unwrap();
+            }))));
+        fx.manager
+            .initialize(InitializeCommand {
+                mapping_id: MappingId::new("notes"),
+                expected_direction: Some(InitPreference::Path1),
+            })
+            .unwrap();
+
+        let paused = fx.idle();
+        let run = fx
+            .manager
+            .list_runs(&MappingId::new("notes"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(run.outcome_kind.as_deref(), Some("drive_upload_limit"));
+        assert_eq!(paused.mappings[0].readiness, Readiness::NeedsInitialization);
+        assert_eq!(paused.mappings[0].counters.open_recovery_cases, 0);
+        assert_eq!(
+            paused.mappings[0].retry_at,
+            Some(fx.epoch + TimeDelta::days(1))
+        );
+        assert_eq!(
+            paused.mappings[0].upload_limit_resume_at,
+            Some(fx.epoch + TimeDelta::days(1))
+        );
+        assert_eq!(
+            paused.mappings[0].first_sync_progress,
+            Some(sync_manager::FirstSyncProgress {
+                files_copied: 1,
+                total_files: Some(2),
+                bytes_copied: Some(14),
+                total_bytes: Some(21),
+            })
+        );
+        assert_eq!(
+            paused.mappings[0].status_text,
+            "Paused — Google Drive daily upload limit"
+        );
+        let file_before = fs::metadata(&copied).unwrap().modified().unwrap();
+
+        fx.tick(86_399, &[]);
+        assert_eq!(fx.launcher.launched_plans().len(), 1);
+        fx.launcher.push_script(FakeLaunchScript::default());
+        if continue_now {
+            fx.manager.set_scheduling_paused(true).unwrap();
+            fx.tick(86_400, &[]);
+            assert_eq!(fx.launcher.launched_plans().len(), 1);
+            assert_eq!(fx.manager.snapshot().mappings[0].retry_at, None);
+            fx.manager.resume_first_sync("notes").unwrap();
+        } else {
+            fx.tick(86_400, &[]);
+        }
+        assert_eq!(fx.idle().mappings[0].readiness, Readiness::Ready);
+        let plans = fx.launcher.launched_plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].mode, RunMode::Initialize(InitPreference::Path1));
+        assert_eq!(plans[0].mode, plans[1].mode);
+        assert_eq!(plans[0].workdir, plans[1].workdir);
+        assert_eq!(fs::read(&copied).unwrap(), b"already copied");
+        assert_eq!(
+            fs::metadata(copied).unwrap().modified().unwrap(),
+            file_before
+        );
+    }
+}
+
+#[test]
+fn retryable_first_sync_resumes_with_backoff_in_the_original_direction() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let root = fx.root("notes");
+    fs::rename(
+        root.join("note.txt"),
+        root.parent().unwrap().join("remote/note.txt"),
+    )
+    .unwrap();
+    fx.launcher.push_script(FakeLaunchScript {
+        exit_status: ExitStatusInfo {
+            code: Some(7),
+            signal: None,
+        },
+        lines: [
+            serde_json::json!({
+                "level": "error",
+                "msg": "Bisync critical error: connection reset by peer"
+            }),
+            serde_json::json!({
+                "level": "error",
+                "msg": "Bisync aborted. Must run --resync to recover."
+            }),
+            serde_json::json!({
+                "level": "info",
+                "msg": "Transferred",
+                "stats": {"retryError": true, "lastError": "connection reset by peer"}
+            }),
+        ]
+        .map(|event| OutputLine {
+            stream: StreamKind::Stderr,
+            text: event.to_string(),
+            truncated: false,
+        })
+        .to_vec(),
+        ..Default::default()
+    });
+    fx.manager
+        .initialize(InitializeCommand {
+            mapping_id: MappingId::new("notes"),
+            expected_direction: Some(InitPreference::Path2),
+        })
+        .unwrap();
+    let paused = fx.idle();
+    let retry_at = paused.mappings[0]
+        .retry_at
+        .expect("first sync retry deadline");
+    assert!((30..=36).contains(&(retry_at - fx.epoch).num_seconds()));
+    assert_eq!(paused.mappings[0].readiness, Readiness::NeedsInitialization);
+    fx.tick(29, &[]);
+    assert_eq!(fx.launcher.launched_plans().len(), 1);
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(36, &[]);
+    assert_eq!(fx.idle().mappings[0].readiness, Readiness::Ready);
+    let plans = fx.launcher.launched_plans();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].mode, RunMode::Initialize(InitPreference::Path2));
+    assert_eq!(plans[0].mode, plans[1].mode);
+    assert_eq!(plans[0].workdir, plans[1].workdir);
+}
+
+#[test]
+fn manual_first_sync_retries_keep_the_active_quota_window_after_restart() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    let id = MappingId::new("notes");
+    fx.launcher.push_script(upload_limit_script(None));
+    fx.manager
+        .initialize(InitializeCommand {
+            mapping_id: id.clone(),
+            expected_direction: Some(InitPreference::Path1),
+        })
+        .unwrap();
+    let due = Some(fx.epoch + TimeDelta::days(1));
+    assert_eq!(fx.idle().mappings[0].retry_at, due);
+
+    fx.tick(300, &[]);
+    fx.launcher.push_script(upload_limit_script(None));
+    fx.manager.resume_first_sync(id.clone()).unwrap();
+    assert_eq!(fx.idle().mappings[0].retry_at, due);
+    fx.tick(600, &[]);
+    fx.launcher.push_script(FakeLaunchScript {
+        exit_status: ExitStatusInfo {
+            code: Some(5),
+            signal: None,
+        },
+        ..Default::default()
+    });
+    fx.manager.resume_first_sync(id.clone()).unwrap();
+    assert_eq!(fx.idle().mappings[0].retry_at, due);
+
+    let Fixture {
+        changes,
+        manager,
+        clock,
+        epoch,
+        temp,
+        launcher,
+        ..
+    } = fx;
+    drop(changes);
+    manager.shutdown().unwrap();
+    let fx = Fixture::open(temp, epoch, clock, launcher);
+    assert_eq!(fx.manager.snapshot().mappings[0].retry_at, due);
+    assert_eq!(
+        fx.manager.snapshot().mappings[0].upload_limit_resume_at,
+        due
+    );
+    fx.tick(86_399, &[]);
+    assert_eq!(fx.launcher.launched_plans().len(), 3);
+
+    // A later, unsuccessful attempt begins a distinct daily quota window.
+    fx.launcher.push_script(upload_limit_script(None));
+    fx.tick(86_400, &[]);
+    let later_due = Some(fx.epoch + TimeDelta::days(2));
+    assert_eq!(fx.idle().mappings[0].retry_at, later_due);
+    assert_eq!(fx.launcher.launched_plans().len(), 4);
+}
+
+#[test]
+fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
+    for (has_evidence, other_hold) in [(true, false), (false, false), (true, true)] {
+        let fx = Fixture::new();
+        fx.add("notes");
+        let mut script = upload_limit_script(None);
+        let mut quota: serde_json::Value = serde_json::from_str(&script.lines[0].text).unwrap();
+        quota["time"] = "2025-12-31T19:00:05-05:00".into();
+        quota["source"] = "operations/copy.go:354".into();
+        let stderr = |text: String| OutputLine {
+            stream: StreamKind::Stderr,
+            text,
+            truncated: false,
+        };
+        let noise = serde_json::json!({"level": "info", "msg": "x".repeat(2100)}).to_string();
+        script.lines = vec![stderr(noise); 2200];
+        script.lines.push(stderr(
+            "2025/12/31 19:00:01 ERROR : Earlier copy attempt failed".into(),
+        ));
+        script.lines.push(OutputLine {
+            stream: StreamKind::Stdout,
+            text: if has_evidence {
+                "worker output".into()
+            } else {
+                serde_json::json!({"stream": "stdout", "raw": quota.to_string(), "truncated": true})
+                    .to_string()
+            },
+            truncated: false,
+        });
+        if has_evidence {
+            script.lines.push(stderr(quota.to_string()));
+            script.lines.push(stderr(serde_json::json!({
+                "level": "error",
+                "msg": "\u{1b}[31mBisync critical error: googleapi: Error 403: User rate limit exceeded.\u{1b}[0m",
+            }).to_string()));
+            script.lines.push(stderr(
+                serde_json::json!({
+                    "level": "error",
+                    "msg": "Bisync aborted. Must run --resync to recover.",
+                })
+                .to_string(),
+            ));
+        } else {
+            quota["stream"] = "stdout".into();
+            script.lines.push(OutputLine {
+                stream: StreamKind::Stdout,
+                text: quota.to_string(),
+                truncated: false,
+            });
+            script.exit_status.code = Some(5);
+        }
+        script.lines.push(stderr(
+            serde_json::json!({"level": "notice", "msg": "Done"}).to_string(),
+        ));
+        let finish = fx.epoch + TimeDelta::minutes(1);
+        let clock = fx.clock.clone();
+        script.on_wait = Some(Arc::new(move || clock.set(finish)));
+        fx.launcher.push_script(script);
+        let id = MappingId::new("notes");
+        fx.manager
+            .initialize(InitializeCommand {
+                mapping_id: id.clone(),
+                expected_direction: Some(InitPreference::Path1),
+            })
+            .unwrap();
+        assert_eq!(
+            fx.idle().mappings[0].readiness,
+            Readiness::NeedsInitialization
+        );
+        let mut run = fx.manager.list_runs(&id).unwrap().remove(0);
+        let Fixture {
+            changes,
+            manager,
+            clock,
+            epoch,
+            temp,
+            launcher,
+            ..
+        } = fx;
+        drop(changes);
+        manager.shutdown().unwrap();
+
+        // The production finalizer wrote this log through format_ndjson_line.
+        let saved = fs::read_to_string(&run.log_path).unwrap();
+        assert!(saved.lines().count() > 1800);
+        assert!(saved.contains("\"raw\":\"2025/12/31 19:00:01 ERROR"));
+        assert!(saved.contains("\"stream\":\"stdout\""));
+        if has_evidence {
+            assert!(saved.lines().any(
+                |line| line.contains("\"source\":\"operations/copy.go:354\"")
+                    && !line.contains("\"raw\"")
+            ));
+            assert!(saved.contains("\\u001b[31mBisync critical error"));
+        }
+        let marker: serde_json::Value =
+            serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+        assert_eq!(marker["stream"], "manager");
+        assert_eq!(marker["warning"], "output_buffer_truncated");
+
+        let db_path = temp.path().join("state/state.sqlite");
+        {
+            let mut store = SqliteStateStore::open(&db_path).unwrap();
+            let mut mapping = store.get_mapping(&id).unwrap().unwrap();
+            mapping.state = apply_event(
+                mapping.state,
+                ObservedEvent::RunFinished(RunOutcome::UnknownFailure),
+            )
+            .state;
+            mapping.last_run_outcome = Some(RunOutcome::UnknownFailure);
+            mapping.last_run_summary_text = Some("Diagnostic capture incomplete".into());
+            run.outcome_kind = Some("incomplete_diagnosis".into());
+            run.outcome_detail = mapping.last_run_summary_text.clone();
+            store
+                .commit_run_terminal(
+                    &run,
+                    Some(&mapping),
+                    Some(&RecoveryCaseRecord {
+                        id: "incomplete-case".into(),
+                        mapping_id: id.clone(),
+                        run_id: Some(run.id.clone()),
+                        status: "open".into(),
+                        reason_kind: "incomplete_diagnosis".into(),
+                        cause: "Diagnostic capture incomplete".into(),
+                        next_step: "Review the saved output".into(),
+                        workdir_path: Some(run.workdir_path.clone()),
+                        backup_dir1: Some(run.backup_dir1.clone()),
+                        backup_dir2: Some(run.backup_dir2.clone()),
+                        log_path: Some(run.log_path.clone()),
+                        orphan_pid: None,
+                        created_at: finish.to_rfc3339(),
+                        resolved_at: None,
+                        resolution_note: None,
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE runs DROP COLUMN first_sync_total_bytes;
+                 ALTER TABLE runs DROP COLUMN first_sync_bytes_copied;
+                 ALTER TABLE runs DROP COLUMN retry_not_before;
+                 DELETE FROM schema_migrations WHERE version = 12;",
+            )
+            .unwrap();
+            if other_hold {
+                conn.execute(
+                    "INSERT INTO recovery_cases (id, mapping_id, status, reason_kind, cause, next_step, created_at)
+                     VALUES ('other-hold', ?1, 'open', 'critical_error', 'Other hold', 'Review hold', '2026-01-01T00:00:00Z')",
+                    [id.as_str()],
+                )
+                .unwrap();
+            }
+        }
+        let fx = Fixture::open(temp, epoch, clock, launcher);
+        let snapshot = fx.manager.snapshot();
+        let mapping = &snapshot.mappings[0];
+        let reopened = fx.manager.get_run(&run.id).unwrap().unwrap();
+        let reclassified = has_evidence && !other_hold;
+        assert_eq!(
+            reopened.outcome_kind.as_deref(),
+            Some(if reclassified {
+                "drive_upload_limit"
+            } else {
+                "incomplete_diagnosis"
+            })
+        );
+        assert_eq!(mapping.last_run_id.as_ref(), Some(&run.id));
+        assert_eq!(
+            mapping.counters.open_recovery_cases,
+            u64::from(!reclassified) + u64::from(other_hold)
+        );
+        assert_eq!(
+            mapping.retry_at,
+            reclassified.then(|| epoch + TimeDelta::days(1) + TimeDelta::seconds(5))
+        );
+        if reclassified {
+            assert_eq!(mapping.readiness, Readiness::NeedsInitialization);
+            fx.launcher.push_script(FakeLaunchScript::default());
+            fx.manager.resume_first_sync("notes").unwrap();
+            assert_eq!(fx.idle().mappings[0].readiness, Readiness::Ready);
+        } else {
+            assert_eq!(mapping.readiness, Readiness::RecoveryRequired);
+        }
+    }
 }
 
 #[test]

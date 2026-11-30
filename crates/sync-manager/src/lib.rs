@@ -61,7 +61,7 @@ pub use manager::{
     FinderActionDispatch, InitializeCommand, ManagerCommand, ManagerConfig, OperationCanceller,
     OperationHandle, PreflightPhase, PreflightPreview, PreparedDraft, PreparedFirstSync,
     RecoveryCaseView, RecoveryCopyEntry, RecoveryCopySide, RecoveryReport, RemoteEndpoint,
-    SyncManager, WizardInventoryCache,
+    SyncManager, WizardInventoryCache, parse_run_log_line,
 };
 pub use name_transaction::{NameRename, NameRenameBatch};
 pub use platform::{
@@ -76,8 +76,9 @@ pub use secrets::{
     SystemSecretStore, run_credential_helper, scoped_credential_key, validate_credential_key,
 };
 pub use snapshot::{
-    ArchiveState, ArchiveStatus, FolderSizeSnapshot, FolderSizeStatus, ManagerEvent,
-    MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot, StoppedFirstSync,
+    ArchiveState, ArchiveStatus, FirstSyncProgress, FolderSizeSnapshot, FolderSizeStatus,
+    ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver, StatusSnapshot,
+    StoppedFirstSync,
 };
 pub use store::{
     AccountRecord, DeviceRecord, GenerationRecord, MappingRecord, RecoveryCaseRecord,

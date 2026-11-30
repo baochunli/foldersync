@@ -803,7 +803,7 @@ impl DemoSource {
                         has_lock_file: cause_kind == RecoveryCauseKind::EarlierSyncRunning,
                         workdir_files: vec!["listing.local.lst".to_owned(), "listing.remote.lst".to_owned()],
                         cause: detail,
-                        next_step: "Review the run log and recovery copies, then choose Run normally and resume or Keep paused.".to_owned(),
+                        next_step: "Open Run details to review the log and recovery copies, then choose Run normally and resume or Keep paused.".to_owned(),
                         latest_run_id: Some(latest_run_id),
                         recovery_copies,
                         identities_verified: m.state.readiness() != Readiness::EndpointChanged,
@@ -2396,7 +2396,34 @@ fn build_demo_inspected_run(m: &MappingSnapshot, run_id: &RunId) -> InspectedRun
         mapping_id: m.id.clone(),
         mapping_name: m.display_name.clone(),
         started_label,
-        result_label,
+        finished_label: if run_id.as_str() == "run-teaching-interrupted" {
+            "Today 09:14:19".to_owned()
+        } else {
+            "Recorded in the run log".to_owned()
+        },
+        duration_label: rec
+            .map(|run| run.duration_label.clone())
+            .unwrap_or_default(),
+        outcome: if run_id.as_str() == "run-teaching-interrupted" {
+            "The sync was interrupted before it could finish.".to_owned()
+        } else {
+            format!("{result_label}.")
+        },
+        copied: changes_label,
+        totals: None,
+        key_errors: if run_id.as_str() == "run-teaching-interrupted" {
+            vec![
+                "Lectures/week-04-slides.pdf · The transfer was interrupted (2 occurrences)"
+                    .to_owned(),
+            ]
+        } else {
+            Vec::new()
+        },
+        next_step: if run_id.as_str() == "run-teaching-interrupted" {
+            "Open Recovery to check the saved sync state.".to_owned()
+        } else {
+            "No action is required.".to_owned()
+        },
         log_lines,
         log_path: None,
         log_exists: false,
@@ -3073,6 +3100,7 @@ fn default_wizard_draft(skip_account: bool) -> WizardDraft {
         first_sync_elapsed_secs: 21 * 60 + 40,
         first_sync_completed: false,
         first_sync_error: None,
+        first_sync_error_run_id: None,
     }
 }
 
@@ -4049,8 +4077,11 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             message: "Teaching: run interrupted. FolderSync quit before the run finished."
                 .to_owned(),
             link: Some((
-                "Start recovery…".to_owned(),
-                ScreenRoute::Recovery(MappingId::new("teaching")),
+                "Run details".to_owned(),
+                ScreenRoute::RunInspection {
+                    mapping_id: MappingId::new("teaching"),
+                    run_id: RunId::new("run-teaching-interrupted"),
+                },
             )),
         },
     ];
@@ -4159,6 +4190,11 @@ fn make_mapping(
         state,
         last_run,
         last_engine_run_id: recent_runs.first().map(|run| run.run_id.clone()),
+        recovery_run_id: (state.readiness() == Readiness::RecoveryRequired)
+            .then(|| recent_runs.first().map(|run| run.run_id.clone()))
+            .flatten(),
+        upload_limit_resume_at: None,
+        first_sync_progress: None,
         last_completed_label: last_completed_label.to_owned(),
         modifier,
         unreviewed_conflicts: None,
@@ -4281,7 +4317,7 @@ pub fn rebuild_attention(snap: &mut UiSnapshot) {
                     RecoveryCauseKind::DeletionLimit => (
                         format!("{} · stopped by the deletion limit", m.display_name),
                         "The run would have deleted 14% of tracked files (limit: 10%). Nothing was deleted.".to_owned(),
-                        "Look at the deletions in the run log. If they were a mistake, put the files back and choose Check again. If you meant them, see the help topic “Deleting many files”.".to_owned(),
+                        "Open Run details to review the deletions. If they were a mistake, put the files back and choose Check again. If you meant them, see the help topic “Deleting many files”.".to_owned(),
                     ),
                     RecoveryCauseKind::EarlierSyncRunning => (
                         format!("{} · earlier sync still running", m.display_name),

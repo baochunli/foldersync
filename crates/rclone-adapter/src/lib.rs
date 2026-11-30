@@ -44,8 +44,8 @@ pub use lsjson::{
     verify_expected_folder_identity_with_runner,
 };
 pub use outcome::{
-    EXIT_CODE_TABLE_VERSION, Outcome, RcloneExitCode, classify_exit_code, classify_outcome,
-    classify_run_outcome,
+    DRIVE_UPLOAD_LIMIT_MESSAGE, EXIT_CODE_TABLE_VERSION, Outcome, RcloneExitCode,
+    classify_exit_code, classify_initialization_outcome, classify_outcome, classify_run_outcome,
 };
 pub use process::{
     BoundedLineBuffer, CapturedOutput, ChildIdentity, ControlledProcessRunner, ExitStatusInfo,

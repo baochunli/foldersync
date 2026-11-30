@@ -585,6 +585,24 @@ fn mapping_row(
             )),
         );
     }
+    if m.awaiting_first_sync_retry()
+        && let Some(label) = m.first_sync_progress_label()
+    {
+        col_status = col_status.child(text(label).text_size(px(S_SMALL)).text_color(p.muted));
+    }
+    if let Some(run_id) = m
+        .recovery_run_id
+        .as_ref()
+        .or_else(|| m.unreviewed_conflicts.as_ref().map(|run| &run.run_id))
+        .or_else(|| m.latest_inspectable_run_id())
+    {
+        col_status = col_status.child(
+            view().items_start().child(
+                super::run_details_link(&ctrl, &m.id, run_id, S_SMALL)
+                    .test_id(&format!("overview-run-details-{}", m.id)),
+            ),
+        );
+    }
 
     // Column 3: last completed timestamp
     let col_last = table_cell()
@@ -624,7 +642,9 @@ fn mapping_row(
         .justify_end()
         .gap(px(6.0));
 
-    if m.can_continue_adoption() {
+    if m.awaiting_first_sync_retry() {
+        col_actions = col_actions.child(super::continue_first_sync_now(&ctrl, &m.id));
+    } else if m.can_continue_adoption() {
         col_actions = col_actions.child(super::continue_folder_setup(
             &ctrl,
             &m.id,

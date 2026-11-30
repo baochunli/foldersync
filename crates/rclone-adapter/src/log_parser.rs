@@ -22,7 +22,7 @@ impl LogLevel {
             "notice" => Self::Notice,
             "warning" | "warn" => Self::Warning,
             "error" => Self::Error,
-            "critical" => Self::Critical,
+            "critical" | "fatal" | "alert" | "emergency" => Self::Critical,
             _ => Self::Other(raw.to_string()),
         }
     }
@@ -58,6 +58,7 @@ pub enum BisyncMarker {
     CriticalError {
         detail: String,
     },
+    DriveUploadLimit,
     RetryableDueToResilient {
         detail: String,
     },
@@ -193,6 +194,37 @@ fn is_error_or_critical(level: &LogLevel) -> bool {
     matches!(level, LogLevel::Error | LogLevel::Critical)
 }
 
+/// rclone 1.76 also stops on Drive storage and shared-drive item quotas.
+/// Match the daily upload diagnostic only in a copy/upload context. The Drive
+/// `rateLimitExceeded` reasons by themselves also occur on listing requests.
+fn is_drive_upload_limit(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let body = lower
+        .strip_prefix("bisync critical error: ")
+        .unwrap_or(&lower);
+    let upload_context = body.starts_with("received upload limit error:")
+        || body.starts_with("failed to copy:")
+        || body.starts_with("failed to upload:")
+        || body.starts_with("failed to upload ");
+    upload_context
+        && body.contains("googleapi: error 403:")
+        && (body.contains("uploadlimitexceeded")
+            || (body.contains("user rate limit exceeded.")
+                && (body.contains("userratelimitexceeded") || body.contains("ratelimitexceeded"))))
+        && !body.contains("storagequotaexceeded")
+        && !body.contains("quotaexceeded")
+        && !body.contains("failed to open source")
+}
+
+pub(crate) const RESYNC_ABORT_MESSAGE: &str = "Bisync aborted. Must run --resync to recover.";
+
+pub(crate) fn is_raw_usage_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("unknown flag:")
+        || lower.contains("invalid argument")
+        || lower.contains("accepts 2 arg(s)")
+}
+
 fn detect_marker(plain_msg: &str, object: Option<&str>, level: &LogLevel) -> Option<BisyncMarker> {
     let trimmed = plain_msg.trim();
 
@@ -245,7 +277,7 @@ fn detect_marker(plain_msg: &str, object: Option<&str>, level: &LogLevel) -> Opt
     // Matched strictly by pinned diagnostic prefixes so filenames containing "must run --resync"
     // in ordinary INFO lines never trigger recovery.
     if is_error_or_critical(level)
-        && (trimmed == "Bisync aborted. Must run --resync to recover."
+        && (trimmed == RESYNC_ABORT_MESSAGE
             || trimmed
                 .starts_with("Bisync critical error: cannot find prior Path1 or Path2 listings")
             || trimmed.starts_with("Bisync critical error: cannot read prior listing of Path1")
@@ -330,6 +362,10 @@ fn detect_marker(plain_msg: &str, object: Option<&str>, level: &LogLevel) -> Opt
         return Some(BisyncMarker::EndpointMismatch {
             detail: trimmed.to_string(),
         });
+    }
+
+    if is_error_or_notice(level) && is_drive_upload_limit(trimmed) {
+        return Some(BisyncMarker::DriveUploadLimit);
     }
 
     // Generic Bisync critical error (cmd/bisync/operations.go:216).

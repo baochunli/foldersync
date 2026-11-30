@@ -83,10 +83,15 @@ fn render_detail(
     }
 
     let manual_first_sync_resume = m.uses_manual_first_sync_resume();
-    if (manual_first_sync_resume || pres.icon == IconKind::Stop)
+    if (manual_first_sync_resume || pres.icon == IconKind::Stop || m.pending_retry().is_some())
         && let Some(cause) = pres.why_line.as_ref()
     {
         status_row = status_row.child(text(cause.clone()).text_color(p.muted));
+    }
+    if m.awaiting_first_sync_retry()
+        && let Some(label) = m.first_sync_progress_label()
+    {
+        status_row = status_row.child(text(label).text_color(p.muted));
     }
     let name_force = m.display_name.clone();
     let primary_action = if pres.show_stop {
@@ -452,9 +457,6 @@ fn render_detail(
     let mut runs_body = table_body().flex_col().w_full();
     let mut runs = m.recent_runs.iter().peekable();
     while let Some(run) = runs.next() {
-        let ctrl_show = ctrl.clone();
-        let mid_show = m.id.clone();
-        let rid_show = run.run_id.clone();
         let btn_tid = format!("show-run-{}", run.run_id);
         let mut row =
             table_row()
@@ -496,16 +498,7 @@ fn render_detail(
             .items_end();
         if run.can_inspect {
             action = action.child(
-                app_button(
-                    "Show run",
-                    BtnKind::Default,
-                    true,
-                    false,
-                    None,
-                    None,
-                    move || ctrl_show.open_run_inspection(mid_show.clone(), rid_show.clone()),
-                )
-                .test_id(&btn_tid),
+                super::run_details_link(&ctrl, &m.id, &run.run_id, S_SMALL).test_id(&btn_tid),
             );
         }
         row = row.child(action);
@@ -624,6 +617,8 @@ fn render_detail(
         "Mapping paused"
     } else if snap.scheduling_paused {
         "Scheduling paused"
+    } else if m.pending_retry().is_some() {
+        "Waiting to continue"
     } else if m.generation == 0 && m.next_check.is_none() {
         "Starts after first sync"
     } else if m.next_check.is_some() {
@@ -633,7 +628,9 @@ fn render_detail(
     } else {
         "Automatic sync on"
     };
-    let next_check = if scheduling != "Automatic sync on" {
+    let next_check = if let Some(label) = m.retry_label(snap.scheduling_paused) {
+        text(label).text_color(p.fg).into_element()
+    } else if scheduling != "Automatic sync on" {
         text(scheduling).text_color(p.fg).into_element()
     } else if let Some(check) = m.next_check {
         let clock = ctrl.schedule_clock;
@@ -648,6 +645,20 @@ fn render_detail(
             .text_color(p.fg)
             .into_element()
     };
+    let latest = m.recent_runs.iter().find(|run| run.can_inspect);
+    let mut last_run = view().flex_row().flex_wrap().gap(px(6.0)).child(
+        text(latest.map_or_else(
+            || m.last_completed_label.clone(),
+            |run| format!("{} · {}", run.started_label, run.result_label),
+        ))
+        .text_color(p.fg),
+    );
+    if let Some(run_id) = m.latest_inspectable_run_id() {
+        last_run = last_run.child(
+            super::run_details_link(&ctrl, &m.id, run_id, S_SMALL)
+                .test_id(&format!("detail-last-run-{}", m.id)),
+        );
+    }
     let watch = m.change_watch.as_ref();
     let fallback_reason = m.change_watch_unavailable_reason.as_ref();
     let watch_rows = if scheduling == "Automatic sync on"
@@ -737,7 +748,7 @@ fn render_detail(
                 .into_element(),
         ))
         .child(kv_row("Next check", next_check))
-        .child(kv_row("Last run", text(m.last_completed_label.clone()).text_color(p.fg).into_element()))
+        .child(kv_row("Last run", last_run))
         )
         .children(watch_rows)
         .child(view().pt(px(6.0)).child(section_label("Protection")))
@@ -977,7 +988,9 @@ fn render_detail(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(if m.can_continue_adoption() {
+                                .child(if m.awaiting_first_sync_retry() {
+                                    super::continue_first_sync_now(&ctrl, &m.id).into_element()
+                                } else if m.can_continue_adoption() {
                                     super::continue_folder_setup(
                                         &ctrl,
                                         &m.id,

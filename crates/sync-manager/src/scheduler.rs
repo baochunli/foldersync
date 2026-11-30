@@ -53,6 +53,7 @@ pub(crate) struct Schedule {
     pub generation: GenerationId,
     pub last_finished: DateTime<Utc>,
     pub retry_at: Option<DateTime<Utc>>,
+    pub quota_retry_at: Option<DateTime<Utc>>,
     pub retry_count: u32,
     pub hint_at: Option<DateTime<Utc>>,
     pub pending: Option<PendingChange>,
@@ -66,6 +67,7 @@ impl Schedule {
             generation,
             last_finished,
             retry_at: None,
+            quota_retry_at: None,
             retry_count: 0,
             hint_at: None,
             pending: None,
@@ -88,7 +90,7 @@ impl Schedule {
     pub fn next_check(&self, interval_secs: u64) -> DateTime<Utc> {
         // A network hint cannot distinguish a resolved outage from throttling,
         // which also uses retryable backoff.
-        if let Some(retry_at) = self.retry_at {
+        if let Some(retry_at) = self.retry_deadline() {
             return retry_at;
         }
         let poll = self.next_poll(interval_secs);
@@ -99,6 +101,10 @@ impl Schedule {
 
     pub fn due(&self, now: DateTime<Utc>, interval_secs: u64) -> bool {
         now >= self.next_check(interval_secs)
+    }
+
+    pub fn retry_deadline(&self) -> Option<DateTime<Utc>> {
+        self.retry_at.max(self.quota_retry_at)
     }
 
     pub fn finish(&mut self, now: DateTime<Utc>, retryable: bool, run_id: &str) {

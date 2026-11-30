@@ -110,7 +110,10 @@ you can keep both copies, choose a version, or move files present on only one
 side to Recovery. FolderSync saves displaced versions in Recovery.
 If you stop the first sync, FolderSync checks the files already copied and
 continues with the original folder selection at the next scheduled time.
-Keep the destination folder unchanged until the first sync finishes.
+Large first uploads can span several days because of Google Drive's daily
+upload limit. FolderSync shows when it expects to continue. Keep the
+destination folder unchanged until the first sync finishes. Use **Run
+details** on a run to see what happened and what to do next.
 
 On a watched APFS mapping to a My Drive folder, local edits usually start a
 sync about 45 seconds after editing stops, with a five-minute cap if edits
