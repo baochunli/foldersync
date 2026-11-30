@@ -169,6 +169,25 @@ Initialization uses the same validated base profile, except:
   `--resync-mode path2` (remote has data, local is empty) is emitted instead.
 - Ordinary runs never carry `--resync` or `--resync-mode`.
 
+### Adopt two populated folders
+
+Review uses `lsjson <endpoint> --recursive --files-only --hash-type=md5
+--filter-from <frozen-filter-file> --log-level=ERROR` with the qualified binary
+and app-owned config. Drive adds `--fast-list --drive-skip-gdocs
+--drive-skip-shortcuts`. MD5 is read from Drive file metadata. The comparison
+requires equal size and a common checksum. A missing hash is a difference.
+If setup cannot verify a required copy, it stops before moving that file.
+
+After the chosen copies agree, the Mac file dates are aligned with the Drive
+dates for the usual `--compare size,modtime --check-sync true` profile.
+Adoption seeds a fresh baseline using `--resync-mode path1 --immutable
+--no-update-modtime --no-update-dir-modtime --max-transfer=0 --cutoff-mode=hard`.
+It retains the access check, Recovery paths, the configured `--max-delete`,
+and the usual filters. The two resync copy passes cannot transfer a file
+under the hard zero budget. The manager checks both included checksum trees
+before and after the baseline and requires zero transfer, rename, and
+deletion counters before enabling normal sync.
+
 ### Optional bandwidth cap
 
 FolderSync captures the device preference when each transfer run starts.

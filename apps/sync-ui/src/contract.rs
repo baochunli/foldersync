@@ -15,9 +15,9 @@ use sync_core::{
     VolumeIdentity, VolumeKind, available_actions, status_text,
 };
 use sync_manager::{
-    ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveStatus, ArchiveSuggestion,
-    ExclusionMatch, FilterMigrationPhase, NameRename, NameRenameBatch,
-    init::SuggestedFolderInventory,
+    AdoptionChoice, AdoptionComparison, AdoptionGroup, ArchiveChoice, ArchiveChoiceOrigin,
+    ArchiveChoices, ArchiveStatus, ArchiveSuggestion, ExclusionMatch, FilterMigrationPhase,
+    NameRename, NameRenameBatch, init::SuggestedFolderInventory,
 };
 
 use sync_manager::StoppedFirstSync;
@@ -1464,7 +1464,7 @@ pub enum ReviewScenario {
     CloudToLocal,
     /// Local has files, cloud folder is empty -> upload first sync.
     LocalToCloud,
-    /// Both sides already contain files -> BLOCKED, no Start button.
+    /// Both sides already contain files and require checksum review.
     BothPopulated,
     /// Both sides are empty -> marker setup, nothing to transfer.
     BothEmpty,
@@ -1575,6 +1575,10 @@ pub struct WizardDraft {
     pub cloud_recovery_path: String,
     pub recovery_checks: Vec<LocationCheck>,
     pub review_scenario: ReviewScenario,
+    pub adoption_review: Option<Arc<AdoptionComparison>>,
+    pub adoption_choices: BTreeMap<String, AdoptionChoice>,
+    pub adoption_page: usize,
+    pub adoption_pending: bool,
     /// Real inventory counts & byte totals for Review & FirstSync (#4).
     pub cloud_file_count: Option<usize>,
     pub cloud_total_bytes: Option<u64>,
@@ -1586,10 +1590,8 @@ pub struct WizardDraft {
     pub found_symlinks: Vec<String>,
     pub found_name_issues: Vec<String>,
     pub name_renames: Vec<NameRename>,
-    /// When `BothPopulated` is triggered in the demo, remembers the `(folder, normalized_local_path)`
-    /// pair that was blocked so Start stays blocked for that pair while a different valid destination
-    /// re-derives the scenario from demo data.
-    pub blocked_populated_pair: Option<(String, String)>,
+    /// Keeps the chosen demo scenario tied to this folder and local path.
+    pub demo_populated_pair: Option<(String, String)>,
     pub no_other_sync_confirmed: bool,
     /// Fingerprint of the reviewed paths, exclusions, inventory, and direction when confirmed (HIGH #1).
     pub reviewed_fingerprint: Option<String>,
@@ -1952,11 +1954,15 @@ impl WizardDraft {
         })
     }
 
-    fn first_sync_required_bytes(&self) -> u64 {
-        let download = if self.review_scenario == ReviewScenario::CloudToLocal {
-            self.cloud_total_bytes.unwrap_or(0)
-        } else {
-            0
+    pub(crate) fn first_sync_required_bytes(&self) -> u64 {
+        let download = match self.review_scenario {
+            ReviewScenario::CloudToLocal => self.cloud_total_bytes.unwrap_or(0),
+            ReviewScenario::BothPopulated => self
+                .adoption_review
+                .as_ref()
+                .and_then(|review| review.mac_download_bytes(&self.adoption_choices).ok())
+                .unwrap_or(0),
+            _ => 0,
         };
         let archive = if self.selected_archives().next().is_some() {
             self.archive_required_bytes
@@ -1975,10 +1981,23 @@ impl WizardDraft {
     pub fn can_start_first_sync(&self) -> bool {
         self.location_valid()
             && self.recovery_valid()
-            && self.review_scenario != ReviewScenario::BothPopulated
+            && (self.review_scenario != ReviewScenario::BothPopulated
+                || self.adoption_review.is_some())
             && !self.first_sync_exceeds_free_space()
             && self.archives_reviewed()
             && self.no_other_sync_confirmed
+    }
+
+    pub(crate) fn set_adoption_choice(&mut self, path: String, choice: AdoptionChoice) {
+        self.adoption_choices.insert(path, choice);
+    }
+
+    pub(crate) fn set_adoption_group(&mut self, group: AdoptionGroup, choice: AdoptionChoice) {
+        if let Some(review) = &self.adoption_review {
+            for row in review.differences().iter().filter(|row| row.group == group) {
+                self.adoption_choices.insert(row.path.clone(), choice);
+            }
+        }
     }
 }
 
@@ -2336,6 +2355,11 @@ pub enum UiCommand {
     WizardSetArchivedOriginalsRoot(String),
     WizardSetReviewScenario(ReviewScenario),
     WizardSetNoOtherSyncConfirmed(bool),
+    WizardSetAdoptionChoice(String, AdoptionChoice),
+    WizardSetAdoptionGroup(AdoptionGroup, AdoptionChoice),
+    WizardSetAdoptionPage(usize),
+    WizardCancelComparison,
+    DemoShowIdenticalAdoption,
     WizardSaveDraft,
     WizardCheckAgain,
     WizardStartFirstSync,

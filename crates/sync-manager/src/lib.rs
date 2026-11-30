@@ -3,6 +3,7 @@
 //! publication/action handling for FolderSync.
 
 pub mod accounts;
+mod adoption;
 mod archive_setup;
 mod archive_transaction;
 mod archive_writer;
@@ -25,6 +26,9 @@ pub use accounts::{
     CollectionCandidate, CollectionListing, CollectionSkipReason, DriveAccountResult,
     DriveAuthorization, ImportAccountRequest, PasswordCommandFactory,
     RESERVED_LOCAL_FIXTURE_ACCOUNT_ID, SkippedCollection,
+};
+pub use adoption::{
+    AdoptionChoice, AdoptionComparison, AdoptionDifference, AdoptionGroup, AdoptionTotals,
 };
 pub use archive_setup::{
     ArchiveChoice, ArchiveChoiceOrigin, ArchiveChoices, ArchiveFolderListing, ArchiveSuggestion,

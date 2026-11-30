@@ -357,6 +357,125 @@ impl LsJsonRequest {
         self.list_recursive_inventory(subpath, filters_file, runner, false)
     }
 
+    /// Reads the exact included files with checksum metadata for first-sync review.
+    pub fn list_adoption_files(
+        &self,
+        subpath: &str,
+        filters_file: Option<&Path>,
+        runner: &dyn ProcessRunner,
+    ) -> Result<Vec<LsJsonEntry>, LsJsonError> {
+        let mut args = vec![
+            "lsjson".into(),
+            self.target(subpath)?,
+            "--recursive".into(),
+            "--files-only".into(),
+            "--hash-type=md5".into(),
+            "--log-level=ERROR".into(),
+        ];
+        if let Some(filters_file) = filters_file {
+            validate_local_path("filters_file", filters_file)?;
+            args.extend(["--filter-from".into(), filters_file.as_os_str().into()]);
+        }
+        if self.is_drive {
+            args.push("--fast-list".into());
+        }
+        let output = run_qualified(
+            &self.engine,
+            &self.config_path,
+            self.with_config_args(args),
+            &QualificationManifest::embedded()?,
+            runner,
+            Some(OutputLimits {
+                max_lines: 1_000_002,
+                max_total_bytes: 256 * 1024 * 1024,
+                ..OutputLimits::default()
+            }),
+        )?;
+        let detail = output.output.stderr_text();
+        if !detail.trim().is_empty() {
+            return Err(LsJsonError::VerificationIncomplete { reason: detail });
+        }
+        parse_filtered_inventory(output)
+    }
+
+    /// Looks up the one exact path and includes the stored MD5 if available.
+    pub fn adoption_file(
+        &self,
+        path: &str,
+        runner: &dyn ProcessRunner,
+    ) -> Result<Option<LsJsonEntry>, LsJsonError> {
+        let output = match self.run_command(
+            vec![
+                "lsjson".into(),
+                self.target(path)?,
+                "--stat".into(),
+                "--hash-type=md5".into(),
+                "--log-level=ERROR".into(),
+            ],
+            runner,
+        ) {
+            Ok(output) => output,
+            Err(LsJsonError::CommandFailed {
+                code: Some(3 | 4),
+                signal: None,
+                detail,
+            }) if detail.is_empty() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let detail = output.output.stderr_text();
+        if !detail.trim().is_empty() {
+            return Err(LsJsonError::VerificationIncomplete { reason: detail });
+        }
+        serde_json::from_str(&complete_stdout(&output)?).map_err(|error| LsJsonError::ParseJson {
+            reason: error.to_string(),
+        })
+    }
+
+    /// Downloads one chosen file to a private, unique staging path.
+    pub fn stage_adoption_download(
+        &self,
+        source: &str,
+        stage: &Path,
+        bandwidth_limit_mib_s: Option<u32>,
+        runner: &dyn ProcessRunner,
+    ) -> Result<(), LsJsonError> {
+        validate_local_path("adoption stage", stage)?;
+        validate_bandwidth_limit(bandwidth_limit_mib_s)?;
+        let mut args = vec![
+            "copyto".into(),
+            self.target(source)?,
+            stage.as_os_str().into(),
+            "--ignore-existing".into(),
+            "--immutable".into(),
+            "--retries=1".into(),
+        ];
+        args.extend(bandwidth_limit_args(bandwidth_limit_mib_s));
+        self.run_command(args, runner)?;
+        Ok(())
+    }
+
+    /// Literal server-side move. A copy/delete fallback has a zero transfer budget.
+    pub fn move_adoption_file(
+        &self,
+        source: &str,
+        destination: &str,
+        runner: &dyn ProcessRunner,
+    ) -> Result<(), LsJsonError> {
+        self.run_command(
+            vec![
+                "moveto".into(),
+                self.target(source)?,
+                self.target(destination)?,
+                "--ignore-existing".into(),
+                "--max-transfer=0".into(),
+                "--cutoff-mode=hard".into(),
+                "--retries=1".into(),
+            ],
+            runner,
+        )?;
+        Ok(())
+    }
+
     /// Full inventory for an archive: include objects normally hidden by Drive flags.
     pub fn list_archive_inventory(
         &self,

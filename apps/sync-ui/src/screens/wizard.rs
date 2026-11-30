@@ -11,22 +11,22 @@ use sync_core::{
     archive::ArchiveCandidate, policy::ARCHIVE_MIN_FILES,
 };
 use sync_manager::{
-    ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase, NameRename,
-    init::SuggestedFolderInventory,
+    AdoptionChoice, AdoptionGroup, ArchiveChoiceOrigin, ArchiveState, FilterMigrationPhase,
+    NameRename, init::SuggestedFolderInventory,
 };
 
 use crate::contract::{
     AccountStatus, ArchiveBulkAction, FilterMigrationProgress, FolderSize, IconKind,
-    RecoveryVolume, ReviewScenario, ScreenRoute, Tone, UiCommand, UiSnapshot, WizardDraft,
-    WizardStep, archive_percent, archive_progress_label, format_bytes, format_count,
-    format_duration, parse_wizard_patterns,
+    RecoveryVolume, ReviewScenario, ScreenRoute, UiCommand, UiSnapshot, WizardDraft, WizardStep,
+    archive_percent, archive_progress_label, format_bytes, format_count, format_duration,
+    parse_wizard_patterns,
 };
 use crate::screens::AppController;
 use crate::theme::{
     BLOCK_GAP, BtnKind, KV_ROW_GAP, Palette, S_CAPTION, S_CARD_TITLE, S_COMPACT, S_QUESTION,
     S_SMALL, S_TINY, W_BODY, W_STRONG, W_TITLE, accented_card, app_button, capacity_meter, card,
     card_title, emphasized_line, focus_ring, icon, kv_row, link_button, mono_text, page_title,
-    progress_bar, section_label, status_pill,
+    progress_bar, section_label,
 };
 
 /// Renders the Add-mapping wizard inside the main content area (sidebar stays visible).
@@ -2317,6 +2317,211 @@ fn review_files_line(contains: &'static str, details: impl Into<SharedString>) -
         .tabular_nums()
 }
 
+const ADOPTION_PAGE_SIZE: usize = 10;
+
+fn render_adoption_review(ctrl: AppController, draft: &WizardDraft) -> View {
+    use AdoptionChoice::*;
+    use AdoptionGroup::*;
+    let p = Palette::current();
+    let Some(review) = &draft.adoption_review else {
+        return card().child(card_title("Compare the two folders")).child(
+            text("Choose Check again to compare the files in this Mac folder and Google Drive.")
+                .text_color(p.muted),
+        );
+    };
+    let rows = review.differences();
+    if rows.is_empty() {
+        let total = review.totals(Identical);
+        let matched = if total.files == 1 {
+            "file matches"
+        } else {
+            "files match"
+        };
+        return card()
+            .test_id("adoption-identical")
+            .child(card_title("These folders already match"))
+            .child(text(format!(
+                "{} {matched} ({}). FolderSync will start watching them without copying anything.",
+                format_count(total.files as u64),
+                format_bytes(total.mac_bytes)
+            )))
+            .child(
+                text("FolderSync may update Mac file dates to match Google Drive.")
+                    .text_color(p.muted),
+            );
+    }
+    let mut content = card()
+        .test_id("adoption-differences")
+        .child(card_title("Choose which copies to keep"))
+        .child(text("FolderSync saves replaced files in Recovery.").text_color(p.muted));
+    for (group, label) in [
+        (Identical, "Identical"),
+        (Different, "Different"),
+        (MacOnly, "Only on this Mac"),
+        (DriveOnly, "Only in Google Drive"),
+    ] {
+        let totals = review.totals(group);
+        let files = if totals.files == 1 { "file" } else { "files" };
+        let sizes = match group {
+            Identical | MacOnly => format_bytes(totals.mac_bytes),
+            DriveOnly => format_bytes(totals.drive_bytes),
+            Different => format!(
+                "{} on this Mac, {} in Drive",
+                format_bytes(totals.mac_bytes),
+                format_bytes(totals.drive_bytes)
+            ),
+        };
+        content = content.child(
+            text(format!(
+                "{label} · {} {files} · {sizes}",
+                format_count(totals.files as u64)
+            ))
+            .text_color(p.muted),
+        );
+    }
+    let mut bulk = view().flex_col().gap(px(6.0));
+    for (group, actions) in [
+        (
+            Different,
+            &[
+                (KeepBoth, "Keep both for all"),
+                (UseDrive, "Use Drive’s for all"),
+                (UseMac, "Use this Mac’s for all"),
+            ][..],
+        ),
+        (
+            MacOnly,
+            &[
+                (Copy, "Copy all Mac-only files"),
+                (Recovery, "Move all Mac-only files to Recovery"),
+            ][..],
+        ),
+        (
+            DriveOnly,
+            &[
+                (Copy, "Copy all Drive-only files"),
+                (Recovery, "Move all Drive-only files to Recovery"),
+            ][..],
+        ),
+    ] {
+        if review.totals(group).files == 0 {
+            continue;
+        }
+        let mut actions_row = view().flex_row().gap(px(6.0));
+        for &(choice, label) in actions {
+            let dispatch = ctrl.clone();
+            actions_row = actions_row.child(app_button(
+                label,
+                BtnKind::Default,
+                false,
+                false,
+                None,
+                None,
+                move || dispatch.send(UiCommand::WizardSetAdoptionGroup(group, choice)),
+            ));
+        }
+        bulk = bulk.child(actions_row);
+    }
+    content = content.child(bulk);
+    let pages = rows.len().div_ceil(ADOPTION_PAGE_SIZE);
+    let page = draft.adoption_page.min(pages - 1);
+    for row in rows
+        .iter()
+        .skip(page * ADOPTION_PAGE_SIZE)
+        .take(ADOPTION_PAGE_SIZE)
+    {
+        let choices: &[(AdoptionChoice, &str)] = if row.group == Different {
+            &[
+                (KeepBoth, "Keep both"),
+                (UseDrive, "Use Drive’s"),
+                (UseMac, "Use this Mac’s"),
+            ]
+        } else {
+            &[
+                (Copy, "Copy to both folders"),
+                (Recovery, "Move to Recovery"),
+            ]
+        };
+        let selected = draft
+            .adoption_choices
+            .get(&row.path)
+            .copied()
+            .unwrap_or_else(|| row.default_choice());
+        let mut buttons = view().flex_row().gap(px(6.0));
+        for &(choice, label) in choices {
+            let dispatch = ctrl.clone();
+            let path = row.path.clone();
+            buttons = buttons.child(app_button(
+                label,
+                if selected == choice {
+                    BtnKind::Primary
+                } else {
+                    BtnKind::Default
+                },
+                false,
+                false,
+                None,
+                None,
+                move || dispatch.send(UiCommand::WizardSetAdoptionChoice(path.clone(), choice)),
+            ));
+        }
+        let sizes = [
+            row.mac_bytes
+                .map(|bytes| format!("{} on this Mac", format_bytes(bytes))),
+            row.drive_bytes
+                .map(|bytes| format!("{} in Drive", format_bytes(bytes))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        content = content.child(
+            view()
+                .flex_col()
+                .gap(px(4.0))
+                .border_t_1()
+                .border_color(p.hair)
+                .child(mono_text(row.path.clone(), S_CAPTION, p.fg))
+                .child(text(sizes).text_size(px(S_SMALL)).text_color(p.muted))
+                .child(buttons),
+        );
+    }
+    if pages > 1 {
+        let prev = ctrl.clone();
+        content = content.child(
+            view()
+                .flex_row()
+                .gap(px(8.0))
+                .child(app_button(
+                    "Previous files",
+                    BtnKind::Default,
+                    false,
+                    page == 0,
+                    None,
+                    None,
+                    move || prev.send(UiCommand::WizardSetAdoptionPage(page.saturating_sub(1))),
+                ))
+                .child(text(format!("Page {} of {pages}", page + 1)))
+                .child(app_button(
+                    "Next files",
+                    BtnKind::Default,
+                    false,
+                    page + 1 == pages,
+                    None,
+                    None,
+                    move || ctrl.send(UiCommand::WizardSetAdoptionPage(page + 1)),
+                )),
+        );
+    }
+    content.child(
+        text(format!(
+            "{} to download to this Mac",
+            format_bytes(draft.first_sync_required_bytes())
+        ))
+        .test_id("adoption-download-size"),
+    )
+}
+
 fn render_step_review(
     ctrl: AppController,
     draft: &WizardDraft,
@@ -2460,57 +2665,7 @@ fn render_step_review(
                     .text_size(px(S_SMALL))
                     .text_color(p.muted),
             ),
-        ReviewScenario::BothPopulated => {
-            let c_choose = ctrl.clone();
-            let c_rev = ctrl.clone();
-            let lp_rev = draft.local_path.clone();
-            accented_card(p.err_bd)
-                .test_id("review-both-populated-blocked")
-                .role(AccessibilityRole::Alert)
-                .border_color(p.err_bd)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(status_pill(IconKind::Octagon, "Can't start", Tone::Err))
-                        .child(
-                            text("Both sides already contain files")
-                                .text_size(px(S_CARD_TITLE))
-                                .font_weight(W_TITLE)
-                                .text_color(p.fg),
-                        ),
-                )
-                .child(
-                    text("FolderSync can't combine two existing folders in this version. Choose an empty local folder. To keep the existing local files, move them somewhere outside FolderSync first.")
-                        .text_color(p.fg),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .child(app_button(
-                            "Choose another folder…",
-                            BtnKind::Default,
-                            true,
-                            false,
-                            None,
-                            None,
-                            move || c_choose.send(UiCommand::WizardSetStep(WizardStep::Location)),
-                        ))
-                        .child(app_button(
-                            "Reveal current folder",
-                            BtnKind::Default,
-                            true,
-                            false,
-                            None,
-                            None,
-                            move || {
-                                c_rev.send(UiCommand::RevealPath(lp_rev.clone()));
-                            },
-                        )),
-                )
-        }
+        ReviewScenario::BothPopulated => render_adoption_review(ctrl.clone(), draft),
         ReviewScenario::BothEmpty => card()
             .child(card_title("Both folders are empty"))
             .child(
@@ -2646,7 +2801,7 @@ fn render_step_review(
                 "review-variant-upload",
             ))
             .child(make_btn(
-                "Both populated (blocked)",
+                "Both folders have files",
                 ReviewScenario::BothPopulated,
                 "review-variant-both-populated",
             ))
@@ -2660,6 +2815,15 @@ fn render_step_review(
     let mut root = view().flex_col().gap(px(14.0)).w_full();
     if is_demo {
         root = root.child(scenario_bar);
+        if draft.review_scenario == ReviewScenario::BothPopulated {
+            let preview = ctrl.clone();
+            root = root.child(
+                link_button("Show matching folders (demo)", S_SMALL, move || {
+                    preview.send(UiCommand::DemoShowIdenticalAdoption)
+                })
+                .test_id("demo-adoption-identical"),
+            );
+        }
     }
     root = root.child(sides).child(direction_card);
     if !draft.name_renames.is_empty() || !draft.found_name_issues.is_empty() {
@@ -2713,7 +2877,7 @@ fn render_step_review(
         );
     }
 
-    if draft.review_scenario != ReviewScenario::BothPopulated {
+    {
         let c_chk = ctrl.clone();
         let checked = draft.no_other_sync_confirmed;
         root = root.child(
@@ -2818,9 +2982,11 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
             "Setting up",
             format!("Checking access markers · elapsed {elapsed}"),
         ),
-        ReviewScenario::CloudToLocal | ReviewScenario::BothPopulated => {
-            ("Downloading", format!("Downloading · elapsed {elapsed}"))
-        }
+        ReviewScenario::CloudToLocal => ("Downloading", format!("Downloading · elapsed {elapsed}")),
+        ReviewScenario::BothPopulated => (
+            "Setting up",
+            format!("Applying your choices and checking both folders · elapsed {elapsed}"),
+        ),
     };
 
     let progress = snap
@@ -3010,6 +3176,31 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
             )
             .test_id("wizard-open-completed-mapping-btn"),
         );
+    } else if draft.review_scenario == ReviewScenario::BothPopulated
+        && draft.first_sync_error.is_some()
+        && let Some(mid) = draft.first_sync_mapping_id.clone()
+    {
+        let resume = ctrl.clone();
+        let pending = draft.adoption_pending;
+        footer_btns = footer_btns.child(app_button(
+            if pending {
+                "Continue folder setup"
+            } else {
+                "Compare again"
+            },
+            BtnKind::Primary,
+            false,
+            false,
+            None,
+            None,
+            move || {
+                resume.send(if pending {
+                    UiCommand::ResumeFirstSync(mid.clone())
+                } else {
+                    UiCommand::FinishSetup(mid.clone())
+                })
+            },
+        ));
     } else if snap.is_demo_mode && archive_progress.is_some() {
         footer_btns = footer_btns.child(
             app_button(
@@ -3230,6 +3421,17 @@ fn render_wizard_footer(
     }
 
     if check.is_some() && !creating {
+        if draft.step == WizardStep::Review
+            && draft.review_scenario == ReviewScenario::BothPopulated
+        {
+            let cancel = ctrl.clone();
+            row = row.child(
+                link_button("Cancel comparison", S_SMALL, move || {
+                    cancel.send(UiCommand::WizardCancelComparison)
+                })
+                .test_id("wizard-cancel-comparison"),
+            );
+        }
         return row.child(
             app_button(
                 "Checking…",
@@ -3245,8 +3447,7 @@ fn render_wizard_footer(
     }
 
     if draft.step == WizardStep::Review {
-        // Blocked variant (BothPopulated): NO Start first sync button at all (§5.4, plan §9)!
-        if draft.review_scenario != ReviewScenario::BothPopulated {
+        {
             let c_start = ctrl.clone();
             let can_start = draft.can_start_first_sync();
             let tip = if !draft.location_valid() {

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use rclone_adapter::{ProcessRunner, RealProcessRunner};
+use rclone_adapter::{ProcessControl, ProcessRunner, RealProcessRunner};
 use sync_core::{AccountId, MappingId, Readiness, RunId, RunOutcome};
 use sync_manager::{
     AccountError, AccountService, AccountServiceConfig, AddDriveAccountRequest, AddMappingCommand,
@@ -132,6 +132,8 @@ fn dispatch(
         "add-mapping" => run_cmd(cmd_add_mapping(rt, &rest, out), err_out),
         "remove-mapping" => run_cmd(cmd_remove_mapping(rt, &rest, out), err_out),
         "init" => run_cmd(cmd_init(rt, &rest, out), err_out),
+        "adoption-preview" => run_cmd(cmd_adoption_preview(rt, &rest, out), err_out),
+        "adoption-start" => run_cmd(cmd_adoption_start(rt, &rest, out), err_out),
         "run-once" => run_cmd(cmd_run_once(rt, &rest, out), err_out),
         "pause" => run_cmd(cmd_pause(rt, &rest, out), err_out),
         "resume" => run_cmd(cmd_resume(rt, &rest, out), err_out),
@@ -246,6 +248,9 @@ Commands:
     [--max-delete-percent <1-100>]
   remove-mapping <mapping> --state-dir <dir>  Remove a mapping from the state
   init <mapping> --state-dir <dir>             Initialize a mapping
+  adoption-preview <mapping>                  Compare two populated folders
+  adoption-start <mapping> --review <digest> --choices <json>
+                                              Apply reviewed first-sync choices
   run-once <mapping> --state-dir <dir>         Run one manual synchronization pass
   pause <mapping> --state-dir <dir>            Persist pause intent for a mapping
   resume <mapping> --state-dir <dir>           Clear pause intent for a mapping
@@ -1377,6 +1382,85 @@ fn cmd_run_once(rt: &CliRuntime, args: &[String], out: &mut dyn Write) -> Result
         "Run completed for `{}`: {}",
         mapping.id, mapping.status_text
     )?;
+    Ok(())
+}
+
+fn cmd_adoption_preview(
+    rt: &CliRuntime,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let (id, state_dir, finder_dir) = parse_mapping_and_flags(args)?;
+    let mgr = rt.open_manager(state_dir, finder_dir)?;
+    let review = mgr.compare_saved_adoption(&MappingId::new(id), &ProcessControl::default())?;
+    let differences: Vec<_> = review
+        .differences()
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "path": row.path,
+                "group": format!("{:?}", row.group),
+                "mac_bytes": row.mac_bytes,
+                "drive_bytes": row.drive_bytes,
+                "default": row.default_choice(),
+            })
+        })
+        .collect();
+    writeln!(
+        out,
+        "{}",
+        serde_json::json!({
+            "fingerprint": review.fingerprint(), "differences": differences,
+        })
+    )?;
+    mgr.shutdown()?;
+    Ok(())
+}
+
+fn cmd_adoption_start(
+    rt: &CliRuntime,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut review = None;
+    let mut choices = None;
+    let mut positional = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let option = match arg.as_str() {
+            "--review" => &mut review,
+            "--choices" => &mut choices,
+            _ => {
+                positional.push(arg.clone());
+                continue;
+            }
+        };
+        if option.is_some() {
+            return Err(CliError::Usage(format!("Duplicate {arg}.")));
+        }
+        *option = Some(
+            args.next()
+                .ok_or_else(|| CliError::Usage(format!("Missing value for {arg}.")))?,
+        );
+    }
+    let review = review.ok_or_else(|| {
+        CliError::Usage("Pass the fingerprint from adoption-preview as --review.".into())
+    })?;
+    let choices = choices
+        .ok_or_else(|| CliError::Usage("Pass the reviewed file choices as --choices.".into()))?;
+    let choices = serde_json::from_str(choices)
+        .map_err(|error| CliError::Usage(format!("Invalid adoption choices: {error}")))?;
+    let (id, state_dir, finder_dir) = parse_mapping_and_flags(&positional)?;
+    let id = MappingId::new(id);
+    let mgr = rt.open_manager(state_dir, finder_dir)?;
+    let mapping = run_and_report_name_changes(
+        mgr,
+        &id,
+        out,
+        |mgr| mgr.start_adoption(id.clone(), review.clone(), choices),
+        CliError::Failed,
+    )?;
+    writeln!(out, "Adopted `{}`: {}", mapping.id, mapping.status_text)?;
     Ok(())
 }
 

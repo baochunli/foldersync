@@ -1256,10 +1256,22 @@ fn manager_worker_main(
                 if state.wizard.filter_migration_progress.is_some() {
                     update_filter_migration(&mut state, m, snap.sequence);
                 } else if m.readiness == Readiness::Ready && m.execution == Execution::Idle {
-                    if state.wizard.first_sync_preflight_done {
+                    if state.wizard.first_sync_preflight_done
+                        || state.wizard.review_scenario == ReviewScenario::BothPopulated
+                    {
+                        state.wizard.first_sync_preflight_done = true;
+                        state.wizard.first_sync_markers_ready = true;
                         state.wizard.first_sync_completed = true;
                         state.wizard.first_sync_stopping = false;
                     }
+                } else if state.wizard.review_scenario == ReviewScenario::BothPopulated
+                    && matches!(m.execution, Execution::Idle | Execution::Interrupted)
+                {
+                    state.wizard.adoption_pending = state
+                        .mgr
+                        .as_ref()
+                        .is_some_and(|mgr| mgr.adoption_pending(mid).unwrap_or(false));
+                    state.wizard.first_sync_stopping = false;
                 } else if m.stopped_first_sync.is_some() {
                     state.wizard.first_sync_stopping = false;
                 } else if state.wizard.first_sync_stopping
@@ -2068,7 +2080,13 @@ fn handle_ui_command(
             let Some(mgr) = &state.mgr else {
                 return (None, None);
             };
-            match mgr.resume_first_sync(id.clone()) {
+            let adoption = mgr.adoption_pending(&id).unwrap_or(false);
+            let result = if adoption {
+                mgr.resume_adoption(id.clone())
+            } else {
+                mgr.resume_first_sync(id.clone())
+            };
+            match result {
                 Ok(acceptance) => {
                     if let Some(mapping) = acceptance.snapshot.mappings.iter().find(|m| m.id == id)
                     {
@@ -2083,6 +2101,7 @@ fn handle_ui_command(
                         state.wizard.selected_folder = mapping.display_name.clone();
                         state.wizard.volume_name = mapping.volume_name.clone();
                         state.wizard.review_scenario = match direction.as_deref() {
+                            _ if adoption => ReviewScenario::BothPopulated,
                             Some("init_path2") => ReviewScenario::CloudToLocal,
                             _ => ReviewScenario::LocalToCloud,
                         };
@@ -2267,6 +2286,13 @@ fn handle_ui_command(
             (None, None)
         }
         UiCommand::FinishSetup(id) => {
+            if state
+                .mgr
+                .as_ref()
+                .is_some_and(|mgr| mgr.adoption_pending(&id).unwrap_or(false))
+            {
+                return handle_ui_command(state, UiCommand::ResumeFirstSync(id));
+            }
             if load_mapping_into_wizard(state, &id, WizardStep::Review) {
                 return (Some(ScreenRoute::AddMapping), None);
             }
@@ -2852,7 +2878,9 @@ fn handle_ui_command(
             }
             (None, None)
         }
-        UiCommand::WizardSetReviewScenario(_) | UiCommand::DemoFailFolderSize => (None, None),
+        UiCommand::WizardSetReviewScenario(_)
+        | UiCommand::DemoFailFolderSize
+        | UiCommand::DemoShowIdenticalAdoption => (None, None),
         UiCommand::WizardSetNoOtherSyncConfirmed(confirmed) => {
             state.wizard.no_other_sync_confirmed = confirmed;
             state.wizard.reviewed_fingerprint = if confirmed {
@@ -2860,6 +2888,22 @@ fn handle_ui_command(
             } else {
                 None
             };
+            (None, None)
+        }
+        UiCommand::WizardSetAdoptionChoice(path, choice) => {
+            state.wizard.set_adoption_choice(path, choice);
+            (None, None)
+        }
+        UiCommand::WizardSetAdoptionGroup(group, choice) => {
+            state.wizard.set_adoption_group(group, choice);
+            (None, None)
+        }
+        UiCommand::WizardSetAdoptionPage(page) => {
+            state.wizard.adoption_page = page;
+            (None, None)
+        }
+        UiCommand::WizardCancelComparison => {
+            cancel_wizard_check(state);
             (None, None)
         }
         UiCommand::WizardSaveDraft => {
@@ -3244,17 +3288,26 @@ fn start_checked_first_sync(
     let expected_direction = match state.wizard.review_scenario {
         ReviewScenario::CloudToLocal => Some(InitPreference::Path2),
         ReviewScenario::LocalToCloud | ReviewScenario::BothEmpty => Some(InitPreference::Path1),
-        ReviewScenario::BothPopulated => return,
+        ReviewScenario::BothPopulated => None,
     };
     if let Some(mgr) = &state.mgr {
         if let Err(error) = mgr.commit_prepared_first_sync(prepared) {
             state.action_error = Some(manager_error_text(error));
             return;
         }
-        match mgr.start_initialize(InitializeCommand {
-            mapping_id: mapping_id.clone(),
-            expected_direction,
-        }) {
+        let result = if let Some(review) = &state.wizard.adoption_review {
+            mgr.start_adoption(
+                mapping_id.clone(),
+                review.fingerprint().into(),
+                state.wizard.adoption_choices.clone(),
+            )
+        } else {
+            mgr.start_initialize(InitializeCommand {
+                mapping_id: mapping_id.clone(),
+                expected_direction,
+            })
+        };
+        match result {
             Ok(_) => begin_first_sync(state, mapping_id),
             Err(error) => state.action_error = Some(manager_error_text(error)),
         }
@@ -3368,6 +3421,9 @@ fn invalidate_wizard_confirmation(wizard: &mut WizardDraft) {
     wizard.filter_review = None;
     wizard.no_other_sync_confirmed = false;
     wizard.reviewed_fingerprint = None;
+    wizard.adoption_review = None;
+    wizard.adoption_choices.clear();
+    wizard.adoption_page = 0;
 }
 
 fn wizard_review_fingerprint(wizard: &WizardDraft) -> String {
@@ -4109,6 +4165,12 @@ fn start_wizard_check(state: &mut WorkerState) {
                 PreflightPhase::Local(count) => (counting_label.as_str(), count),
                 PreflightPhase::LocalDestination => ("Checking the destination folder…", 0),
                 PreflightPhase::Archives => ("Checking folders selected for archiving…", 0),
+                PreflightPhase::MacChecksums(count) => {
+                    ("Checking file contents on this Mac…", count)
+                }
+                PreflightPhase::DriveChecksums(count) => {
+                    ("Checking Google Drive checksums…", count)
+                }
             };
             if count > 0 && !count.is_multiple_of(256) {
                 return;
@@ -4150,6 +4212,25 @@ fn start_wizard_check(state: &mut WorkerState) {
                         &mut progress,
                         &mut cache.lock().unwrap(),
                     )?;
+                    if checked.step == WizardStep::Review
+                        && checked.review_scenario == ReviewScenario::BothPopulated
+                        && checked.adoption_review.is_none()
+                        && checked.location_valid()
+                        && checked.recovery_valid()
+                        && matches!(kind, WizardCheckKind::Inventory { .. })
+                        && let Ok(command) = build_mapping_command(&checked, id.clone())
+                    {
+                        inbox.push_cmd(WorkerCmd::WizardProgress(
+                            generation,
+                            "Comparing file contents…".into(),
+                            0,
+                        ));
+                        checked.adoption_review = Some(Arc::new(mgr.compare_for_adoption(
+                            &command,
+                            &worker_control,
+                            &mut progress,
+                        )?));
+                    }
                     if matches!(kind, WizardCheckKind::StartFirstSync) {
                         let mapping = if first_sync_check_error(&checked).is_none() {
                             match build_mapping_command(&checked, id.clone()) {
@@ -6125,8 +6206,12 @@ fn default_real_wizard() -> WizardDraft {
         found_symlinks: Vec::new(),
         found_name_issues: Vec::new(),
         name_renames: Vec::new(),
-        blocked_populated_pair: None,
+        demo_populated_pair: None,
         no_other_sync_confirmed: false,
+        adoption_review: None,
+        adoption_choices: BTreeMap::new(),
+        adoption_page: 0,
+        adoption_pending: false,
         reviewed_fingerprint: None,
         first_sync_mapping_id: None,
         first_sync_preflight_done: false,

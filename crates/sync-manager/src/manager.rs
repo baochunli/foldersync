@@ -94,6 +94,7 @@ use crate::{
     },
 };
 
+mod adoption;
 mod change_detection;
 mod filter_change;
 
@@ -284,6 +285,8 @@ pub enum PreflightPhase {
     Local(usize),
     LocalDestination,
     Archives,
+    MacChecksums(usize),
+    DriveChecksums(usize),
 }
 
 /// In-memory endpoint listings for one wizard session.
@@ -3981,6 +3984,9 @@ impl SyncManager {
         } = prepared;
         let mut guard = self.inner.state.lock().unwrap();
         let existing_same = guard.store.get_mapping(&cmd.id)?;
+        if let Some(existing) = &existing_same {
+            adoption::require_unclaimed(&self.inner.state_dir, &guard, existing)?;
+        }
         if guard.preflight_mapping.as_ref() == Some(&cmd.id)
             || guard
                 .active_init_attempt
@@ -4283,6 +4289,7 @@ impl SyncManager {
                 })?;
         validate_safe_path_id("mapping_id", mapping.id.as_str())?;
 
+        adoption::require_unclaimed(&self.inner.state_dir, &guard, &mapping)?;
         if guard.filter_change_running(&mapping.id)
             || filter_change::hold(&guard.store, &mapping.id)?.is_some()
         {
@@ -4384,6 +4391,9 @@ impl SyncManager {
         // Phase 1 (short lock): validate state, claim preflight reservation, capture inputs, then DROP mutex!
         let snapshot_inputs = {
             let mut guard = self.inner.state.lock().unwrap();
+            if let Some(mapping) = guard.store.get_mapping(&cmd.mapping_id)? {
+                adoption::require_unclaimed(&self.inner.state_dir, &guard, &mapping)?;
+            }
             if guard.storage_blocked_mappings.contains(&cmd.mapping_id) {
                 return Err(ManagerError::Storage {
                     cause: format!(
@@ -4504,7 +4514,7 @@ impl SyncManager {
             (&account, None),
             &all_mappings,
             gen_num,
-            cmd.expected_direction,
+            InitialSetup::Directional(cmd.expected_direction),
             &|| false,
         )?
         .ok_or_else(|| ManagerError::InvalidState {
@@ -4949,6 +4959,7 @@ impl SyncManager {
         let mut checked = read_mapping_check(&self.inner, &mapping_id, false)?;
         let mut guard = self.inner.state.lock().unwrap();
         let mut mapping = reload_checked_mapping(&guard, &checked.mapping)?;
+        adoption::require_finished(&self.inner.state_dir, &mapping)?;
         if apply_checked_volume(&self.inner, &mut guard, &mut mapping, &checked)? {
             publish_updated_snapshot(&self.inner, &mut guard)?;
         }
@@ -5143,6 +5154,7 @@ impl SyncManager {
                     next_step: "Check the mapping list and try again.".to_string(),
                 })?;
 
+        adoption::require_unclaimed(&self.inner.state_dir, &guard, &mapping)?;
         if filter_change::hold(&guard.store, &mapping.id)?.is_some()
             || guard.filter_change_running(&mapping.id)
         {
@@ -5292,6 +5304,7 @@ impl SyncManager {
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
         let mut mapping = lookup_mapping(&guard.store, &mapping_id)?;
+        adoption::require_unclaimed(&self.inner.state_dir, &guard, &mapping)?;
         if filter_change::pending_archive(&self.inner.state_dir, &mapping_id)? {
             return Err(filter_change::rejected(
                 "Finish the pending archive before changing the Recovery folder.",
@@ -7465,9 +7478,16 @@ fn reconcile_startup_state(
             );
         }
         let archive_pending = filter_change::pending_archive(state_dir, &run.mapping_id)?;
+        let adoption_pending = run.mode == "adopt_baseline"
+            && mapping
+                .as_ref()
+                .map(|mapping| adoption::has_pending(state_dir, mapping))
+                .transpose()?
+                .unwrap_or(false);
         let stopped = (dead
             && (requested
                 || archive_pending
+                || adoption_pending
                 || (run.mode == "normal"
                     && usable_bisync_workdir(state_dir, &run.workdir_path, false))
                 || (first_sync_direction(&run).is_some()
@@ -7475,8 +7495,7 @@ fn reconcile_startup_state(
                         .as_ref()
                         .is_some_and(|m| m.active_generation_id.is_none())
                     && matches!(read_bisync_lock(state_dir, &run.workdir_path), Ok(None)))))
-            || (archive_pending
-                && run.mode == "archive_move"
+            || ((adoption_pending || archive_pending && run.mode == "archive_move")
                 && run.child_pid.is_none()
                 && inspector
                     .find_processes_referencing_workdir(&run.workdir_path)
@@ -8733,6 +8752,28 @@ struct InitPreflightOutput {
     gen_record: GenerationRecord,
 }
 
+#[derive(Clone, Copy)]
+enum InitialSetup {
+    Directional(Option<InitPreference>),
+    Adoption,
+}
+
+impl InitialSetup {
+    fn direction(
+        self,
+        mapping_id: &MappingId,
+        local: &EndpointInventory,
+        remote: &EndpointInventory,
+    ) -> Result<InitPreference, ManagerError> {
+        match self {
+            Self::Directional(expected) => {
+                decide_init_direction(mapping_id, local, remote, expected)
+            }
+            Self::Adoption => Ok(InitPreference::Path1),
+        }
+    }
+}
+
 fn record_local_name_renames(
     inner: &ManagerInner,
     mapping_id: &MappingId,
@@ -8853,7 +8894,7 @@ fn run_init_preflight_unlocked(
     (account, queued_lock): (&AccountRecord, Option<&AccountConfigLock>),
     all_mappings: &[MappingRecord],
     gen_num: i64,
-    expected_direction: Option<InitPreference>,
+    setup: InitialSetup,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<InitPreflightOutput>, ManagerError> {
     if is_cancelled() {
@@ -8964,7 +9005,7 @@ fn run_init_preflight_unlocked(
                 });
             }
         };
-        decide_init_direction(&mapping.id, &local, &remote, expected_direction)?;
+        setup.direction(&mapping.id, &local, &remote)?;
         inner.launcher.engine_metadata()?;
         verify_local_disk()?;
         if is_cancelled() {
@@ -9019,6 +9060,9 @@ fn run_init_preflight_unlocked(
     effective_filters.extend(archive_staging_filter(&mapping.archive_folders));
     let mapping = &mapping;
     if has_selected_archives(&mapping.archive_folders) {
+        let InitialSetup::Directional(expected_direction) = setup else {
+            return Err(adoption::invalid_archives());
+        };
         prepare_confirmed_archives(
             inner,
             mapping,
@@ -9048,8 +9092,7 @@ fn run_init_preflight_unlocked(
             }
             let remote_inv =
                 inspect_local_endpoint(remote_root, &mapping.collection, &effective_filters)?;
-            let dir =
-                decide_init_direction(&mapping.id, &local_inv, &remote_inv, expected_direction)?;
+            let dir = setup.direction(&mapping.id, &local_inv, &remote_inv)?;
 
             // Qualify engine metadata BEFORE mutating endpoints (creating recovery dirs/markers).
             let engine_meta = inner.launcher.engine_metadata()?;
@@ -9107,8 +9150,7 @@ fn run_init_preflight_unlocked(
             )?)?;
             let (remote_inv, marker) =
                 preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?;
-            let direction =
-                decide_init_direction(&mapping.id, &local_inv, &remote_inv, expected_direction)?;
+            let direction = setup.direction(&mapping.id, &local_inv, &remote_inv)?;
             let engine_meta = inner.launcher.engine_metadata()?;
             if is_cancelled() {
                 return Ok(None);
@@ -9447,6 +9489,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             control: control.clone(),
                             phase: change.phase(),
                             archive: matches!(change, FilterJob::Archive { .. }),
+                            adoption: matches!(change, FilterJob::Adopt { .. }),
                         });
                         guard.worker_busy = true;
                         DequeueOutcome::FilterChange(job.mapping_id, change.clone(), control, lock)
@@ -9595,7 +9638,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             (&account, lock.as_ref()),
                             &all_mappings,
                             gen_num,
-                            expected_direction,
+                            InitialSetup::Directional(expected_direction),
                             &is_cancelled,
                         );
                         (lock, result)
@@ -9859,6 +9902,9 @@ fn prepare_run_locked(
     purpose: RunPurpose,
     first_sync: Option<&FirstSyncRequest>,
 ) -> Result<PreparedRun, ManagerError> {
+    if !matches!(purpose, RunPurpose::Bisync(RunMode::Adopt)) {
+        adoption::require_finished(&inner.state_dir, &mapping)?;
+    }
     if filter_change::pending_archive(&inner.state_dir, &mapping.id)?
         && !guard
             .active_filter_change
@@ -9966,6 +10012,7 @@ fn prepare_run_locked(
         RunPurpose::Bisync(RunMode::Normal) => "normal",
         RunPurpose::Bisync(RunMode::Initialize(InitPreference::Path1)) => "init_path1",
         RunPurpose::Bisync(RunMode::Initialize(InitPreference::Path2)) => "init_path2",
+        RunPurpose::Bisync(RunMode::Adopt) => "adopt_baseline",
     }
     .to_owned();
 
@@ -10475,7 +10522,9 @@ fn inspect_resume_subset(
             true,
             drive.is_some(),
         ),
-        RunMode::Normal => unreachable!("only initialization is resumable"),
+        RunMode::Normal | RunMode::Adopt => {
+            unreachable!("only directional initialization is resumable here")
+        }
     }
     .map_err(Into::into)
 }
@@ -10498,7 +10547,9 @@ fn archive_owned_resume_partials(
             prepared.mapping.local_recovery_root.as_path(),
             prepared.run.backup_dir1.as_path(),
         ),
-        RunMode::Normal => unreachable!("only initialization is resumable"),
+        RunMode::Normal | RunMode::Adopt => {
+            unreachable!("only directional initialization is resumable here")
+        }
     };
     let io_error = |err: io::Error| ManagerError::Io {
         cause: format!("Could not preserve an interrupted rclone staging file: {err}."),
@@ -12059,6 +12110,7 @@ mod tests {
                 control: control.clone(),
                 phase: FilterMigrationPhase::CatchUp,
                 archive: false,
+                adoption: false,
             });
         }
 

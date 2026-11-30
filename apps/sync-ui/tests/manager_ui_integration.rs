@@ -166,6 +166,51 @@ fn drive_wizard_init(
 }
 
 #[test]
+fn manager_source_adopts_two_populated_folders_after_review() {
+    let Some(rclone_bin) = pinned_rclone_path() else {
+        eprintln!("skipping adoption UI integration: pinned rclone is unavailable");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (state, finder, parent, drive, mac, recovery) = setup_dirs(root.path());
+    fs::write(mac.join("notes.txt"), b"mac notes").unwrap();
+    fs::write(drive.join("notes.txt"), b"drive notes").unwrap();
+    let source = ManagerSource::spawn_for_app(test_mgr_config(
+        state,
+        finder,
+        Arc::new(RealBisyncLauncher::new(Some(rclone_bin))),
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    configure_fixture_wizard(&source, &parent, &drive, &mac, &recovery);
+    source.dispatch(UiCommand::WizardSetStep(WizardStep::Review));
+    let reviewed = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.adoption_review.is_some() || snapshot.action_error.is_some()
+    });
+    let comparison = reviewed
+        .wizard
+        .adoption_review
+        .expect("the real wizard compared the folders");
+    assert_eq!(comparison.differences().len(), 1);
+    assert_eq!(comparison.differences()[0].path, "notes.txt");
+    source.dispatch(UiCommand::WizardSetAdoptionChoice(
+        "notes.txt".into(),
+        sync_manager::AdoptionChoice::UseMac,
+    ));
+    source.dispatch(UiCommand::WizardSetNoOtherSyncConfirmed(true));
+    source.dispatch(UiCommand::WizardStartFirstSync);
+    let ready = wait_for_snapshot(&source, Duration::from_secs(30), |snapshot| {
+        snapshot.wizard.first_sync_completed || snapshot.action_error.is_some()
+    });
+    assert!(
+        ready.wizard.first_sync_completed,
+        "{:?}",
+        ready.action_error
+    );
+    assert_eq!(fs::read(drive.join("notes.txt")).unwrap(), b"mac notes");
+    source.shutdown();
+}
+
+#[test]
 fn suggested_exclusions_stay_removed_when_reopening_a_saved_mapping() {
     let tmp = tempfile::tempdir().unwrap();
     let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
