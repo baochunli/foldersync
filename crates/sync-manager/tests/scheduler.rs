@@ -8,10 +8,11 @@ use std::{
 
 use chrono::{TimeDelta, Utc};
 use rclone_adapter::{ExitStatusInfo, InitPreference, OutputLine, RunMode, StreamKind};
-use sync_core::{Execution, MappingId, Readiness, RunOutcome};
+use sync_core::{Execution, MappingId, ObservedEvent, Readiness, RunOutcome, apply_event};
 use sync_manager::{
     AddMappingCommand, FakeBisyncLauncher, FakeLaunchScript, FixedClock, InitializeCommand,
-    LocalChangeWatcher, ManagerConfig, OsVolumeProbe, StatusSnapshot, SyncManager,
+    LocalChangeWatcher, ManagerConfig, OsVolumeProbe, RecoveryCaseRecord, SqliteStateStore,
+    StatusSnapshot, SyncManager,
 };
 use tempfile::TempDir;
 
@@ -490,13 +491,59 @@ fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
     for (has_evidence, other_hold) in [(true, false), (false, false), (true, true)] {
         let fx = Fixture::new();
         fx.add("notes");
-        fx.launcher.push_script(FakeLaunchScript {
-            exit_status: ExitStatusInfo {
-                code: Some(7),
-                signal: None,
+        let mut script = upload_limit_script(None);
+        let mut quota: serde_json::Value = serde_json::from_str(&script.lines[0].text).unwrap();
+        quota["time"] = "2025-12-31T19:00:05-05:00".into();
+        quota["source"] = "operations/copy.go:354".into();
+        let stderr = |text: String| OutputLine {
+            stream: StreamKind::Stderr,
+            text,
+            truncated: false,
+        };
+        let noise = serde_json::json!({"level": "info", "msg": "x".repeat(2100)}).to_string();
+        script.lines = vec![stderr(noise); 2200];
+        script.lines.push(stderr(
+            "2025/12/31 19:00:01 ERROR : Earlier copy attempt failed".into(),
+        ));
+        script.lines.push(OutputLine {
+            stream: StreamKind::Stdout,
+            text: if has_evidence {
+                "worker output".into()
+            } else {
+                serde_json::json!({"stream": "stdout", "raw": quota.to_string(), "truncated": true})
+                    .to_string()
             },
-            ..Default::default()
+            truncated: false,
         });
+        if has_evidence {
+            script.lines.push(stderr(quota.to_string()));
+            script.lines.push(stderr(serde_json::json!({
+                "level": "error",
+                "msg": "\u{1b}[31mBisync critical error: googleapi: Error 403: User rate limit exceeded.\u{1b}[0m",
+            }).to_string()));
+            script.lines.push(stderr(
+                serde_json::json!({
+                    "level": "error",
+                    "msg": "Bisync aborted. Must run --resync to recover.",
+                })
+                .to_string(),
+            ));
+        } else {
+            quota["stream"] = "stdout".into();
+            script.lines.push(OutputLine {
+                stream: StreamKind::Stdout,
+                text: quota.to_string(),
+                truncated: false,
+            });
+            script.exit_status.code = Some(5);
+        }
+        script.lines.push(stderr(
+            serde_json::json!({"level": "notice", "msg": "Done"}).to_string(),
+        ));
+        let finish = fx.epoch + TimeDelta::minutes(1);
+        let clock = fx.clock.clone();
+        script.on_wait = Some(Arc::new(move || clock.set(finish)));
+        fx.launcher.push_script(script);
         let id = MappingId::new("notes");
         fx.manager
             .initialize(InitializeCommand {
@@ -504,8 +551,11 @@ fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
                 expected_direction: Some(InitPreference::Path1),
             })
             .unwrap();
-        assert_eq!(fx.idle().mappings[0].readiness, Readiness::RecoveryRequired);
-        let run = fx.manager.list_runs(&id).unwrap().remove(0);
+        assert_eq!(
+            fx.idle().mappings[0].readiness,
+            Readiness::NeedsInitialization
+        );
+        let mut run = fx.manager.list_runs(&id).unwrap().remove(0);
         let Fixture {
             changes,
             manager,
@@ -518,12 +568,64 @@ fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
         drop(changes);
         manager.shutdown().unwrap();
 
+        // The production finalizer wrote this log through format_ndjson_line.
+        let saved = fs::read_to_string(&run.log_path).unwrap();
+        assert!(saved.lines().count() > 1800);
+        assert!(saved.contains("\"raw\":\"2025/12/31 19:00:01 ERROR"));
+        assert!(saved.contains("\"stream\":\"stdout\""));
+        if has_evidence {
+            assert!(saved.lines().any(
+                |line| line.contains("\"source\":\"operations/copy.go:354\"")
+                    && !line.contains("\"raw\"")
+            ));
+            assert!(saved.contains("\\u001b[31mBisync critical error"));
+        }
+        let marker: serde_json::Value =
+            serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+        assert_eq!(marker["stream"], "manager");
+        assert_eq!(marker["warning"], "output_buffer_truncated");
+
+        let db_path = temp.path().join("state/state.sqlite");
         {
-            let conn = rusqlite::Connection::open(temp.path().join("state/state.sqlite")).unwrap();
+            let mut store = SqliteStateStore::open(&db_path).unwrap();
+            let mut mapping = store.get_mapping(&id).unwrap().unwrap();
+            mapping.state = apply_event(
+                mapping.state,
+                ObservedEvent::RunFinished(RunOutcome::UnknownFailure),
+            )
+            .state;
+            mapping.last_run_outcome = Some(RunOutcome::UnknownFailure);
+            mapping.last_run_summary_text = Some("Diagnostic capture incomplete".into());
+            run.outcome_kind = Some("incomplete_diagnosis".into());
+            run.outcome_detail = mapping.last_run_summary_text.clone();
+            store
+                .commit_run_terminal(
+                    &run,
+                    Some(&mapping),
+                    Some(&RecoveryCaseRecord {
+                        id: "incomplete-case".into(),
+                        mapping_id: id.clone(),
+                        run_id: Some(run.id.clone()),
+                        status: "open".into(),
+                        reason_kind: "incomplete_diagnosis".into(),
+                        cause: "Diagnostic capture incomplete".into(),
+                        next_step: "Review the saved output".into(),
+                        workdir_path: Some(run.workdir_path.clone()),
+                        backup_dir1: Some(run.backup_dir1.clone()),
+                        backup_dir2: Some(run.backup_dir2.clone()),
+                        log_path: Some(run.log_path.clone()),
+                        orphan_pid: None,
+                        created_at: finish.to_rfc3339(),
+                        resolved_at: None,
+                        resolution_note: None,
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
-                "UPDATE runs SET outcome_kind = 'incomplete_diagnosis';
-                 UPDATE recovery_cases SET reason_kind = 'incomplete_diagnosis';
-                 ALTER TABLE runs DROP COLUMN first_sync_total_bytes;
+                "ALTER TABLE runs DROP COLUMN first_sync_total_bytes;
                  ALTER TABLE runs DROP COLUMN first_sync_bytes_copied;
                  ALTER TABLE runs DROP COLUMN retry_not_before;
                  DELETE FROM schema_migrations WHERE version = 12;",
@@ -538,18 +640,6 @@ fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
                 .unwrap();
             }
         }
-        if has_evidence {
-            let raw = upload_limit_script(None).lines.remove(0).text;
-            let quota = serde_json::json!({"stream": "stderr", "raw": raw});
-            fs::write(
-                &run.log_path,
-                format!(
-                    "{quota}\n{{\"stream\":\"manager\",\"warning\":\"output_buffer_truncated\"}}\n"
-                ),
-            )
-            .unwrap();
-        }
-
         let fx = Fixture::open(temp, epoch, clock, launcher);
         let snapshot = fx.manager.snapshot();
         let mapping = &snapshot.mappings[0];
@@ -570,7 +660,7 @@ fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
         );
         assert_eq!(
             mapping.retry_at,
-            reclassified.then(|| epoch + TimeDelta::days(1))
+            reclassified.then(|| epoch + TimeDelta::days(1) + TimeDelta::seconds(5))
         );
         if reclassified {
             assert_eq!(mapping.readiness, Readiness::NeedsInitialization);

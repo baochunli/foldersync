@@ -61,7 +61,7 @@ pub use manager::{
     FinderActionDispatch, InitializeCommand, ManagerCommand, ManagerConfig, OperationCanceller,
     OperationHandle, PreflightPhase, PreflightPreview, PreparedDraft, PreparedFirstSync,
     RecoveryCaseView, RecoveryCopyEntry, RecoveryCopySide, RecoveryReport, RemoteEndpoint,
-    SyncManager, WizardInventoryCache,
+    SyncManager, WizardInventoryCache, parse_run_log_line,
 };
 pub use name_transaction::{NameRename, NameRenameBatch};
 pub use platform::{

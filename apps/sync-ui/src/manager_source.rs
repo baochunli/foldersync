@@ -22,12 +22,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::DateTime;
+use chrono::{DateTime, NaiveDateTime};
 use nsh_core::notifications::NotificationPermission;
 use rclone_adapter::{
     BisyncMarker, DRIVE_UPLOAD_LIMIT_MESSAGE, InitPreference, LogEvent, LogLevel, OutputLimits,
     ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, TransferStats, parse_log_line,
+    SpawnOptions, TransferStats, parse_log_line, strip_ansi_codes,
 };
 use sync_core::{
     ACCESS_MARKER_FILENAME, AccountId, CloudCollection, DEFAULT_EXCLUSIONS, Execution,
@@ -4028,38 +4028,43 @@ fn run_log_summary(lines: &[String]) -> (Vec<String>, Option<TransferStats>) {
     let mut groups = BTreeMap::new();
     let mut last_stats = None;
     for (index, line) in lines.iter().enumerate() {
-        let LogEvent::Structured(event) = parse_log_line(line) else {
+        let Some(line) = sync_manager::parse_run_log_line(line) else {
             continue;
         };
-        if let Some(stats) = event.stats {
-            last_stats = Some(stats);
-        }
-        let decisive = matches!(
-            event.marker,
-            Some(
-                BisyncMarker::DriveUploadLimit
-                    | BisyncMarker::MaxDeleteAborted { .. }
-                    | BisyncMarker::AccessCheckFailed { .. }
-                    | BisyncMarker::AuthFailure { .. }
-                    | BisyncMarker::InvalidConfig { .. }
-                    | BisyncMarker::EndpointMismatch { .. }
-            )
-        );
-        if decisive || matches!(event.level, LogLevel::Error | LogLevel::Critical) {
-            let message = event.plain_msg.trim().to_owned();
-            let priority = if decisive {
-                0
-            } else if event.level == LogLevel::Critical {
-                1
-            } else {
-                2
-            };
-            let entry = groups
-                .entry((message, event.object))
-                .or_insert((priority, index, 0_usize));
-            entry.0 = entry.0.min(priority);
-            entry.2 += 1;
-        }
+        let (message, object, priority) = match parse_log_line(&line.text) {
+            LogEvent::Structured(event) => {
+                if let Some(stats) = event.stats {
+                    last_stats = Some(stats);
+                }
+                let priority = match event.marker {
+                    Some(
+                        BisyncMarker::DriveUploadLimit
+                        | BisyncMarker::MaxDeleteAborted { .. }
+                        | BisyncMarker::AccessCheckFailed { .. }
+                        | BisyncMarker::AuthFailure { .. }
+                        | BisyncMarker::InvalidConfig { .. }
+                        | BisyncMarker::EndpointMismatch { .. },
+                    ) => 0,
+                    _ => match event.level {
+                        LogLevel::Critical => 1,
+                        LogLevel::Error => 2,
+                        _ => continue,
+                    },
+                };
+                (event.plain_msg.trim().to_owned(), event.object, priority)
+            }
+            LogEvent::Raw(line) => {
+                let Some((message, priority)) = plain_stderr_error(&line) else {
+                    continue;
+                };
+                (message, None, priority)
+            }
+        };
+        let entry = groups
+            .entry((message, object))
+            .or_insert((priority, index, 0_usize));
+        entry.0 = entry.0.min(priority);
+        entry.2 += 1;
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_unstable_by_key(|(_, (priority, first_index, _))| (*priority, *first_index));
@@ -4085,6 +4090,29 @@ fn run_log_summary(lines: &[String]) -> (Vec<String>, Option<TransferStats>) {
     (errors, last_stats)
 }
 
+fn plain_stderr_error(line: &str) -> Option<(String, u8)> {
+    const TIMESTAMP_LEN: usize = "2000/01/01 00:00:00".len();
+    let line = strip_ansi_codes(line);
+    let line = line.trim_start();
+    // Rclone's plain logger prefixes dated lines with `YYYY/MM/DD HH:MM:SS `.
+    let line = if line
+        .get(..TIMESTAMP_LEN)
+        .is_some_and(|prefix| NaiveDateTime::parse_from_str(prefix, "%Y/%m/%d %H:%M:%S").is_ok())
+    {
+        line[TIMESTAMP_LEN..].strip_prefix(' ')?
+    } else {
+        line
+    };
+    let (level, message) = line.split_once(':')?;
+    let priority = match level.trim().to_ascii_uppercase().as_str() {
+        "CRITICAL" | "FATAL" | "ALERT" | "EMERGENCY" => 1,
+        "ERROR" => 2,
+        _ => return None,
+    };
+    let message = message.trim();
+    (!message.is_empty()).then(|| (message.to_owned(), priority))
+}
+
 #[cfg(test)]
 #[test]
 fn run_log_summary_prioritizes_decisive_errors_and_counts_repeated_paths() {
@@ -4104,6 +4132,28 @@ fn run_log_summary_prioritizes_decisive_errors_and_counts_repeated_paths() {
     assert_eq!(errors[1], "draft.txt · temporary error");
     let stats = stats.unwrap();
     assert_eq!((stats.total_transfers, stats.total_bytes), (3, 12));
+}
+
+#[cfg(test)]
+#[test]
+fn review_run_details_includes_wrapped_stderr_errors() {
+    let lines = [
+        r#"{"stream":"stderr","raw":"2026/06/30 12:34:56 ERROR : Projects/example.bin: Failed to copy"}"#,
+        r#"{"stream":"stderr","raw":"2026/06/30 12:34:57 ERROR : Projects/example.bin: Failed to copy"}"#,
+        r#"{"stream":"stderr","raw":"2026/06/30 12:34:58 CRITICAL: Failed to create file system"}"#,
+        r#"{"stream":"stderr","raw":"Error: unknown flag: --example"}"#,
+        r#"{"stream":"stderr","raw":"2026/06/30 12:34:56 INFO  : Working/error: notes.txt"}"#,
+        r#"{"stream":"stdout","raw":"ERROR : ignored output"}"#,
+        r#"{"stream":"manager","raw":"ERROR : ignored annotation"}"#,
+    ].map(str::to_owned);
+    assert_eq!(
+        run_log_summary(&lines).0,
+        [
+            "Failed to create file system",
+            "Projects/example.bin: Failed to copy (2 occurrences)",
+            "unknown flag: --example",
+        ]
+    );
 }
 
 fn load_recovery_checklist(state: &mut WorkerState, mapping_id: &MappingId) {
@@ -6198,6 +6248,7 @@ fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Ton
     match outcome {
         Some("success") => ("Completed", Tone::Ok, IconKind::Check),
         Some("success_with_conflicts") => ("Completed with conflicts", Tone::Attn, IconKind::Bang),
+        Some("drive_upload_limit") => ("Upload limit reached", Tone::Neutral, IconKind::Pause),
         Some("stopped") => ("Stopped", Tone::Neutral, IconKind::Stop),
         Some("first_sync_stopped") => ("First sync stopped", Tone::Neutral, IconKind::Stop),
         Some("interrupted" | "force_stopped" | "canceled_before_spawn") => {
@@ -6209,6 +6260,15 @@ fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Ton
         _ if status == "running" || status == "starting" => ("Running", Tone::Run, IconKind::Sync),
         _ => ("Needs review", Tone::Err, IconKind::Alert),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn review_run_details_daily_upload_limit_is_a_neutral_pause() {
+    assert_eq!(
+        run_result_display(Some("drive_upload_limit"), "failed"),
+        ("Upload limit reached", Tone::Neutral, IconKind::Pause),
+    );
 }
 
 fn project_run_record(r: RunRecord) -> RunRecordSnapshot {

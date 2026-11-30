@@ -7360,6 +7360,36 @@ fn format_ndjson_line(line: &OutputLine, timestamp: &str) -> String {
     .unwrap_or_else(|_| r#"{"raw":"<serialization-error>"}"#.to_string())
 }
 
+/// Decodes engine stderr from `output.ndjson`. Rclone's JSON events are saved
+/// directly. Plain text and truncated lines carry a stream and raw payload.
+pub fn parse_run_log_line(line: &str) -> Option<OutputLine> {
+    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+    let record = record.as_object()?;
+    if let Some(stream) = record.get("stream") {
+        if stream.as_str() != Some("stderr") {
+            return None;
+        }
+        if let Some(raw) = record.get("raw") {
+            return Some(OutputLine {
+                stream: StreamKind::Stderr,
+                text: raw.as_str()?.to_owned(),
+                truncated: record
+                    .get("truncated")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+
+    record.get("level")?.as_str()?;
+    record.get("msg")?.as_str()?;
+    Some(OutputLine {
+        stream: StreamKind::Stderr,
+        text: line.to_owned(),
+        truncated: false,
+    })
+}
+
 fn reconcile_startup_state(
     state_dir: &Path,
     store: &mut SqliteStateStore,
@@ -11858,13 +11888,6 @@ fn first_sync_transfer_counts(
 }
 
 fn saved_run_output(state_dir: &Path, run: &RunRecord) -> Option<impl Iterator<Item = OutputLine>> {
-    #[derive(Deserialize)]
-    struct LoggedLine {
-        raw: String,
-        #[serde(default)]
-        truncated: bool,
-    }
-
     validate_safe_path_id("run ID", run.id.as_str()).ok()?;
     let expected = state_dir
         .join("runs")
@@ -11874,26 +11897,12 @@ fn saved_run_output(state_dir: &Path, run: &RunRecord) -> Option<impl Iterator<I
     if run.log_path != expected {
         return None;
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(expected)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = open_work_file(&expected).ok()?;
     Some(
         BufReader::new(file.take(128 * 1024 * 1024))
             .lines()
             .map_while(Result::ok)
-            .filter_map(|line| {
-                let line: LoggedLine = serde_json::from_str(&line).ok()?;
-                Some(OutputLine {
-                    stream: StreamKind::Stderr,
-                    text: line.raw,
-                    truncated: line.truncated,
-                })
-            }),
+            .filter_map(|line| parse_run_log_line(&line)),
     )
 }
 
