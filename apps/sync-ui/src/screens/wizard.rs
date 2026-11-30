@@ -3125,7 +3125,7 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
             move || c_done.navigate(ScreenRoute::Overview),
         ));
 
-    if draft.first_sync_error.is_some() {
+    if draft.first_sync_error.is_some() && draft.review_scenario != ReviewScenario::BothPopulated {
         let changed_mapping = draft
             .first_sync_mapping_id
             .clone()
@@ -3180,27 +3180,24 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
         && draft.first_sync_error.is_some()
         && let Some(mid) = draft.first_sync_mapping_id.clone()
     {
-        let resume = ctrl.clone();
-        let pending = draft.adoption_pending;
-        footer_btns = footer_btns.child(app_button(
-            if pending {
-                "Continue folder setup"
-            } else {
-                "Compare again"
-            },
-            BtnKind::Primary,
-            false,
-            false,
-            None,
-            None,
-            move || {
-                resume.send(if pending {
-                    UiCommand::ResumeFirstSync(mid.clone())
-                } else {
-                    UiCommand::FinishSetup(mid.clone())
-                })
-            },
-        ));
+        if draft.adoption_pending {
+            footer_btns = footer_btns.child(super::continue_folder_setup(
+                &ctrl,
+                &mid,
+                "wizard-continue-adoption",
+            ));
+        } else {
+            let compare = ctrl.clone();
+            footer_btns = footer_btns.child(app_button(
+                "Compare again",
+                BtnKind::Primary,
+                false,
+                false,
+                None,
+                None,
+                move || compare.send(UiCommand::FinishSetup(mid.clone())),
+            ));
+        }
     } else if snap.is_demo_mode && archive_progress.is_some() {
         footer_btns = footer_btns.child(
             app_button(
@@ -3656,6 +3653,122 @@ fn bullet(line: &str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failed_adoption_view(pending: bool) -> View {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let mut snap = ctrl.snapshot.get_untracked();
+        snap.wizard.step = WizardStep::FirstSync;
+        snap.wizard.review_scenario = ReviewScenario::BothPopulated;
+        snap.wizard.first_sync_mapping_id = Some("projects".into());
+        snap.wizard.first_sync_error = Some("The folders changed after comparison.".into());
+        snap.wizard.adoption_pending = pending;
+        snap.is_demo_mode = false;
+        render_first_sync(ctrl, &snap)
+    }
+
+    #[component]
+    fn FailedAdoptionFixture() -> impl IntoElement {
+        failed_adoption_view(false)
+    }
+
+    #[component]
+    fn PendingAdoptionWizardFixture() -> impl IntoElement {
+        failed_adoption_view(true)
+    }
+
+    #[test]
+    fn failed_adoption_only_offers_a_fresh_comparison() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<FailedAdoptionFixture>())).unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let texts = screen.texts();
+        assert!(texts.contains(&"Compare again"));
+        assert!(!texts.contains(&"Back to Review"));
+    }
+
+    #[test]
+    fn pending_adoption_can_continue_from_wizard() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<PendingAdoptionWizardFixture>())).unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        assert!(screen.matches("id:wizard-continue-adoption").unwrap());
+        assert!(!screen.texts().contains(&"Back to Review"));
+        assert!(!screen.texts().contains(&"Compare again"));
+    }
+
+    fn pending_adoption_controller() -> (AppController, sync_core::MappingId) {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let id = sync_core::MappingId::new("research");
+        ctrl.snapshot.update(|snapshot| {
+            let mapping = snapshot
+                .mappings
+                .iter_mut()
+                .find(|mapping| mapping.id == id)
+                .unwrap();
+            mapping.state = sync_core::MappingState::new(
+                sync_core::Readiness::NeedsInitialization,
+                sync_core::Execution::Idle,
+                sync_core::Intent::Enabled,
+            );
+            mapping.modifier = crate::contract::StatusModifier::None;
+            mapping.available_actions = sync_core::available_actions(&mapping.state);
+            mapping.scheduling_enabled = false;
+            mapping.adoption_pending = true;
+            snapshot.active_run = None;
+        });
+        (ctrl, id)
+    }
+
+    #[component]
+    fn PendingAdoptionOverviewFixture() -> impl IntoElement {
+        super::super::overview::overview_view(pending_adoption_controller().0)
+    }
+
+    #[component]
+    fn PendingAdoptionDetailFixture() -> impl IntoElement {
+        let (ctrl, id) = pending_adoption_controller();
+        super::super::detail::detail_view(ctrl, id)
+    }
+
+    #[test]
+    fn pending_adoption_can_continue_from_overview() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<PendingAdoptionOverviewFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(
+            app.screen()
+                .matches("id:continue-adoption-research")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pending_adoption_can_continue_from_mapping_detail() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut config = EngineConfig::new(Root::of::<PendingAdoptionDetailFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.screen().matches("id:detail-continue-adoption").unwrap());
+    }
 
     #[component]
     fn FolderActionsFixture() -> impl IntoElement {

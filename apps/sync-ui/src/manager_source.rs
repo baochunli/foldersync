@@ -1253,25 +1253,29 @@ fn manager_worker_main(
                 {
                     state.wizard.first_sync_elapsed_secs = started.elapsed().as_secs();
                 }
+                let adopting = state.wizard.review_scenario == ReviewScenario::BothPopulated;
+                if adopting {
+                    state.wizard.adoption_pending = m.adoption_pending;
+                }
                 if state.wizard.filter_migration_progress.is_some() {
                     update_filter_migration(&mut state, m, snap.sequence);
                 } else if m.readiness == Readiness::Ready && m.execution == Execution::Idle {
-                    if state.wizard.first_sync_preflight_done
-                        || state.wizard.review_scenario == ReviewScenario::BothPopulated
-                    {
+                    let verified = if adopting {
+                        m.scheduling_enabled && m.active_generation_id.is_some()
+                    } else {
+                        state.wizard.first_sync_preflight_done
+                    };
+                    if verified {
                         state.wizard.first_sync_preflight_done = true;
                         state.wizard.first_sync_markers_ready = true;
                         state.wizard.first_sync_completed = true;
                         state.wizard.first_sync_stopping = false;
                     }
-                } else if state.wizard.review_scenario == ReviewScenario::BothPopulated
+                } else if adopting
+                    && state.wizard.first_sync_stopping
                     && matches!(m.execution, Execution::Idle | Execution::Interrupted)
                 {
-                    state.wizard.adoption_pending = state
-                        .mgr
-                        .as_ref()
-                        .is_some_and(|mgr| mgr.adoption_pending(mid).unwrap_or(false));
-                    state.wizard.first_sync_stopping = false;
+                    show_stopped_first_sync(&mut state);
                 } else if m.stopped_first_sync.is_some() {
                     state.wizard.first_sync_stopping = false;
                 } else if state.wizard.first_sync_stopping
@@ -1633,7 +1637,10 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     state.wizard.first_sync_elapsed_secs = started.elapsed().as_secs();
                 }
                 if outcome == "success" {
-                    state.wizard.first_sync_completed = true;
+                    // The adoption worker still has to verify the baseline and commit Ready.
+                    if state.wizard.review_scenario != ReviewScenario::BothPopulated {
+                        state.wizard.first_sync_completed = true;
+                    }
                     state.wizard.first_sync_stopping = false;
                 } else if matches!(
                     outcome.as_str(),
@@ -1642,6 +1649,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     state.wizard.first_sync_stopping = false;
                 } else if outcome != "preflight_failed" {
                     // Surface terminal engine failures in the wizard (HIGH #4).
+                    state.wizard.first_sync_completed = false;
                     state.wizard.first_sync_stopping = false;
                     let reason = run_failure_reason(&outcome);
                     state.wizard.first_sync_error = Some(format!(
@@ -1766,6 +1774,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
         } => {
             let full = format!("{cause} {next_step}");
             if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id) {
+                state.wizard.first_sync_completed = false;
                 state.wizard.first_sync_error = Some(full.clone());
                 state.wizard.first_sync_stopping = false;
             }
@@ -2106,6 +2115,7 @@ fn handle_ui_command(
                             _ => ReviewScenario::LocalToCloud,
                         };
                         begin_first_sync(state, id);
+                        state.wizard.adoption_pending = adoption;
                     }
                     return (Some(ScreenRoute::AddMapping), None);
                 }
@@ -2954,7 +2964,10 @@ fn handle_ui_command(
                     Ok(acceptance) => {
                         let mapping = acceptance.snapshot.mappings.iter().find(|m| m.id == mid);
                         if let Some(mapping) = mapping.filter(|m| m.execution == Execution::Idle) {
-                            if mapping.stopped_first_sync.is_some() {
+                            if state.wizard.review_scenario == ReviewScenario::BothPopulated {
+                                state.wizard.adoption_pending = mapping.adoption_pending;
+                                show_stopped_first_sync(state);
+                            } else if mapping.stopped_first_sync.is_some() {
                                 state.wizard.first_sync_stopping = false;
                             } else {
                                 show_stopped_first_sync(state);
@@ -3323,6 +3336,7 @@ fn begin_first_sync(state: &mut WorkerState, mapping_id: MappingId) {
     state.wizard.first_sync_markers_ready = false;
     state.wizard.first_sync_stopping = false;
     state.wizard.first_sync_completed = false;
+    state.wizard.adoption_pending = false;
     state.wizard.first_sync_error = None;
     state.wizard.first_sync_elapsed_secs = 0;
     state.first_sync_started_at = Some(Instant::now());
@@ -3400,6 +3414,9 @@ fn show_stopped_first_sync(state: &mut WorkerState) {
     } else if wizard.changing_subfolders {
         wizard.first_sync_error =
             Some("First sync stopped. Open the mapping to review its setup.".to_owned());
+    } else if wizard.review_scenario == ReviewScenario::BothPopulated {
+        wizard.first_sync_completed = false;
+        wizard.first_sync_error = Some("Folder setup stopped.".into());
     } else {
         state.wizard.step = WizardStep::Review;
         if state.wizard.selected_archives().next().is_some() {
@@ -5645,6 +5662,7 @@ fn project_ui_snapshot(
             unreviewed_conflicts,
             available_actions: available_actions(&mapping_state),
             scheduling_enabled: m.scheduling_enabled,
+            adoption_pending: m.adoption_pending,
             filter_migration_held: m.filter_migration_held,
             archive_move_held: m.archive_move_held,
             archive_move_cause: m.archive_move_cause.clone(),

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rclone_adapter::LsJsonEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sync_core::validation::canonical_case_fold;
 
 use crate::ManagerError;
 
@@ -273,9 +274,9 @@ impl AdoptionComparison {
             .mac
             .keys()
             .chain(self.drive.keys())
-            .cloned()
+            .chain(reserved)
+            .map(|path| canonical_case_fold(path))
             .collect::<BTreeSet<_>>();
-        occupied.extend(reserved.iter().cloned());
         let mut changes = Vec::new();
         let mut expected = BTreeMap::new();
         for (path, file) in &self.mac {
@@ -306,14 +307,14 @@ impl AdoptionComparison {
                 (AdoptionGroup::Different, AdoptionChoice::KeepBoth) => {
                     let alternate = (2..=occupied.len().saturating_add(2))
                         .map(|index| format!("{path}.conflict{index}"))
-                        .find(|name| !occupied.contains(name))
+                        .find(|name| !occupied.contains(&canonical_case_fold(name)))
                         .expect("there is at least one unused number");
                     let drive = &self.drive[path];
                     record(Side::Drive, Side::Drive, path, &alternate, drive, true)?;
                     record(Side::Drive, Side::Mac, &alternate, &alternate, drive, false)?;
                     record(Side::Mac, Side::Drive, path, path, &self.mac[path], false)?;
                     expected.insert(alternate.clone(), Contents::of(drive)?);
-                    occupied.insert(alternate);
+                    occupied.insert(canonical_case_fold(&alternate));
                 }
                 (AdoptionGroup::Different, AdoptionChoice::UseDrive) => {
                     record(
@@ -394,5 +395,30 @@ pub(crate) fn adoption_rejected(cause: impl Into<String>) -> ManagerError {
     ManagerError::PreflightRejected {
         cause: cause.into(),
         next_step: "Compare both folders again before starting sync.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adoption_resolution_rejects_every_choice_with_unverified_contents() {
+        let absent: LsJsonEntry = serde_json::from_value(serde_json::json!({
+            "Path": "unverified.txt", "Name": "unverified.txt", "Size": 4,
+        }))
+        .unwrap();
+        let mut mac = absent.clone();
+        mac.hashes.insert("md5".into(), "a".repeat(32));
+        let review = AdoptionComparison::new([mac], [absent]).unwrap();
+        for choice in [
+            AdoptionChoice::KeepBoth,
+            AdoptionChoice::UseMac,
+            AdoptionChoice::UseDrive,
+        ] {
+            let choices = BTreeMap::from([("unverified.txt".into(), choice)]);
+            let error = review.resolve(&choices, &BTreeSet::new()).unwrap_err();
+            assert!(error.cause().contains("unverified.txt"), "{error:?}");
+        }
     }
 }

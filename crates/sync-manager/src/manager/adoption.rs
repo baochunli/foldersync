@@ -1,10 +1,11 @@
 use std::time::SystemTime;
 
 use rclone_adapter::{ControlledProcessRunner, LsJsonEntry, ProcessRunner, qualify_pinned_binary};
+use sync_core::validation::canonical_case_fold;
 
 use super::*;
 use crate::{
-    AdoptionChoice, AdoptionComparison,
+    AdoptionChoice, AdoptionComparison, AdoptionGroup,
     adoption::{Change, Contents, Resolution, Side, adoption_rejected, inventory},
     archive_transaction::{open_absolute_dir, open_child_dir, rename_exclusive},
 };
@@ -42,6 +43,7 @@ impl SyncManager {
             cancellation,
             progress,
         )
+        .map(|compared| compared.review)
     }
 
     pub fn start_adoption(
@@ -130,13 +132,19 @@ pub(super) struct ReviewedAdoption {
     choices: BTreeMap<String, AdoptionChoice>,
 }
 
+struct ComparedFolders {
+    review: AdoptionComparison,
+    local_listing: EndpointListing,
+    repairs: Vec<NameRename>,
+}
+
 fn compare(
     inner: &ManagerInner,
     command: &AddMappingCommand,
     drive: Option<&LockedDrive<'_>>,
     cancellation: &ProcessControl,
     progress: &mut impl FnMut(PreflightPhase),
-) -> Result<AdoptionComparison, ManagerError> {
+) -> Result<ComparedFolders, ManagerError> {
     let filters = effective_exclusions(&command.extra_exclusions)?;
     let local = validate_local_binding(&command.local_binding, &StdPathResolver)?;
     let root_identity = file_identity(&local)?;
@@ -176,11 +184,12 @@ fn compare(
         control: cancellation,
     };
     progress(PreflightPhase::Local(0));
-    let local_preview = list_local_endpoint(&local, &mut |count| {
+    let mut local_listing = list_local_endpoint(&local, &mut |count| {
         progress(PreflightPhase::Local(count));
         check_preview_cancellation(cancellation)
-    })?
-    .local_rename_inventory(&command.collection, &filters, true, None)?;
+    })?;
+    let local_preview =
+        local_listing.local_rename_inventory(&command.collection, &filters, true, None)?;
     let repairs = local_preview.name_renames.clone();
     checked_local_inventory(local_preview)?;
     let mac = mac_checksums(
@@ -211,13 +220,9 @@ fn compare(
         (&local_request, &local_runner as &dyn ProcessRunner),
         |drive| (&drive.request, &drive.runner as &dyn ProcessRunner),
     );
-    let drive_files = list_with_progress(
-        request,
-        &remote,
-        Some(&filters_path),
-        runner,
-        &mut |count| progress(PreflightPhase::DriveChecksums(count)),
-    )?;
+    let drive_files = list_with_progress(request, &remote, &filters_path, runner, &mut |count| {
+        progress(PreflightPhase::DriveChecksums(count))
+    })?;
     check_preview_cancellation(cancellation)?;
     if file_identity(&local)? != root_identity
         || destination_identity
@@ -244,7 +249,11 @@ fn compare(
             .as_ref()
             .map(|drive| &drive.account.remote_root_folder_id),
     ))?;
-    Ok(comparison)
+    Ok(ComparedFolders {
+        review: comparison,
+        local_listing,
+        repairs,
+    })
 }
 
 fn saved_command(mapping: &MappingRecord) -> Result<AddMappingCommand, ManagerError> {
@@ -283,20 +292,13 @@ fn mac_checksums(
     runner: &dyn ProcessRunner,
     (cancellation, progress): (&ProcessControl, &mut impl FnMut(usize)),
 ) -> Result<Vec<LsJsonEntry>, ManagerError> {
-    let filtered = repairs.is_empty().then_some(filters);
-    let files = list_with_progress(
-        request,
-        absolute_argument(root)?,
-        filtered,
-        runner,
-        progress,
-    )?;
+    let files = list_with_progress(request, absolute_argument(root)?, filters, runner, progress)?;
     if repairs.is_empty() {
         return Ok(files);
     }
 
     // Let the pinned engine evaluate actual filters after projecting a rename.
-    // An empty private file represents each path. No user bytes enter this tree.
+    // An empty private file represents each included path. No user bytes enter this tree.
     let projected = scratch.join("projected");
     fs::create_dir(&projected).map_err(compare_io)?;
     let repairs = ArchiveNameRepairs::all(repairs);
@@ -332,7 +334,7 @@ fn mac_checksums(
 fn list_with_progress(
     request: &LsJsonRequest,
     root: &str,
-    filters: Option<&Path>,
+    filters: &Path,
     runner: &dyn ProcessRunner,
     progress: &mut impl FnMut(usize),
 ) -> Result<Vec<LsJsonEntry>, ManagerError> {
@@ -340,7 +342,7 @@ fn list_with_progress(
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::sync_channel(64);
         let listing = scope.spawn(move || {
-            request.list_adoption_files(root, filters, &ListingProgress { runner, sender })
+            request.list_adoption_files(root, Some(filters), &ListingProgress { runner, sender })
         });
         let mut count = 0usize;
         for line in receiver {
@@ -496,6 +498,37 @@ pub(super) fn require_finished(state: &Path, mapping: &MappingRecord) -> Result<
     Ok(())
 }
 
+pub(super) fn forget_completed(state: &Path, mapping: &MappingRecord) -> Result<(), ManagerError> {
+    require_finished(state, mapping)?;
+    let Some(journal) = load_journal(state, mapping)? else {
+        return Ok(());
+    };
+    remove_completed_artifacts(state, mapping, &journal.id)
+}
+
+fn remove_completed_artifacts(
+    state: &Path,
+    mapping: &MappingRecord,
+    id: &str,
+) -> Result<(), ManagerError> {
+    let staging = staging_path(state, mapping, id)?;
+    let path = journal_path(state, mapping)?;
+    let parent = open_absolute_dir(path.parent().expect("journal is in the mapping directory"))?;
+    match fs::remove_dir_all(staging) {
+        Ok(()) => parent.sync_all().map_err(compare_io)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(compare_io(error)),
+    }
+    // Keep the journal's pointer until its private staging directory is gone.
+    fs::remove_file(path).map_err(compare_io)?;
+    parent.sync_all().map_err(compare_io)
+}
+
+fn staging_path(state: &Path, mapping: &MappingRecord, id: &str) -> Result<PathBuf, ManagerError> {
+    let path = journal_path(state, mapping)?.with_file_name(format!("adopt-{id}"));
+    reject_symlinks_under_root("adoption staging", state, &path)
+}
+
 pub(super) fn require_unclaimed(
     state: &Path,
     guard: &SharedState,
@@ -563,19 +596,26 @@ pub(super) fn run(
     let journal = match reviewed {
         Some(reviewed) => {
             let comparison = compare(inner, &command, drive.as_ref(), control, &mut |_| {})?;
-            if comparison.fingerprint() != reviewed.fingerprint {
+            if comparison.review.fingerprint() != reviewed.fingerprint {
                 return Err(adoption_rejected(
                     "The folders changed after they were compared.",
                 ));
             }
             let free = writable_directory_space(&mapping.local_binding.resolved_path())?.free_bytes;
-            let bytes = comparison.mac_download_bytes(&reviewed.choices)?;
+            let bytes = comparison.review.mac_download_bytes(&reviewed.choices)?;
             if free < bytes.saturating_add(MIN_FREE_BYTES) {
                 return Err(adoption_rejected(
                     "The Mac folder does not have enough free space for these choices.",
                 ));
             }
-            let resolution = comparison.resolve(&reviewed.choices, &BTreeSet::new())?;
+            let reserved = conflict_siblings(
+                &comparison,
+                &reviewed.choices,
+                &command,
+                drive.as_ref(),
+                control,
+            )?;
+            let resolution = comparison.review.resolve(&reviewed.choices, &reserved)?;
             validate_conflict_names(inner, &command, &resolution, control)?;
             let journal = Journal {
                 id: Uuid::new_v4().to_string(),
@@ -688,8 +728,94 @@ pub(super) fn run(
         &now,
         "Verified the adopted folders.",
     )?;
+    if let Err(error) = remove_completed_artifacts(&inner.state_dir, &mapping, &journal.id) {
+        eprintln!(
+            "Could not remove completed adoption state for {}: {error}",
+            mapping.id
+        );
+    }
     guard.schedules.remove(mapping_id);
     Ok(())
+}
+
+fn conflict_siblings(
+    comparison: &ComparedFolders,
+    choices: &BTreeMap<String, AdoptionChoice>,
+    command: &AddMappingCommand,
+    drive: Option<&LockedDrive<'_>>,
+    control: &ProcessControl,
+) -> Result<BTreeSet<String>, ManagerError> {
+    fn parent(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(parent, _)| parent)
+    }
+
+    let parents: BTreeSet<_> = comparison
+        .review
+        .differences()
+        .iter()
+        .filter(|row| row.group == AdoptionGroup::Different)
+        .filter(|row| {
+            choices
+                .get(&row.path)
+                .copied()
+                .unwrap_or_else(|| row.default_choice())
+                == AdoptionChoice::KeepBoth
+        })
+        .map(|row| parent(&row.path))
+        .collect();
+    let mut names = BTreeSet::new();
+    if parents.is_empty() {
+        return Ok(names);
+    }
+
+    // Project the names that will be present after Mac repairs, including excluded siblings.
+    let repairs = ArchiveNameRepairs::all(&comparison.repairs);
+    for raw in comparison.local_listing.entry_paths() {
+        check_preview_cancellation(control)?;
+        let path = repairs.path(raw.to_owned());
+        if parents.contains(parent(&path)) {
+            names.insert(path);
+        }
+    }
+
+    for parent in parents {
+        check_preview_cancellation(control)?;
+        let prefix = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("{parent}/")
+        };
+        match (&command.remote_endpoint, drive) {
+            (RemoteEndpoint::LocalDir(root), None) => {
+                let directory = reject_symlinks_under_root(
+                    "conflict siblings",
+                    Path::new("/"),
+                    &root.join(parent),
+                )?;
+                for entry in fs::read_dir(directory).map_err(compare_io)? {
+                    check_preview_cancellation(control)?;
+                    let name = entry.map_err(compare_io)?.file_name();
+                    names.insert(format!("{prefix}{}", name.to_string_lossy()));
+                }
+            }
+            (RemoteEndpoint::DriveRemote { path, .. }, Some(drive)) => {
+                let directory = if parent.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{path}/{parent}")
+                };
+                for name in drive
+                    .request
+                    .list_sibling_names(&directory, &drive.runner)
+                    .map_err(compare_engine)?
+                {
+                    names.insert(format!("{prefix}{name}"));
+                }
+            }
+            _ => return Err(adoption_rejected("Choose a supported Drive folder.")),
+        }
+    }
+    Ok(names)
 }
 
 fn validate_conflict_names(
@@ -846,9 +972,10 @@ impl<'a> AdoptionExecution<'a> {
             let siblings = request
                 .list_sibling_names(parent, runner)
                 .map_err(compare_engine)?;
+            let name_key = canonical_case_fold(name);
             let related = siblings
                 .iter()
-                .filter(|item| item.eq_ignore_ascii_case(name))
+                .filter(|item| canonical_case_fold(item) == name_key)
                 .collect::<Vec<_>>();
             if related.is_empty() {
                 return Ok(None);
@@ -869,12 +996,7 @@ impl<'a> AdoptionExecution<'a> {
     }
 
     fn apply(&self, journal: &Journal) -> Result<(), ManagerError> {
-        let staging = self
-            .inner
-            .state_dir
-            .join("mappings")
-            .join(self.mapping.id.as_str())
-            .join(format!("adopt-{}", journal.id));
+        let staging = staging_path(&self.inner.state_dir, self.mapping, &journal.id)?;
         let staging =
             ensure_private_dir_under("adoption staging", &self.inner.state_dir, &staging)?;
         if !self

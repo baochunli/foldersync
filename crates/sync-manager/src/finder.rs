@@ -648,6 +648,7 @@ mod tests {
             execution,
             intent,
             scheduling_enabled: false,
+            adoption_pending: false,
             filter_migration_held: false,
             archive_move_held: false,
             archive_move_cause: None,

@@ -77,6 +77,9 @@ pub struct MappingStatusSnapshot {
     pub execution: Execution,
     pub intent: Intent,
     pub scheduling_enabled: bool,
+    /// A saved adoption waiting for a user to continue it.
+    #[serde(default)]
+    pub adoption_pending: bool,
     #[serde(default)]
     pub filter_migration_held: bool,
     #[serde(default)]

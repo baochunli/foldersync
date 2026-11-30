@@ -5242,6 +5242,7 @@ impl SyncManager {
                 next_step: "Finish a sync with this mapping before removing it.".to_owned(),
             });
         }
+        adoption::forget_completed(&self.inner.state_dir, &mapping)?;
         cancel_unchanged_check(&guard, &mapping.id);
         guard.job_queue.retain(|j| j.mapping_id != mapping.id);
         guard.storage_blocked_mappings.remove(&mapping.id);
@@ -8191,6 +8192,10 @@ fn recovery_change_blocker(
 
 fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapshot, ManagerError> {
     let store = &guard.store;
+    let state_dir = store
+        .path()
+        .parent()
+        .expect("database is inside the state directory");
     let scheduling_paused = guard.scheduling_paused;
     let mappings = store.list_mappings()?;
     let mut views = Vec::with_capacity(mappings.len());
@@ -8446,6 +8451,8 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
                 })
             });
 
+        let adoption_pending =
+            !guard.filter_change_running(&m.id) && adoption::has_pending(state_dir, &m)?;
         let previous_local_recovery_roots = m
             .previous_local_recovery_roots
             .into_iter()
@@ -8461,6 +8468,7 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .iter()
             .find(|case| case.reason_kind == filter_change::ARCHIVE_HOLD);
         views.push(MappingStatusSnapshot {
+            adoption_pending,
             archive_move_held: archive_case.is_some(),
             archive_move_cause: archive_case.map(|case| case.cause.clone()),
             filter_migration_held: open_cases

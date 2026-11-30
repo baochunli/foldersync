@@ -361,9 +361,10 @@ Transfer estimates omit excluded files and rely on backend-reported sizes.
 Adoption checks the reviewed fingerprint again with the mapping claimed and
 the account locked. A stale review stops before any change to the folders.
 Once changes begin, a private journal retains the chosen operations and the
-last verified step. **Continue folder setup** uses that journal after Stop
-or restart and checks the exact source, live destination and Recovery files
-before continuing. Scheduling remains off until both folders pass the
+last verified step. Choose **Continue folder setup** in the wizard after
+Stop, or on **Overview** or in **Mapping Detail** after restart. FolderSync
+checks the exact source, live destination and Recovery files against the
+journal before continuing. Scheduling remains off until both folders pass the
 checksum check and the engine records the baseline without transfers.
 
 First sync establishes a disjoint recovery path on the same account remote

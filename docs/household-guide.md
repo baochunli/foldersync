@@ -42,9 +42,11 @@ A mapping is one Google Drive folder paired with a folder on this Mac.
    transfer when the expected byte total is known. FolderSync can estimate
    time left after two minutes. Keep the destination folder unchanged until
    first sync finishes, and ask others with access to wait before editing it.
-5. If you stop while combining two folders, choose **Continue folder setup**
-   to resume the saved choices. If the folders changed before setup started,
-   choose **Compare again** and review the changes.
+5. If you stop after FolderSync saves your choices, choose **Continue folder
+   setup** in the wizard. After reopening FolderSync,
+   choose **Continue folder setup** on **Overview** or in **Mapping Detail**.
+   If the folders changed before setup started, choose **Compare again** in
+   the wizard and review the changes.
    For an ordinary upload or download, open the mapping to see when it will continue.
    FolderSync resumes it at the next scheduled time while scheduling is enabled
    and the required disk is connected. Before it resumes, it checks that files

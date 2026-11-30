@@ -4177,6 +4177,7 @@ fn make_mapping(
         change_watch_unavailable_reason: (id == "family")
             .then(|| "Google Drive changes can't be watched for shared drives.".to_owned()),
         scheduling_enabled: state.readiness() == Readiness::Ready,
+        adoption_pending: false,
         filter_migration_held: false,
         archive_move_held: false,
         archive_move_cause: None,

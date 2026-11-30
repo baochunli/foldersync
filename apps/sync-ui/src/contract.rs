@@ -479,6 +479,7 @@ pub struct MappingSnapshot {
     pub unreviewed_conflicts: Option<UnreviewedConflicts>,
     pub available_actions: Vec<AvailableAction>,
     pub scheduling_enabled: bool,
+    pub adoption_pending: bool,
     pub filter_migration_held: bool,
     pub archive_move_held: bool,
     pub archive_move_cause: Option<String>,
@@ -558,6 +559,14 @@ impl StatusLink {
 }
 
 impl MappingSnapshot {
+    pub(crate) fn can_continue_adoption(&self) -> bool {
+        self.adoption_pending
+            && matches!(
+                self.state.execution,
+                Execution::Idle | Execution::Interrupted
+            )
+    }
+
     pub(crate) fn was_stopped(&self) -> bool {
         self.last_run
             .is_some_and(|run| run.outcome == RunOutcome::Stopped)
