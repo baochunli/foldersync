@@ -21,7 +21,8 @@ use std::{
 use thiserror::Error;
 
 use crate::log_parser::{
-    BisyncMarker, LogEvent, LogLevel, is_raw_usage_error, parse_log_line, strip_ansi_codes,
+    BisyncMarker, LogEvent, LogLevel, is_plaintext_token_refresh_failure, is_raw_usage_error,
+    parse_log_line, strip_ansi_codes,
 };
 
 const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -293,6 +294,7 @@ impl BoundedLineBuffer {
         match parse_log_line(&line.text) {
             LogEvent::Raw(raw) => {
                 if is_raw_usage_error(&raw)
+                    || is_plaintext_token_refresh_failure(&raw)
                     || raw.contains(" ERROR : ")
                     || raw.contains(" FATAL : ")
                     || raw.contains(" CRITICAL : ")

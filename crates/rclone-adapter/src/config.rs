@@ -220,11 +220,15 @@ pub(crate) fn config_output_indicates_credential_helper_failure(output: &Capture
 pub(crate) fn stderr_indicates_auth_failure(text: &str) -> bool {
     let plain = strip_ansi_codes(text);
     let lower = plain.to_ascii_lowercase();
-    lower.contains("--password-command")
-        || lower.contains("password command failed")
-        || lower.contains("unable to decrypt configuration")
-        || lower.contains("authentication_required")
-        || lower.contains("wrong password")
+    use crate::auth::SignInFailureKind;
+    matches!(
+        SignInFailureKind::from_diagnostic(&lower),
+        SignInFailureKind::CredentialHelper
+            | SignInFailureKind::AccessDenied
+            | SignInFailureKind::InvalidClient
+            | SignInFailureKind::RedirectMismatch
+            | SignInFailureKind::Expired
+    ) || lower.contains("authentication_required")
         || lower.contains("oauth2: cannot fetch token")
         || lower.contains("oauth2: token expired")
         || lower.contains("couldn't fetch token")

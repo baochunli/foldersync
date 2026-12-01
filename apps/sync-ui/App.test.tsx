@@ -872,6 +872,35 @@ test("Accounts show sign-in, browser wait, and connected states", async () => {
   expect(app.texts().join("\n")).toContain("work-2");
 });
 
+test("Accounts explains denied Google access and hides redacted details until expanded", async () => {
+  const app = await open(".", DESKTOP);
+  await app.press("id:nav-accounts");
+  await startDemoSignIn(app);
+  await app.press("id:accounts-simulate-denied-btn");
+
+  const collapsed = app.texts().join("\n");
+  expect(collapsed).toContain("Google didn't allow FolderSync to access your Drive.");
+  expect(collapsed).toContain("1. For the app you set up, choose Advanced");
+  expect(collapsed).toContain("2. Leave the Google Drive permission checked");
+  expect(collapsed).toContain("3. If Google says Access blocked");
+  expect(collapsed).toContain("4. Sign in with the Google account that owns the Drive folder.");
+  expect(collapsed).not.toContain("Keychain");
+  expect(collapsed).not.toContain("access_denied");
+  expect(collapsed).not.toContain("Copy details");
+
+  await app.press("id:sign-in-details-toggle");
+  const expanded = app.texts().join("\n");
+  expect(expanded).toContain("access_denied");
+  expect(expanded).toContain("state=[REDACTED]&code=[REDACTED]");
+  expect(expanded).toContain("Copy details");
+  for (const privateText of ["Usage:", "Flags:", "Help:", "--help", "fixture-state", "fixture-code"]) {
+    expect(expanded).not.toContain(privateText);
+  }
+
+  await app.press("id:sign-in-details-toggle");
+  expect(app.texts().join("\n")).not.toContain("access_denied");
+});
+
 test("Connect Google Drive explains and validates Account ID before sign-in", async () => {
   const app = await open(".", DESKTOP);
   await app.press("id:nav-accounts");

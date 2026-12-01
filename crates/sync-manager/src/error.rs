@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rclone_adapter::{LaunchError, QualificationError, RequestError};
+use rclone_adapter::{LaunchError, QualificationError, RequestError, SignInFailure};
 use sync_core::{MappingId, ValidationError};
 use thiserror::Error;
 
@@ -49,6 +49,8 @@ pub enum ManagerError {
     /// Unsupported filesystem entry or filename compatibility findings blocked onboarding.
     #[error("{cause} Next step: {next_step}")]
     PreflightRejected { cause: String, next_step: String },
+    #[error("{0}")]
+    GoogleSignIn(SignInFailure),
     /// Another mutating job is currently active globally (§3).
     #[error("{cause} Next step: {next_step}")]
     ActiveJobConflict {
@@ -131,6 +133,7 @@ impl ManagerError {
             | Self::UnsupportedSchemaVersion { cause, .. }
             | Self::Engine { cause, .. }
             | Self::Io { cause, .. } => cause.clone(),
+            Self::GoogleSignIn(failure) => failure.cause().into(),
             Self::Validation(err) => err.cause.clone(),
             Self::ValidationList(errs) => errs
                 .first()
@@ -157,6 +160,7 @@ impl ManagerError {
             | Self::UnsupportedSchemaVersion { next_step, .. }
             | Self::Engine { next_step, .. }
             | Self::Io { next_step, .. } => next_step.clone(),
+            Self::GoogleSignIn(failure) => failure.numbered_steps(),
             Self::Validation(err) => err.next_step.clone(),
             Self::ValidationList(errs) => errs
                 .first()

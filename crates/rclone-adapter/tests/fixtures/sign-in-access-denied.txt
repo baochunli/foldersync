@@ -1,0 +1,15 @@
+2026/01/02 03:04:05 NOTICE: Make sure your Redirect URL is set to "http://127.0.0.1:53682/" in your custom config.
+2026/01/02 03:04:05 NOTICE: Please go to the following link: http://127.0.0.1:53682/auth?state=fixture-state&code=fixture-code
+2026/01/02 03:04:05 NOTICE: Log in and authorize rclone for access
+2026/01/02 03:04:05 NOTICE: Waiting for code...
+Error: config failed to refresh token: Error: Auth Error
+Code: ""
+Description: No code returned by remote server: access_denied
+Help:
+Usage:
+  rclone config reconnect sample: [flags]
+Flags:
+  -h, --help   help for reconnect
+Use "rclone [command] --help" for more information about a command.
+2026/01/02 03:04:06 NOTICE: Fatal error: config failed to refresh token: Error: Auth Error
+Description: No code returned by remote server: access_denied

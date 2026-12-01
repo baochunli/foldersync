@@ -387,6 +387,9 @@ Stop, or on **Overview** or in **Mapping Detail** after restart. FolderSync
 checks the exact source, live destination and Recovery files against the
 journal before continuing. Scheduling remains off until both folders pass the
 checksum check and the engine records the baseline without transfers.
+If the sync engine cannot decrypt its configuration during folder setup,
+retry setup and open diagnostics if the error persists. If Google Drive
+access expires or is revoked, choose **Reconnect** and sign in again.
 
 First sync establishes a disjoint recovery path on the same account remote
 at `Recovery/<folder-id>/<device-id>`. Each run uses a separate directory

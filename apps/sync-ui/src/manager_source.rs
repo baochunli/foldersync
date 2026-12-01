@@ -27,7 +27,8 @@ use nsh_core::notifications::NotificationPermission;
 use rclone_adapter::{
     BisyncMarker, DRIVE_UPLOAD_LIMIT_MESSAGE, InitPreference, LogEvent, LogLevel, OutputLimits,
     ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle,
-    SpawnOptions, TransferStats, parse_log_line, strip_ansi_codes,
+    SignInFailure, SignInFailureKind, SpawnOptions, TransferStats, parse_log_line,
+    sanitize_sign_in_details, strip_ansi_codes,
 };
 use sync_core::{
     ACCESS_MARKER_FILENAME, AccountId, CloudCollection, DEFAULT_EXCLUSIONS, Execution,
@@ -217,7 +218,7 @@ enum WorkerCmd {
     WizardChecked(u64, Option<Box<WizardCheckResult>>),
     ArchiveDetailChecked(Result<ArchiveDetailResult, String>),
     AuthorizationReady(SecretString),
-    AccountOperationFinished(Result<AccountRecord, String>),
+    AccountOperationFinished(Result<AccountRecord, ActionIssue>),
     SystemActionCompleted {
         _request_id: u64,
         outcome: SystemActionOutcome,
@@ -673,6 +674,20 @@ struct RunningWizardCheck {
 
 type WizardCatalog = (Vec<CloudFolderCandidate>, Vec<SkippedCollection>);
 
+enum ActionIssue {
+    General(String),
+    SignIn(SignInFailure),
+}
+
+impl From<ManagerError> for ActionIssue {
+    fn from(error: ManagerError) -> Self {
+        match error {
+            ManagerError::GoogleSignIn(failure) => Self::SignIn(failure),
+            other => Self::General(manager_error_text(other)),
+        }
+    }
+}
+
 enum WizardCheckResult {
     Catalog(Result<WizardCatalog, String>),
     CreateFolder(Result<CollectionCandidate, ManagerError>),
@@ -683,7 +698,7 @@ enum WizardCheckResult {
         mapping: Option<Result<(MappingId, PreparedFirstSync), String>>,
     },
     FilterPreview(Result<Box<FilterChangePreview>, String>),
-    Error(String),
+    Error(ActionIssue),
 }
 
 struct WorkerState {
@@ -728,6 +743,7 @@ struct WorkerState {
     raw_log: Vec<String>,
     status_notice: Option<String>,
     action_error: Option<String>,
+    sign_in_error: Option<SignInFailure>,
     recovery_change_error: Option<(MappingId, String)>,
     device_id: String,
 }
@@ -809,6 +825,7 @@ fn manager_worker_main(
         raw_log: Vec::new(),
         status_notice: None,
         action_error: None,
+        sign_in_error: None,
         recovery_change_error: None,
         device_id: "this-mac".to_owned(),
     };
@@ -987,7 +1004,9 @@ fn manager_worker_main(
                             WizardCheckResult::CreateFolder(result) => {
                                 apply_created_folder(&mut state, result);
                             }
-                            WizardCheckResult::Error(error) => state.action_error = Some(error),
+                            WizardCheckResult::Error(error) => {
+                                record_action_issue(&mut state, error)
+                            }
                             WizardCheckResult::Inventory(wizard, prepared) => {
                                 apply_checked_wizard(&mut state, *wizard);
                                 if let Some(prepared) = prepared {
@@ -1087,7 +1106,7 @@ fn manager_worker_main(
                             if let Some(id) = operation_id {
                                 state.unverified_accounts.insert(id);
                             }
-                            state.action_error = Some(err);
+                            record_action_issue(&mut state, err);
                         }
                     }
                     need_emit = true;
@@ -1704,6 +1723,9 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             outcome,
             ..
         } => {
+            if is_sign_in_run(&outcome) {
+                state.raw_log = sign_in_log_lines(None, state.raw_log.iter().map(String::as_str));
+            }
             state.recent_runs_dirty = true;
             if state
                 .live_progress
@@ -1712,6 +1734,11 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             {
                 state.live_progress = None;
             }
+            let sign_in_run = state
+                .mgr
+                .as_ref()
+                .filter(|_| is_sign_in_run(&outcome))
+                .and_then(|mgr| mgr.get_run(&run_id).ok().flatten());
             if state.wizard.first_sync_mapping_id.as_ref() == Some(&mapping_id) {
                 if let Some(started) = state.first_sync_started_at {
                     state.wizard.first_sync_elapsed_secs = started.elapsed().as_secs();
@@ -1739,9 +1766,13 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     // Surface terminal engine failures in the wizard (HIGH #4).
                     state.wizard.first_sync_completed = false;
                     state.wizard.first_sync_stopping = false;
-                    let reason = run_failure_reason(&outcome);
-                    state.wizard.first_sync_error =
-                        Some(format!("First sync stopped because {reason}."));
+                    state.wizard.first_sync_error = sign_in_run
+                        .as_ref()
+                        .map(|run| format!("{}\n{}", run_outcome_sentence(run), run_next_step(run)))
+                        .or_else(|| {
+                            let reason = run_failure_reason(&outcome);
+                            Some(format!("First sync stopped because {reason}."))
+                        });
                     state.wizard.first_sync_error_run_id = Some(run_id.clone());
                 }
             }
@@ -1767,7 +1798,10 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
             };
             push_ui_event(
                 state,
-                activity_run_finish_message(&name, &outcome, files_transferred),
+                sign_in_run.as_ref().map_or_else(
+                    || activity_run_finish_message(&name, &outcome, files_transferred),
+                    |run| format!("{name} · {}", run_outcome_sentence(run)),
+                ),
                 Some((
                     "Run details".to_owned(),
                     ScreenRoute::RunInspection { mapping_id, run_id },
@@ -2017,6 +2051,7 @@ fn handle_ui_command(
     ) {
         state.status_notice = None;
         state.action_error = None;
+        state.sign_in_error = None;
     }
 
     match cmd {
@@ -3166,6 +3201,7 @@ fn handle_ui_command(
         | UiCommand::DemoStepMappingState(_)
         | UiCommand::DemoTickElapsed
         | UiCommand::DemoAction(_)
+        | UiCommand::DemoDenySignIn
         | UiCommand::RequestControlledQuit => (None, None),
     }
 }
@@ -3199,11 +3235,11 @@ fn start_account_operation(state: &mut WorkerState, operation: AccountOperation)
                     let result = handle
                         .wait()
                         .map(|outcome| outcome.account)
-                        .map_err(|err| err.cause());
+                        .map_err(ActionIssue::from);
                     inbox.push_cmd(WorkerCmd::AccountOperationFinished(result));
                 }));
             }
-            Err(err) => state.action_error = Some(format!("{} {}", err.cause(), err.next_step())),
+            Err(err) => record_action_issue(state, err.into()),
         }
         return;
     }
@@ -3224,7 +3260,13 @@ fn start_account_operation(state: &mut WorkerState, operation: AccountOperation)
                 AccountOperation::Check(id) => service.check_account(&id).map(|r| r.account),
                 AccountOperation::Authorize(_) => unreachable!(),
             })
-            .map_err(|err| account_error_text(&err).to_owned());
+            .map_err(|err| match err {
+                AccountError::AuthenticationRequired {
+                    sign_in: Some(failure),
+                    ..
+                } => ActionIssue::SignIn(failure),
+                other => ActionIssue::General(account_error_text(&other).to_owned()),
+            });
         inbox.push_cmd(WorkerCmd::AccountOperationFinished(result));
     }));
 }
@@ -3254,7 +3296,7 @@ impl ProcessRunner for DriveAccountProcessRunner {
 fn account_error_text(err: &AccountError) -> &'static str {
     match err {
         AccountError::AuthenticationRequired { .. } => {
-            "FolderSync couldn’t verify access. If Keychain is locked, unlock it and choose Check access. If your sign-in expired, choose Reconnect."
+            "FolderSync couldn’t verify access. Choose Reconnect and sign in again."
         }
         AccountError::GlobalDefaultConfigRefused { .. } => {
             "Choose a separate exported configuration file."
@@ -3823,9 +3865,16 @@ fn tick_suggested_rechecks_changed_folder_in_review() {
     manager.shutdown().unwrap();
 }
 
+fn record_action_issue(state: &mut WorkerState, issue: ActionIssue) {
+    match issue {
+        ActionIssue::General(message) => state.action_error = Some(message),
+        ActionIssue::SignIn(failure) => state.sign_in_error = Some(failure),
+    }
+}
+
 fn record_mgr_result<T>(state: &mut WorkerState, res: Result<T, ManagerError>) {
     if let Err(err) = res {
-        state.action_error = Some(format!("{} {}", err.cause(), err.next_step()));
+        record_action_issue(state, err.into());
     }
 }
 
@@ -3896,9 +3945,19 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
         state.action_error = Some(read_errors.join(" "));
     }
 
-    let (key_errors, stats) = run_log_summary(&log_lines);
+    let (mut key_errors, stats) = run_log_summary(&log_lines);
     if log_lines.len() > DEFAULT_RUN_LOG_MAX_LINES {
         log_lines.drain(..log_lines.len() - DEFAULT_RUN_LOG_MAX_LINES);
+    }
+    let sign_in_failure = run_sign_in_failure(&run);
+    if let Some(failure) = &sign_in_failure {
+        key_errors.clear();
+        let stderr = log_lines
+            .iter()
+            .filter_map(|line| sync_manager::parse_run_log_line(line))
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        log_lines = sign_in_log_lines(failure.details(), stderr.iter().map(String::as_str));
     }
     let log_exists = log_is_readable
         && run
@@ -3933,6 +3992,7 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
         ),
         totals: run_totals(&run, stats),
         key_errors,
+        sign_in_failure,
         next_step: run_next_step(&run),
         log_lines,
         log_path: Some(run.log_path.to_string_lossy().into_owned()),
@@ -3942,8 +4002,41 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
     });
 }
 
+fn sign_in_log_lines<'a>(
+    diagnostic: Option<&'a str>,
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let text = diagnostic
+        .into_iter()
+        .map(str::to_owned)
+        .chain(lines.into_iter().map(|line| match parse_log_line(line) {
+            LogEvent::Structured(event) => event.plain_msg,
+            LogEvent::Raw(raw) => raw,
+        }))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sanitize_sign_in_details(&text)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_sign_in_run(outcome: &str) -> bool {
+    matches!(outcome, "auth_failure" | "authentication_failure")
+}
+
+fn run_sign_in_failure(run: &RunRecord) -> Option<SignInFailure> {
+    run.outcome_kind
+        .as_deref()
+        .filter(|kind| is_sign_in_run(kind))
+        .map(|_| SignInFailure::from_stderr(run.outcome_detail.as_deref().unwrap_or_default()))
+}
+
 fn run_outcome_sentence(run: &RunRecord) -> String {
     let outcome = run.outcome_kind.as_deref().unwrap_or_default();
+    if let Some(failure) = run_sign_in_failure(run) {
+        return failure.cause().to_owned();
+    }
     match outcome {
         "success" => "The sync completed.".to_owned(),
         "success_with_conflicts" => {
@@ -3972,6 +4065,13 @@ fn run_outcome_sentence(run: &RunRecord) -> String {
 }
 
 fn run_next_step(run: &RunRecord) -> String {
+    if let Some(failure) = run_sign_in_failure(run) {
+        return if failure.kind() == SignInFailureKind::Unknown {
+            "1. Choose Reconnect and sign in to Google Drive again.".to_owned()
+        } else {
+            failure.numbered_steps()
+        };
+    }
     match run.outcome_kind.as_deref() {
         Some("success") => "No action is required.".to_owned(),
         Some("success_with_conflicts") => "Review the conflicting files in Attention.".to_owned(),
@@ -3984,9 +4084,6 @@ fn run_next_step(run: &RunRecord) -> String {
                 )
             })
             .unwrap_or_else(|| "Leave FolderSync running to continue automatically.".to_owned()),
-        Some("auth_failure" | "authentication_failure") => {
-            "Reconnect Google Drive in Accounts.".to_owned()
-        }
         Some("volume_mismatch") => "Reconnect the original local drive.".to_owned(),
         Some("access_check_failed" | "endpoint_mismatch") => {
             "Check the local and Google Drive folders, then choose Check again.".to_owned()
@@ -4704,9 +4801,7 @@ fn start_wizard_check(state: &mut WorkerState) {
                 }
                 Err(error) => {
                     // Inventory reports validation errors inline. Any remaining error belongs to the check itself.
-                    break Some(Box::new(WizardCheckResult::Error(manager_error_text(
-                        error,
-                    ))));
+                    break Some(Box::new(WizardCheckResult::Error(error.into())));
                 }
             }
         };
@@ -4772,7 +4867,9 @@ fn wizard_check_result<T>(
     result: Result<T, ManagerError>,
 ) -> Result<Result<T, String>, ManagerError> {
     match result {
-        Err(error @ ManagerError::AccountBusy { .. }) => Err(error),
+        Err(error @ (ManagerError::AccountBusy { .. } | ManagerError::GoogleSignIn(_))) => {
+            Err(error)
+        }
         result => Ok(result.map_err(manager_error_text)),
     }
 }
@@ -5074,7 +5171,7 @@ fn apply_created_folder(
                 ));
             }
         }
-        Err(err) => state.action_error = Some(manager_error_text(err)),
+        Err(err) => record_action_issue(state, err.into()),
     }
 }
 
@@ -5783,6 +5880,7 @@ fn project_ui_snapshot(
     let Some(mgr) = &state.mgr else {
         let mut s = empty_loading_snapshot();
         s.action_error = state.action_error.clone();
+        s.sign_in_error = state.sign_in_error.clone();
         s.status_notice = state.status_notice.clone();
         return s;
     };
@@ -6096,7 +6194,7 @@ fn project_ui_snapshot(
     }
 
     let volumes: Vec<VolumeSnapshot> = volumes_map.into_values().collect();
-    let attention_items = build_real_attention_items(&mappings, &volumes);
+    let attention_items = build_real_attention_items(&mappings, &volumes, &mgr_snap.mappings);
 
     UiSnapshot {
         is_demo_mode: false,
@@ -6142,6 +6240,7 @@ fn project_ui_snapshot(
         can_reopen_authorization: state.authorization_url.is_some(),
         status_notice: state.status_notice.clone(),
         action_error: state.action_error.clone(),
+        sign_in_error: state.sign_in_error.clone(),
     }
 }
 
@@ -6303,6 +6402,7 @@ fn project_run_record(r: RunRecord) -> RunRecordSnapshot {
 fn build_real_attention_items(
     mappings: &[MappingSnapshot],
     volumes: &[VolumeSnapshot],
+    manager_mappings: &[MappingStatusSnapshot],
 ) -> Vec<AttentionItem> {
     let mut items = Vec::new();
     for m in mappings {
@@ -6313,6 +6413,12 @@ fn build_real_attention_items(
         }
         match m.state.readiness() {
             Readiness::AuthenticationRequired => {
+                let failure = manager_mappings
+                    .iter()
+                    .find(|mapping| mapping.id == m.id)
+                    .and_then(|mapping| mapping.last_run_summary.as_deref())
+                    .map(SignInFailure::from_stderr)
+                    .filter(|failure| failure.kind() != SignInFailureKind::Unknown);
                 items.push(AttentionItem {
                     id: format!("attn-auth-{}", m.id),
                     priority: AttentionPriority::SignIn,
@@ -6323,12 +6429,20 @@ fn build_real_attention_items(
                     icon: IconKind::Key,
                     is_error_accent: true,
                     title: format!("Sign-in required · {}", m.display_name),
-                    cause: format!("Sign-in for {} is required.", m.account_id),
+                    cause: failure.as_ref().map_or_else(
+                        || format!("Sign-in for {} is required.", m.account_id),
+                        |failure| failure.cause().to_owned(),
+                    ),
                     what_did: format!("Held {}. Nothing was changed or deleted.", m.display_name),
-                    next_step: "Reconnect the account in Accounts.".to_owned(),
+                    next_step: failure.as_ref().map_or_else(
+                        || "1. Reconnect the account in Accounts.".to_owned(),
+                        SignInFailure::numbered_steps,
+                    ),
                     kind: AttentionKind::Authentication {
                         account_id: m.account_id.clone(),
-                        keychain_locked: false,
+                        keychain_locked: failure.is_some_and(|failure| {
+                            failure.kind() == SignInFailureKind::CredentialHelper
+                        }),
                     },
                 });
             }
@@ -6465,7 +6579,11 @@ fn build_redacted_diagnostics_text(state: &WorkerState) -> String {
                         r.mode,
                         r.status,
                         r.outcome_kind.as_deref().unwrap_or("none"),
-                        r.outcome_detail.as_deref().unwrap_or("none")
+                        if r.outcome_kind.as_deref().is_some_and(is_sign_in_run) {
+                            sanitize_sign_in_details(r.outcome_detail.as_deref().unwrap_or("none"))
+                        } else {
+                            r.outcome_detail.clone().unwrap_or_else(|| "none".into())
+                        }
                     ));
                 }
             }
@@ -6680,6 +6798,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
         can_reopen_authorization: false,
         status_notice: None,
         action_error: None,
+        sign_in_error: None,
     }
 }
 

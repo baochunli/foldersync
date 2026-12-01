@@ -465,6 +465,13 @@ pub fn App() -> impl IntoElement {
 
     let c_content = ctrl.clone();
     let c_banners = ctrl.clone();
+    let expanded_sign_in_details = signal(false);
+    let banner_snapshot = ctrl.snapshot;
+    effect(move || {
+        if banner_snapshot.with(|snap| snap.sign_in_error.is_none()) {
+            expanded_sign_in_details.set(false);
+        }
+    });
     let c_sidebar = ctrl.clone();
 
     view()
@@ -521,7 +528,50 @@ pub fn App() -> impl IntoElement {
                         );
                     }
 
-                    if let Some(err) = &snap.action_error {
+                    if let Some(failure) = &snap.sign_in_error {
+                        any = true;
+                        let dismiss = c_banners.clone();
+                        let mut guidance = view()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(4.0))
+                            .child(text(failure.cause()).text_size(px(S_COMPACT)).text_color(p.fg));
+                        for (index, step) in failure.steps().iter().enumerate() {
+                            guidance = guidance.child(
+                                text(format!("{}. {step}", index + 1))
+                                    .text_size(px(S_COMPACT))
+                                    .text_color(p.fg),
+                            );
+                        }
+                        if let Some(details) = failure.details() {
+                            guidance = guidance.child(screens::sign_in_details(
+                                details, expanded_sign_in_details, "sign-in-details-toggle",
+                            ));
+                        }
+                        col = col.child(
+                            view()
+                                .test_id("action-error-banner")
+                                .role(AccessibilityRole::Alert)
+                                .flex_col()
+                                .gap(px(8.0))
+                                .mx(px(PAGE_SIDE_PADDING))
+                                .mb(px(4.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .rounded(px(10.0))
+                                .bg(p.err_bg)
+                                .border_1()
+                                .border_color(p.err_bd)
+                                .child(view().flex_row().justify_between().items_center()
+                                    .child(status_pill(IconKind::Octagon, "Couldn't complete", Tone::Err))
+                                    .child(app_button(
+                                        "Dismiss", BtnKind::Default, true, false, None, None,
+                                        move || dismiss.send(UiCommand::DismissError),
+                                    )),
+                                )
+                                .child(guidance),
+                        );
+                    } else if let Some(err) = &snap.action_error {
                         any = true;
                         let c_dismiss = c_banners.clone();
                         col = col.child(

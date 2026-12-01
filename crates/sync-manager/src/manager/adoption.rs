@@ -414,11 +414,15 @@ fn config_decryption_error() -> ManagerError {
 }
 
 pub(super) fn engine_error(error: ManagerError) -> ManagerError {
-    match &error {
-        ManagerError::PreflightRejected { cause, .. } if config_decryption_failed(cause) => {
-            config_decryption_error()
-        }
-        _ => error,
+    let diagnostic = match &error {
+        ManagerError::PreflightRejected { cause, .. } => Some(cause.as_str()),
+        ManagerError::GoogleSignIn(failure) => failure.details(),
+        _ => None,
+    };
+    if diagnostic.is_some_and(config_decryption_failed) {
+        config_decryption_error()
+    } else {
+        error
     }
 }
 

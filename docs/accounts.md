@@ -108,6 +108,33 @@ and leaves the account eligible for another attempt. Controlled manager shutdown
 the same cancellation and allows up to one second for cleanup, subject to its
 shutdown timeout. The desktop wizard's account controls are wired separately.
 
+## If Google sign-in fails
+
+- **Google didn't allow access.** On the unverified-app screen for the app you
+  set up, choose **Advanced → Go to [app name] (unsafe)**. **Back to safety**
+  ends sign-in. Keep the Drive permission checked. If Google says **Access
+  blocked**, open Google Cloud Console → **Google Auth Platform → Audience**.
+  In **Testing**, add the account under **Test users**, or choose **Publish
+  app** to switch to **In production**. Use the Google account that owns the
+  Drive folder. Work or school accounts may need administrator approval.
+  [Google audience settings](https://support.google.com/cloud/answer/15549945)
+- **Client rejected or redirect mismatch.** In **Google Auth Platform →
+  Clients**, check that the client still exists and use its matching client ID
+  and secret. For a redirect mismatch, create a client of type **Desktop app**
+  and use that client's ID and secret.
+  [Google desktop app setup](https://developers.google.com/identity/protocols/oauth2/native-app)
+- **Access expired or was revoked.** Choose **Reconnect** in Accounts,
+  Attention, or Run details. Drive sign-ins from a project in **Testing**
+  expire after 7 days. Choose **Publish app** and reconnect to avoid that
+  limit. [Google publishing settings](https://support.google.com/cloud/answer/15549945)
+- **Sign-in didn't finish.** Try again and keep the browser tab open until
+  Google finishes. If another sign-in or app is using port 53682, finish or
+  close it first. If FolderSync couldn't reach Google, check your connection.
+- **FolderSync couldn't read the Keychain.** Unlock your macOS login Keychain
+  and retry from a logged-in desktop session.
+- **Other failures.** Try again. When available, **Show details** lets you view
+  and copy troubleshooting text with sign-in values redacted.
+
 ## Step 1: Create your own Google OAuth client
 
 After you create a client for the desktop app, continue with
@@ -239,7 +266,7 @@ unset OAUTH_SECRET
   --expected-id "<LEAF_FOLDER_ID_FROM_STEP_4>"
 ```
 
-### Troubleshoot Keychain access and browser sign-in
+### Keychain and browser setup from Terminal
 
 - Run setup from Terminal in a logged-in macOS desktop session. An SSH
   session can fail with `errSecInteractionNotAllowed`. If the login Keychain
