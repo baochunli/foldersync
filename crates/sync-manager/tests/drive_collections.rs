@@ -13,17 +13,18 @@ use std::{
 
 use chrono::TimeDelta;
 use rclone_adapter::{
-    ExitStatusInfo, FakeProcessRunner, FakeRunScript, OutputLine, PasswordCommand, ProcessError,
-    ProcessRunner, ProcessSpec, RealProcessRunner, RunHandle, SpawnOptions, StreamKind,
-    pinned_binary_path,
+    ExitStatusInfo, FakeProcessRunner, FakeRunScript, ImportRemoteSpec, OutputLine,
+    PasswordCommand, ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
+    RunHandle, SpawnOptions, StreamKind, import_single_remote_into_encrypted_config,
+    is_encrypted_config_content, pinned_binary_path, qualify_binary,
 };
 use sync_core::{AccountId, CloudCollection, MappingId, Readiness, RunOutcome};
 use sync_manager::{
-    AccountRecord, AccountServiceConfig, AddMappingCommand, CollectionSkipReason,
-    DriveAuthorization, FilterChangePreview, FilterMigrationPhase, FixedClock, FolderSizeStatus,
-    InMemorySecretStore, InitializeCommand, ManagerConfig, ManagerEvent, MappingStatusSnapshot,
-    RealBisyncLauncher, SecretStore, SecretString, SqliteStateStore, SyncManager,
-    scoped_credential_key,
+    AccountRecord, AccountServiceConfig, AddMappingCommand, AdoptionChoice, AdoptionGroup,
+    CollectionSkipReason, DriveAuthorization, FilterChangePreview, FilterMigrationPhase,
+    FixedClock, FolderSizeStatus, InMemorySecretStore, InitializeCommand, ManagerConfig,
+    ManagerError, ManagerEvent, MappingStatusSnapshot, RealBisyncLauncher, SecretStore,
+    SecretString, SqliteStateStore, SyncManager, scoped_credential_key,
 };
 
 struct FixtureRunner {
@@ -327,10 +328,201 @@ fn open_manager(
     account_config.secret_store = secrets.clone();
     account_config.process_runner = runner.clone();
     account_config.rclone_binary_override = Some(binary);
-    account_config.password_command_factory = Some(Arc::new(|_| {
-        Ok(PasswordCommand::new("/usr/bin/false", vec![]).unwrap())
-    }));
+    account_config.password_command_factory = Some(Arc::new(|_| Ok(fixture_password_command())));
     SyncManager::open_with_account_config(config, account_config).unwrap()
+}
+
+fn fixture_password_command() -> PasswordCommand {
+    PasswordCommand::new("/bin/echo", vec!["fixture".into()]).unwrap()
+}
+
+fn encrypted_adoption_fixture() -> Option<Fixture> {
+    let fx = Fixture::new_with_drive_ids(true, true)?;
+    let config_path = fx.state.join("accounts/drive/rclone.conf");
+    let source_config_path = fx.root().join("source.conf");
+    fs::rename(&config_path, &source_config_path).unwrap();
+    import_single_remote_into_encrypted_config(
+        &qualify_binary(&pinned_binary_path().unwrap()).unwrap(),
+        &RealProcessRunner,
+        &ImportRemoteSpec {
+            source_config_path,
+            source_remote_name: "household".into(),
+            target_remote_name: "household".into(),
+            lock_path: config_path.with_file_name("config.lock"),
+            target_config_path: config_path.clone(),
+            password_command: fixture_password_command(),
+            override_root_folder_id: None,
+            allow_global_default_source: false,
+        },
+    )
+    .unwrap();
+    assert!(is_encrypted_config_content(
+        &fs::read_to_string(config_path).unwrap()
+    ));
+    Some(fx)
+}
+
+#[test]
+fn adoption_baselines_identical_folders_with_encrypted_drive_config() {
+    let Some(fx) = encrypted_adoption_fixture() else {
+        return;
+    };
+    let command = fx.mapping("local", "research-id", "Data/Research");
+    fs::write(fx.root().join("local/shared.txt"), b"same").unwrap();
+    fs::write(fx.root().join("Data/Research/shared.txt"), b"same").unwrap();
+    let review = fx
+        .manager
+        .compare_for_adoption(&command, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(review.totals(AdoptionGroup::Identical).files, 1);
+    assert!(review.differences().is_empty());
+    fx.manager.add_mapping(command.clone()).unwrap();
+    fx.manager
+        .start_adoption(
+            command.id.clone(),
+            review.fingerprint().into(),
+            Default::default(),
+        )
+        .unwrap();
+    assert_adoption_baseline(&fx, &command.id);
+}
+
+#[test]
+fn adoption_moves_mac_only_file_to_recovery_with_encrypted_drive_config() {
+    let Some(fx) = encrypted_adoption_fixture() else {
+        return;
+    };
+    let command = fx.mapping("local", "research-id", "Data/Research");
+    let mac_only = fx.root().join("local/mac-only.txt");
+    fs::write(&mac_only, b"keep in Recovery").unwrap();
+    fs::write(fx.root().join("local/shared.txt"), b"same").unwrap();
+    fs::write(fx.root().join("Data/Research/shared.txt"), b"same").unwrap();
+    let review = fx
+        .manager
+        .compare_for_adoption(&command, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(review.totals(AdoptionGroup::MacOnly).files, 1);
+    fx.manager.add_mapping(command.clone()).unwrap();
+    fx.manager
+        .start_adoption(
+            command.id.clone(),
+            review.fingerprint().into(),
+            [("mac-only.txt".into(), AdoptionChoice::Recovery)].into(),
+        )
+        .unwrap();
+    assert_adoption_baseline(&fx, &command.id);
+    assert!(!mac_only.exists());
+    assert!(!fx.root().join("Data/Research/mac-only.txt").exists());
+    let recovery = fs::read_dir(fx.root().join("local-recovery/local"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read(recovery.join("mac-only.txt")).unwrap(),
+        b"keep in Recovery"
+    );
+}
+
+fn assert_adoption_baseline(fx: &Fixture, id: &MappingId) {
+    let snapshot = fx.manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    let mapping = &snapshot.mappings[0];
+    assert_eq!(mapping.readiness, Readiness::Ready, "{mapping:?}");
+    assert!(mapping.scheduling_enabled);
+    let runs = fx.manager.list_runs(id).unwrap();
+    let [run] = runs.as_slice() else {
+        panic!("expected one adoption baseline")
+    };
+    assert_eq!(run.mode, "adopt_baseline");
+    assert_eq!(run.outcome_kind.as_deref(), Some("success"));
+    assert_eq!((run.files_transferred, run.bytes_transferred), (0, 0));
+}
+
+#[test]
+fn adoption_reports_config_decryption_as_an_engine_error() {
+    let Some(fx) = Fixture::new(true) else { return };
+    let command = fx.mapping("local", "research-id", "Data/Research");
+    for (diagnostic, engine_error) in [
+        (
+            "Failed to load config file: unable to decrypt configuration",
+            true,
+        ),
+        ("401 Unauthorized: invalid credentials", false),
+    ] {
+        fx.runner.fake.push_run(FakeRunScript {
+            lines: vec![OutputLine {
+                stream: StreamKind::Stderr,
+                text: diagnostic.into(),
+                truncated: false,
+            }],
+            exit_status: ExitStatusInfo {
+                code: Some(1),
+                signal: None,
+            },
+            ..Default::default()
+        });
+        let error = fx
+            .manager
+            .compare_for_adoption(&command, &ProcessControl::default(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            matches!(error, ManagerError::Engine { .. }),
+            engine_error,
+            "{error}"
+        );
+        assert_eq!(
+            error.next_step().contains("reconnect"),
+            !engine_error,
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn adoption_baseline_reports_config_decryption_as_an_engine_error() {
+    let Some(fx) = encrypted_adoption_fixture() else {
+        return;
+    };
+    let command = fx.mapping("local", "research-id", "Data/Research");
+    fs::write(fx.root().join("local/shared.txt"), b"same").unwrap();
+    fs::write(fx.root().join("Data/Research/shared.txt"), b"same").unwrap();
+    let review = fx
+        .manager
+        .compare_for_adoption(&command, &ProcessControl::default(), &mut |_| {})
+        .unwrap();
+    let id = command.id.clone();
+    fx.manager.add_mapping(command).unwrap();
+    fx.runner.fake_first_bisync.store(true, Ordering::Relaxed);
+    fx.runner.fake.push_run(FakeRunScript {
+        lines: vec![OutputLine {
+            stream: StreamKind::Stderr,
+            text: r#"{"level":"critical","msg":"Unable to decrypt configuration"}"#.into(),
+            truncated: false,
+        }],
+        exit_status: ExitStatusInfo {
+            code: Some(1),
+            signal: None,
+        },
+        ..Default::default()
+    });
+    let events = fx.manager.subscribe_events(64);
+    fx.manager
+        .start_adoption(id.clone(), review.fingerprint().into(), Default::default())
+        .unwrap();
+    let after = fx.manager.wait_until_idle(Duration::from_secs(45)).unwrap();
+    let run = &fx.manager.list_runs(&id).unwrap()[0];
+    assert_eq!(run.outcome_kind.as_deref(), Some("invalid_config"));
+    assert!(!after.mappings[0].scheduling_enabled);
+    assert_ne!(
+        after.mappings[0].readiness,
+        Readiness::AuthenticationRequired
+    );
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        ManagerEvent::PreflightFailed { cause, next_step, .. }
+            if cause.contains("sync engine") && !next_step.contains("reconnect")
+    )));
 }
 
 const MIXED_CHILDREN: [(&str, &str); 4] = [

@@ -17,7 +17,7 @@ packaging/build-app.sh
 
 Output is physically validated inside `<repo>/target/` with zero symlinked components before any directory creation, copy, or removal (default `target/package/FolderSync.app`). The script never installs to `/Applications` and never registers with `pluginkit`.
 
-The build uses the bundled [Twin Bridge icon](../packaging/icon/README.md) by
+The build uses the bundled [Sky Loop icon](../packaging/icon/README.md) by
 default. To override it, pass a PNG at least 512×512 pixels or an `.icns` file.
 The override must be stored outside the repository.
 
