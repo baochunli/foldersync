@@ -1,12 +1,15 @@
 # FolderSync app icon
 
-Twin Bridge is original artwork for FolderSync, distributed under the
-repository’s [MIT license](../../LICENSE).
+Sky Loop is original artwork for FolderSync, distributed under the
+repository’s [MIT license](../../LICENSE). It pairs a frosted sky-ice cloud
+folder stepped behind a snow-white local folder on a macOS sky-to-azure
+squircle, with a two-tone azure and navy circular sync loop on the front folder
+face so the app sits naturally beside Finder’s blue folders and system icons.
 
 | File | Purpose |
 | --- | --- |
 | `FolderSync.svg` | Full-detail master for 64–1024 px app icon slots. |
-| `FolderSync-small.svg` | Simplified master for the 16 and 32 px slots. |
+| `FolderSync-small.svg` | Simplified master for the 16 and 32 px slots. Keep the NSH brand mark copy at `apps/sync-ui/assets/icons/folder-sync.svg` in sync. |
 | `FolderSync.icns` | Default macOS app icon installed by the packaging script. |
 | `FolderSync-menubar.svg` | 18 pt monochrome menu bar template. Keep the NSH copy at `apps/sync-ui/assets/icons/tray.svg` in sync. |
 
