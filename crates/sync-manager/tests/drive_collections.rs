@@ -471,11 +471,9 @@ fn adoption_reports_config_decryption_as_an_engine_error() {
             engine_error,
             "{error}"
         );
-        assert_eq!(
-            error.next_step().contains("reconnect"),
-            !engine_error,
-            "{error}"
-        );
+        let next_step = error.next_step().to_ascii_lowercase();
+        assert_eq!(next_step.contains("reconnect"), !engine_error, "{error}");
+        assert!(!next_step.contains("keychain"), "{error}");
     }
 }
 
@@ -521,7 +519,7 @@ fn adoption_baseline_reports_config_decryption_as_an_engine_error() {
     assert!(events.try_iter().any(|event| matches!(
         event,
         ManagerEvent::PreflightFailed { cause, next_step, .. }
-            if cause.contains("sync engine") && !next_step.contains("reconnect")
+            if cause.contains("sync engine") && next_step.contains("open diagnostics")
     )));
 }
 

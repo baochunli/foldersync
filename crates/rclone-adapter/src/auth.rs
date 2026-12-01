@@ -119,6 +119,7 @@ impl SignInFailureKind {
             "token has been expired or revoked",
             "token expired",
             "drive access expired or was revoked",
+            "401 unauthorized",
         ]) {
             Self::Expired
         } else if text.contains("53682")
@@ -761,6 +762,7 @@ mod tests {
         for stderr in [
             "Error: config failed to refresh token: failed to get token: oauth2: invalid_grant",
             "Failed to create file system for sample:: couldn't fetch token: Token has been expired or revoked.",
+            "401 Unauthorized: invalid credentials",
         ] {
             let failure = SignInFailure::from_stderr(stderr);
             assert_eq!(failure.kind(), SignInFailureKind::Expired);
