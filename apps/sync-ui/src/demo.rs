@@ -147,6 +147,7 @@ impl DemoSource {
             return snap.clone();
         }
         snap.status_notice = None;
+        snap.sign_in_error = None;
         match cmd {
             UiCommand::DemoSetPreset(preset) => {
                 self.folder_creation.borrow_mut().take();
@@ -1158,6 +1159,20 @@ impl DemoSource {
                             .insert(account_id, acct.status.clone());
                     }
                     acct.status = AccountStatus::Reconnecting;
+                }
+            }
+            UiCommand::DemoDenySignIn => {
+                if let Some(id) = snap.reconnecting_account.take() {
+                    self.prior_account_status.borrow_mut().remove(&id);
+                    if let Some(account) = snap.accounts.iter_mut().find(|account| account.id == id)
+                    {
+                        account.status = AccountStatus::SignInRequired;
+                    }
+                    snap.sign_in_error = Some(rclone_adapter::SignInFailure::from_stderr(
+                        include_str!(
+                            "../../../crates/rclone-adapter/tests/fixtures/sign-in-access-denied.txt"
+                        ),
+                    ));
                 }
             }
             UiCommand::CancelReconnect => {
@@ -2419,6 +2434,7 @@ fn build_demo_inspected_run(m: &MappingSnapshot, run_id: &RunId) -> InspectedRun
         } else {
             Vec::new()
         },
+        sign_in_failure: None,
         next_step: if run_id.as_str() == "run-teaching-interrupted" {
             "Open Recovery to check the saved sync state.".to_owned()
         } else {
@@ -3328,6 +3344,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             can_reopen_authorization: false,
             status_notice: None,
             action_error: None,
+            sign_in_error: None,
         };
         recompute_wizard_checks(&mut snap);
         return snap;
@@ -3376,6 +3393,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             can_reopen_authorization: false,
             status_notice: None,
             action_error: None,
+        sign_in_error: None,
         };
         recompute_wizard_checks(&mut snap);
         return snap;
@@ -4135,6 +4153,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         can_reopen_authorization: false,
         status_notice: None,
         action_error: None,
+        sign_in_error: None,
     };
     recompute_wizard_checks(&mut snap);
     for mapping in &mut snap.mappings {

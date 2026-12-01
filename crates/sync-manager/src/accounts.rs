@@ -18,8 +18,9 @@ use rclone_adapter::{
     AccountConfigLock, AccountLockAttempt, AuthUrlCallback, ConfigError, ControlledProcessRunner,
     DriveAuthError, DriveAuthRequest, DriveRemoteConfigSpec, DuplicateDirFinding, EngineIdentity,
     ImportRemoteSpec, LsJsonEntry, LsJsonError, LsJsonRequest, PasswordCommand, ProcessControl,
-    ProcessRunner, RealProcessRunner, ResolvedRemotePath, check_config_recovery_state,
-    cleanup_account_setup_temp_files, create_drive_remote_config_locked, find_duplicate_dir_names,
+    ProcessRunner, RealProcessRunner, ResolvedRemotePath, SignInFailure, SignInFailureKind,
+    check_config_recovery_state, cleanup_account_setup_temp_files,
+    create_drive_remote_config_locked, find_duplicate_dir_names,
     import_single_remote_into_encrypted_config_locked, is_global_default_rclone_config,
     list_dirs_with_runner, pinned_binary_path, qualify_binary, qualify_pinned_binary,
     resolve_folder_path_with_runner, run_drive_auth_locked, verify_encrypted_config,
@@ -64,7 +65,11 @@ fn format_matching_ids(ids: &[Option<String>]) -> String {
 #[derive(Debug, Error)]
 pub enum AccountError {
     #[error("{cause} Next step: {next_step}")]
-    AuthenticationRequired { cause: String, next_step: String },
+    AuthenticationRequired {
+        cause: String,
+        next_step: String,
+        sign_in: Option<SignInFailure>,
+    },
     #[error(
         "Refused to import from the default global rclone configuration `{}` without explicit confirmation.",
         path.display()
@@ -177,14 +182,22 @@ impl AccountError {
     }
 }
 
+impl From<SignInFailure> for AccountError {
+    fn from(failure: SignInFailure) -> Self {
+        Self::AuthenticationRequired {
+            cause: failure.cause().to_owned(),
+            next_step: failure.numbered_steps(),
+            sign_in: Some(failure),
+        }
+    }
+}
+
 impl From<SecretStoreError> for AccountError {
     fn from(err: SecretStoreError) -> Self {
         match err {
-            SecretStoreError::AuthenticationRequired { reason } => Self::AuthenticationRequired {
-                cause: format!("Credential store is locked or unavailable: {reason}."),
-                next_step: "Unlock your macOS login Keychain and retry the account operation."
-                    .to_string(),
-            },
+            SecretStoreError::AuthenticationRequired { .. } => {
+                SignInFailure::new(SignInFailureKind::CredentialHelper).into()
+            }
             SecretStoreError::AlreadyExists { account_id } => Self::AlreadyExists {
                 account_id: AccountId::new(account_id),
             },
@@ -194,6 +207,7 @@ impl From<SecretStoreError> for AccountError {
                 ),
                 next_step: "Reconnect the account to restore its credential store entry."
                     .to_string(),
+                sign_in: None,
             },
             SecretStoreError::InvalidAccountId(id) => Self::InvalidInput {
                 cause: format!("Invalid credential identifier `{id}`."),
@@ -212,15 +226,12 @@ impl From<SecretStoreError> for AccountError {
 impl From<ConfigError> for AccountError {
     fn from(err: ConfigError) -> Self {
         match err {
-            ConfigError::CredentialHelperFailed => Self::AuthenticationRequired {
-                cause: format!("{err}."),
-                next_step: "Unlock your macOS login Keychain, then retry from a logged-in GUI session."
-                    .to_string(),
-            },
-            ConfigError::AuthenticationRequired { reason } => Self::AuthenticationRequired {
-                cause: format!("Failed to unlock encrypted rclone configuration: {reason}."),
-                next_step: "Unlock your macOS Keychain or reconnect the account.".to_string(),
-            },
+            ConfigError::CredentialHelperFailed => {
+                SignInFailure::new(SignInFailureKind::CredentialHelper).into()
+            }
+            ConfigError::AuthenticationRequired { reason } => {
+                SignInFailure::from_stderr(&reason).into()
+            }
             ConfigError::GlobalDefaultConfigRefused { path } => {
                 Self::GlobalDefaultConfigRefused { path }
             }
@@ -262,20 +273,10 @@ impl From<ConfigError> for AccountError {
 impl From<DriveAuthError> for AccountError {
     fn from(err: DriveAuthError) -> Self {
         match err {
-            DriveAuthError::AuthenticationRequired { reason } => Self::AuthenticationRequired {
-                cause: format!("Google Drive authorization or credential store failed: {reason}."),
-                next_step:
-                    "Unlock your macOS Keychain and complete Google Drive authorization in your browser."
-                        .to_string(),
-            },
-            DriveAuthError::TokenNotSaved { remote } => Self::AuthenticationRequired {
-                cause: format!(
-                    "Google Drive authorization for remote `{remote}:` exited without saving an OAuth token in the encrypted configuration."
-                ),
-                next_step:
-                    "Run `sync-cli account reconnect --account <id> --state-dir <dir>` (or re-run `account add-drive`) to complete authorization."
-                        .to_string(),
-            },
+            DriveAuthError::SignIn(failure) => failure.into(),
+            DriveAuthError::TokenNotSaved { .. } => {
+                SignInFailure::new(SignInFailureKind::Incomplete).into()
+            }
             DriveAuthError::Config(cfg) => Self::from(cfg),
             other => Self::Engine {
                 cause: other.to_string(),
@@ -290,11 +291,9 @@ impl From<DriveAuthError> for AccountError {
 impl From<LsJsonError> for AccountError {
     fn from(err: LsJsonError) -> Self {
         match err {
-            LsJsonError::AuthenticationRequired { reason } => Self::AuthenticationRequired {
-                cause: format!("Remote authentication or credential lookup failed: {reason}."),
-                next_step: "Unlock your Keychain or reconnect the Google Drive account."
-                    .to_string(),
-            },
+            LsJsonError::AuthenticationRequired { reason } => {
+                SignInFailure::from_stderr(&reason).into()
+            }
             LsJsonError::AmbiguousDuplicate {
                 path,
                 component,
@@ -1756,6 +1755,7 @@ impl AccountService {
             return Err(AccountError::AuthenticationRequired {
                 cause: "Sign in to this Drive account before using its folders.".into(),
                 next_step: "Reconnect the Drive account in Accounts.".into(),
+                sign_in: None,
             });
         }
         let config_path = self.account_config_path(id)?;
@@ -1955,6 +1955,29 @@ mod tests {
     use crate::secrets::InMemorySecretStore;
 
     #[test]
+    fn denied_google_sign_in_explains_how_to_retry() {
+        let stderr = include_str!("../../rclone-adapter/tests/fixtures/sign-in-access-denied.txt");
+        let err = AccountError::from(DriveAuthError::SignIn(SignInFailure::from_stderr(stderr)));
+        assert_eq!(
+            err.cause(),
+            "Google didn't allow FolderSync to access your Drive."
+        );
+        assert!(err.next_step().contains("1. "));
+        assert!(err.next_step().contains("Back to safety"));
+        assert!(err.next_step().contains("Test users"));
+        assert!(err.next_step().contains("4. "));
+        for raw in [
+            "Keychain",
+            "credential store",
+            "Usage:",
+            "Flags:",
+            "fixture-state",
+        ] {
+            assert!(!err.to_string().contains(raw), "{err}");
+        }
+    }
+
+    #[test]
     fn credential_helper_failure_points_to_the_login_keychain() {
         let err = AccountError::from(ConfigError::CredentialHelperFailed);
         assert!(matches!(err, AccountError::AuthenticationRequired { .. }));
@@ -1963,7 +1986,7 @@ mod tests {
             "FolderSync's credential helper could not read the account passphrase from the Keychain."
         );
         assert!(err.next_step().contains("Unlock your macOS login Keychain"));
-        assert!(err.next_step().contains("logged-in GUI session"));
+        assert!(err.next_step().contains("logged-in desktop session"));
     }
 
     #[cfg(unix)]

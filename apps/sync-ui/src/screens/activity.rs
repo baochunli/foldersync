@@ -356,6 +356,7 @@ pub fn run_inspection_view(
     run_id: RunId,
 ) -> impl IntoElement {
     let copied_log = signal(false);
+    let expanded_sign_in_details = signal(false);
 
     dynamic(move || {
         let snap = ctrl.snapshot.get();
@@ -428,13 +429,16 @@ pub fn run_inspection_view(
                 summary = summary.child(mono_text(line.clone(), S_CAPTION, p.fg));
             }
         }
-        summary = summary
-            .child(card_title("Next step"))
-            .child(text(insp.next_step.clone()).text_color(p.fg));
+        summary = summary.child(card_title("Next step"));
+        for step in insp.next_step.lines() {
+            summary = summary.child(text(step.to_owned()).text_color(p.fg));
+        }
         copy_details.push(format!("Next step · {}", insp.next_step));
 
         let log_text = if insp.log_lines.is_empty() {
             "No log lines were recorded for this run.".to_owned()
+        } else if insp.sign_in_failure.is_some() {
+            insp.log_lines.join("\n")
         } else {
             insp.log_lines
                 .iter()
@@ -444,65 +448,107 @@ pub fn run_inspection_view(
                 .join("\n")
         };
         let copy_details = copy_details.join("\n");
-        let is_copied = copied_log.get();
-        let log_path = insp.log_path.as_ref().filter(|_| insp.log_exists).cloned();
-        let c_reveal = ctrl.clone();
-        summary = summary.child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(
+        let log_card = if let Some(failure) = &insp.sign_in_failure {
+            if let Some(mapping) = snap.mapping(&mapping_id) {
+                let reconnect = ctrl.clone();
+                let account = mapping.account_id.clone();
+                let credential_helper =
+                    failure.kind() == rclone_adapter::SignInFailureKind::CredentialHelper;
+                let check_mapping = mapping_id.clone();
+                summary = summary.child(
                     app_button(
-                        if is_copied { "Copied" } else { "Copy details" },
-                        BtnKind::Default,
+                        if credential_helper {
+                            "Check again"
+                        } else {
+                            "Reconnect"
+                        },
+                        BtnKind::Primary,
                         true,
                         false,
                         None,
                         None,
                         move || {
-                            set_clipboard(copy_details.clone());
-                            copied_log.set(true);
+                            if credential_helper {
+                                reconnect.send(UiCommand::CheckAgain(check_mapping.clone()));
+                            } else {
+                                reconnect.send(UiCommand::ReconnectAccount(account.clone()));
+                                reconnect.navigate(ScreenRoute::Accounts);
+                            }
                         },
                     )
-                    .test_id("copy-run-details"),
-                )
-                .children(log_path.map(|path| {
-                    app_button(
-                        "Reveal log in Finder",
-                        BtnKind::Default,
-                        true,
-                        false,
-                        None,
-                        None,
-                        move || c_reveal.send(UiCommand::RevealPath(path.clone())),
+                    .test_id("run-sign-in-action"),
+                );
+            }
+            if insp.log_lines.is_empty() {
+                view()
+            } else {
+                card().child(super::sign_in_details(
+                    &log_text,
+                    expanded_sign_in_details,
+                    "run-sign-in-details-toggle",
+                ))
+            }
+        } else {
+            let is_copied = copied_log.get();
+            let log_path = insp.log_path.as_ref().filter(|_| insp.log_exists).cloned();
+            let c_reveal = ctrl.clone();
+            summary = summary.child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        app_button(
+                            if is_copied { "Copied" } else { "Copy details" },
+                            BtnKind::Default,
+                            true,
+                            false,
+                            None,
+                            None,
+                            move || {
+                                set_clipboard(copy_details.clone());
+                                copied_log.set(true);
+                            },
+                        )
+                        .test_id("copy-run-details"),
                     )
-                    .test_id("reveal-run-log")
-                })),
-        );
-
-        let log_card = card()
-            .child(card_title("Run log"))
-            .child(
-                text("Recent lines, newest first")
-                    .text_size(px(S_COMPACT))
-                    .text_color(p.muted),
-            )
-            .child(
-                scroll().h(px(220.0)).w_full().child(
-                    view()
-                        .test_id("run-inspection-log-body")
-                        .selectable(true)
-                        .w_full()
-                        .bg(p.sunk)
-                        .border_1()
-                        .border_color(p.hair)
-                        .rounded(px(8.0))
-                        .px(px(11.0))
-                        .py(px(9.0))
-                        .child(mono_text(log_text, S_TINY, p.fg)),
-                ),
+                    .children(log_path.map(|path| {
+                        app_button(
+                            "Reveal log in Finder",
+                            BtnKind::Default,
+                            true,
+                            false,
+                            None,
+                            None,
+                            move || c_reveal.send(UiCommand::RevealPath(path.clone())),
+                        )
+                        .test_id("reveal-run-log")
+                    })),
             );
+
+            card()
+                .child(card_title("Run log"))
+                .child(
+                    text("Recent lines, newest first")
+                        .text_size(px(S_COMPACT))
+                        .text_color(p.muted),
+                )
+                .child(
+                    scroll().h(px(220.0)).w_full().child(
+                        view()
+                            .test_id("run-inspection-log-body")
+                            .selectable(true)
+                            .w_full()
+                            .bg(p.sunk)
+                            .border_1()
+                            .border_color(p.hair)
+                            .rounded(px(8.0))
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .child(mono_text(log_text, S_TINY, p.fg)),
+                    ),
+                )
+        };
 
         let mut copies_card = card()
             .test_id("run-inspection-recovery-copies")
@@ -810,4 +856,55 @@ fn render_active_run_card(ctrl: AppController, run: &ActiveRunSnapshot) -> View 
                 )
         }
     }
+}
+
+#[cfg(test)]
+#[component]
+fn ExpiredRunFixture() -> impl IntoElement {
+    let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+    let mapping_id = MappingId::new("teaching");
+    let run_id = RunId::new("run-teaching-interrupted");
+    ctrl.send(UiCommand::InspectRun {
+        mapping_id: mapping_id.clone(),
+        run_id: run_id.clone(),
+    });
+    ctrl.snapshot.update(|snap| {
+        let run = snap.inspected_run.as_mut().unwrap();
+        let failure = rclone_adapter::SignInFailure::from_stderr("Error: invalid_grant");
+        run.outcome = failure.cause().to_owned();
+        run.next_step = failure.numbered_steps();
+        run.log_lines = vec![failure.details().unwrap().to_owned()];
+        run.key_errors.clear();
+        run.sign_in_failure = Some(failure);
+    });
+    dynamic(move || {
+        if ctrl.route.get() == ScreenRoute::Accounts {
+            super::accounts::accounts_view(ctrl.clone()).into_element()
+        } else {
+            run_inspection_view(ctrl.clone(), mapping_id.clone(), run_id.clone()).into_element()
+        }
+    })
+}
+
+#[test]
+fn expired_run_shows_reconnect_and_discloses_diagnostics_on_demand() {
+    use nsh_core::element::Root;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    let mut app = Headless::start(EngineConfig::new(Root::of::<ExpiredRunFixture>())).unwrap();
+    app.first_render().unwrap();
+    let collapsed = app.screen().texts().join("\n");
+    assert!(collapsed.contains("Your Google Drive access expired or was revoked."));
+    assert!(collapsed.contains("1. Choose Reconnect"));
+    assert!(!collapsed.contains("invalid_grant"));
+    app.press("id:run-sign-in-details-toggle").unwrap();
+    assert!(app.screen().texts().join("\n").contains("invalid_grant"));
+    app.press("id:run-sign-in-action").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .join("\n")
+            .contains("Finish signing in in your browser")
+    );
 }

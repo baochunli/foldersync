@@ -85,6 +85,9 @@ You need a desktop OAuth client ID and secret before you can sign in.
 Keep the client ID and secret private. Never post them publicly or commit
 them to Git.
 
+See [If Google sign-in fails](accounts.md#if-google-sign-in-fails) for
+help with consent, test users, or expired access.
+
 ## Prepare your Google Drive folders
 
 1. In Drive, create a parent folder for your own sync. Keep it separate from

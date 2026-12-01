@@ -22,6 +22,46 @@ use crate::contract::{ScreenRoute, UiCommand, UiSnapshot, WizardCheck, WizardSte
 use crate::demo::DemoSource;
 use crate::manager_source::ManagerSource;
 
+pub(crate) fn sign_in_details(details: &str, expanded: Signal<bool>, test_id: &str) -> View {
+    use crate::theme::{BtnKind, Palette, S_TINY, app_button, focus_ring, mono_text};
+
+    let open = expanded.get();
+    let mut content = view().w_full().flex_col().items_start().gap(px(6.0)).child(
+        view()
+            .test_id(test_id)
+            .role(AccessibilityRole::Button)
+            .accessibility_state(AccessibilityState {
+                expanded: Some(open),
+                ..AccessibilityState::default()
+            })
+            .cursor_pointer()
+            .focus_visible(focus_ring)
+            .on_press(move || expanded.set(!open))
+            .child(text(if open { "Hide details" } else { "Show details" })),
+    );
+    if open {
+        let details = details.to_owned();
+        content = content
+            .child(scroll().w_full().h(px(108.0)).child(
+                view().w_full().selectable(true).child(mono_text(
+                    details.clone(),
+                    S_TINY,
+                    Palette::current().fg,
+                )),
+            ))
+            .child(app_button(
+                "Copy details",
+                BtnKind::Default,
+                true,
+                false,
+                None,
+                None,
+                move || set_clipboard(details.clone()),
+            ));
+    }
+    content
+}
+
 fn run_details_link(
     ctrl: &AppController,
     mapping_id: &MappingId,

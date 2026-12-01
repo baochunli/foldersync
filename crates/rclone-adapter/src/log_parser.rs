@@ -218,6 +218,20 @@ fn is_drive_upload_limit(message: &str) -> bool {
 
 pub(crate) const RESYNC_ABORT_MESSAGE: &str = "Bisync aborted. Must run --resync to recover.";
 
+pub(crate) fn is_plaintext_token_refresh_failure(line: &str) -> bool {
+    let plain = strip_ansi_codes(line);
+    let text = plain.trim().to_ascii_lowercase();
+    (text.starts_with("error:")
+        || text.starts_with("failed to ")
+        || text.starts_with("bisync critical error:")
+        || text.contains(" error:")
+        || text.contains(" critical:")
+        || text.contains(" fatal : ")
+        || text.contains(" error : "))
+        && crate::auth::SignInFailureKind::from_diagnostic(&text)
+            == crate::auth::SignInFailureKind::Expired
+}
+
 pub(crate) fn is_raw_usage_error(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("unknown flag:")

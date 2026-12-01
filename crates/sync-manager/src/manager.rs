@@ -20,9 +20,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rclone_adapter::{
     AccountConfigLock, AuthUrlCallback, BackupDir2, BoundedLineBuffer, DRIVE_UPLOAD_LIMIT_MESSAGE,
     ExitStatusInfo, InitPreference, LogEvent, LsJsonRequest, Outcome, OutputLimits, OutputLine,
-    Path2, ProcessControl, RealProcessRunner, RunMode, SpawnOptions, StreamKind,
+    Path2, ProcessControl, RealProcessRunner, RunMode, SignInFailure, SpawnOptions, StreamKind,
     classify_initialization_outcome, classify_outcome, classify_run_outcome, parse_log_line,
-    request::MAX_BANDWIDTH_LIMIT_MIB_S,
+    redact_sign_in_values, request::MAX_BANDWIDTH_LIMIT_MIB_S, sanitize_sign_in_details,
 };
 use serde::{Deserialize, Serialize};
 use sync_core::{
@@ -1408,6 +1408,10 @@ fn cancel_mapping_jobs(guard: &mut SharedState, mapping_id: &MappingId) {
 pub(crate) fn drive_error(error: AccountError) -> ManagerError {
     match error {
         AccountError::Manager(error) => *error,
+        AccountError::AuthenticationRequired {
+            sign_in: Some(failure),
+            ..
+        } => ManagerError::GoogleSignIn(failure),
         error => ManagerError::PreflightRejected {
             cause: error.cause(),
             next_step: error.next_step(),
@@ -3217,7 +3221,8 @@ impl SyncManager {
             DriveAuthorization::Reconnect(id) => id.clone(),
         };
         validate_safe_path_id("account_id", id.as_str())?;
-        let control = ProcessControl::default();
+        // The browser does not report a closed tab to the loopback server.
+        let control = ProcessControl::with_timeout(Duration::from_secs(5 * 60));
         let worker_control = control.clone();
         let (sender, result) = mpsc::channel();
         let mut guard = self.inner.state.lock().unwrap();
@@ -7334,19 +7339,27 @@ fn write_run_outcome_json(state_dir: &Path, run: &RunRecord) {
     }
 }
 
-/// Formats one captured output line as a guaranteed-valid single-line JSON
-/// object for `output.ndjson` (HIGH #8).
-fn format_ndjson_line(line: &OutputLine, timestamp: &str) -> String {
+/// Redacts and formats one captured line for live activity and output.ndjson.
+fn format_ndjson_line(line: &mut OutputLine, timestamp: &str) -> String {
     let trimmed = line.text.trim();
     if !line.truncated
         && trimmed.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && val.is_object()
-        && let Ok(compact) = serde_json::to_string(&val)
+        && let Ok(serde_json::Value::Object(mut record)) = serde_json::from_str(trimmed)
     {
-        return compact;
+        if let Some(serde_json::Value::String(message)) = record.get_mut("msg") {
+            *message = redact_sign_in_values(message);
+        }
+        if let Some(serde_json::Value::String(error)) = record
+            .get_mut("stats")
+            .and_then(|stats| stats.get_mut("lastError"))
+        {
+            *error = redact_sign_in_values(error);
+        }
+        line.text = serde_json::Value::Object(record).to_string();
+        return line.text.clone();
     }
 
+    line.text = redact_sign_in_values(&line.text);
     let stream = match line.stream {
         StreamKind::Stdout => "stdout",
         StreamKind::Stderr => "stderr",
@@ -10516,7 +10529,13 @@ fn abort_endpoint_check_failed_locked(
     run.status = "failed".to_string();
     run.finished_at = Some(now.clone());
     run.outcome_kind = Some(outcome_kind.to_string());
-    run.outcome_detail = Some(err.cause());
+    run.outcome_detail = Some(match &err {
+        ManagerError::GoogleSignIn(failure) => failure
+            .details()
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.cause()),
+        _ => err.cause(),
+    });
     run.last_verified_phase = "pre_spawn_endpoint_check_failed".to_string();
     if outcome_kind != "retryable" {
         run.retry_not_before = None;
@@ -11346,9 +11365,9 @@ fn execute_prepared_job(
         let mut max_bytes = 0u64;
         let mut max_transfers = 0u64;
         let mut max_checks = 0u64;
-        while let Ok(line) = line_rx.recv() {
+        while let Ok(mut line) = line_rx.recv() {
             let ts = forwarder_inner.clock.now_rfc3339();
-            let ndjson_line = format_ndjson_line(&line, &ts);
+            let ndjson_line = format_ndjson_line(&mut line, &ts);
             let _ = writeln!(log_file, "{ndjson_line}");
             let _ = log_file.flush();
             if let LogEvent::Structured(ev) = parse_log_line(&line.text)
@@ -11751,7 +11770,7 @@ fn map_adapter_outcome(
         Outcome::AuthFailure { reason } => (
             RunOutcome::AuthenticationFailure,
             "auth_failure",
-            reason.clone(),
+            sanitize_sign_in_details(reason),
             Vec::new(),
             None,
         ),
@@ -11937,7 +11956,7 @@ fn finalize_completed_run(
     mapping: &MappingRecord,
     is_init: bool,
     is_resume: bool,
-    run_out: rclone_adapter::RunOutput,
+    mut run_out: rclone_adapter::RunOutput,
     evidence: RunCompletionEvidence,
 ) {
     let RunCompletionEvidence {
@@ -11957,7 +11976,7 @@ fn finalize_completed_run(
     // output buffer (up to its bounds), refusing any symlinks under state_dir (HIGH #2, #8).
     let log_ts = inner.clock.now_rfc3339();
     let mut final_log = String::new();
-    for line in &run_out.output.lines {
+    for line in &mut run_out.output.lines {
         final_log.push_str(&format_ndjson_line(line, &log_ts));
         final_log.push('\n');
     }
@@ -12106,6 +12125,9 @@ fn finalize_completed_run(
             "{} conflicts · {} files checked",
             run.conflict_count, run.files_checked
         ),
+        RunOutcome::AuthenticationFailure => {
+            SignInFailure::from_stderr(&outcome_detail).cause().into()
+        }
         _ => outcome_detail.clone(),
     };
 

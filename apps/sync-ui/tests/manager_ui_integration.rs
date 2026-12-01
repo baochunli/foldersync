@@ -1488,6 +1488,107 @@ fn wizard_saves_edits_exclusions_persists_accounts_and_invalidates_confirmation(
 }
 
 #[test]
+fn expired_drive_access_holds_the_sync_and_redacts_run_details() {
+    let temp = tempfile::tempdir().unwrap();
+    let (state, finder, parent, cloud, mac, recovery) = setup_dirs(temp.path());
+    fs::write(cloud.join("sample.txt"), "fixture payload").unwrap();
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    launcher.push_script(FakeLaunchScript::default());
+    launcher.push_script(FakeLaunchScript {
+        lines: [
+            r#"{"level":"error","msg":"error reading destination root directory: couldn't fetch token: invalid_grant: Token has been expired or revoked. https://example.invalid/callback?state=fake-state&code=fake-code"}"#,
+            "NOTICE: Token: fake-token",
+            "Usage:",
+            "  rclone bisync source destination",
+            "Flags:",
+            "  -h, --help",
+        ]
+        .into_iter()
+        .map(|text| OutputLine {
+            stream: StreamKind::Stderr,
+            text: text.to_owned(),
+            truncated: false,
+        })
+        .collect(),
+        exit_status: ExitStatusInfo { code: Some(1), signal: None },
+        ..Default::default()
+    });
+    let source = ManagerSource::spawn_for_app(test_mgr_config(
+        state,
+        finder,
+        launcher,
+        Arc::new(RecordingFinderNotifier::new()),
+    ));
+    drive_wizard_init(&source, &parent, &cloud, &mac, &recovery);
+    let ready = wait_for_snapshot(&source, Duration::from_secs(10), |snapshot| {
+        snapshot.mappings.iter().any(|mapping| {
+            mapping.state.readiness() == Readiness::Ready
+                && mapping.state.execution == Execution::Idle
+        })
+    });
+    let mapping_id = ready.mappings[0].id.clone();
+    source.dispatch(UiCommand::SyncNow(mapping_id.clone()));
+
+    let held = wait_for_snapshot(&source, Duration::from_secs(5), |snapshot| {
+        snapshot
+            .mapping(&mapping_id)
+            .is_some_and(|mapping| mapping.state.readiness() == Readiness::AuthenticationRequired)
+    });
+    let attention = held
+        .attention_items
+        .iter()
+        .find(|item| item.mapping_id.as_ref() == Some(&mapping_id))
+        .unwrap();
+    assert_eq!(
+        attention.cause,
+        "Your Google Drive access expired or was revoked."
+    );
+    assert!(attention.next_step.contains("1. Choose Reconnect"));
+    assert!(attention.next_step.contains("7 days"));
+    let run_id = held
+        .mapping(&mapping_id)
+        .unwrap()
+        .last_engine_run_id
+        .clone()
+        .unwrap();
+    source.dispatch(UiCommand::InspectRun {
+        mapping_id,
+        run_id: run_id.clone(),
+    });
+    let inspected = wait_for_snapshot(&source, Duration::from_secs(5), |snapshot| {
+        snapshot
+            .inspected_run
+            .as_ref()
+            .is_some_and(|run| run.run_id == run_id)
+    })
+    .inspected_run
+    .unwrap();
+
+    assert_eq!(inspected.outcome, attention.cause);
+    assert_eq!(inspected.next_step, attention.next_step);
+    assert!(inspected.key_errors.is_empty());
+    let details = inspected.log_lines.join("\n");
+    assert!(details.contains("invalid_grant"));
+    assert!(details.contains("state=[REDACTED]&code=[REDACTED]"));
+    for omitted in [
+        "fake-state",
+        "fake-code",
+        "fake-token",
+        "Usage:",
+        "Flags:",
+        "--help",
+    ] {
+        assert!(!details.contains(omitted), "{details}");
+    }
+    let stored_log = fs::read_to_string(inspected.log_path.unwrap()).unwrap();
+    assert!(stored_log.contains("invalid_grant"));
+    for secret in ["fake-state", "fake-code", "fake-token"] {
+        assert!(!stored_log.contains(secret));
+    }
+    source.shutdown();
+}
+
+#[test]
 fn channel_system_actions_live_transfer_progress_and_recovery_identity_checks() {
     let tmp = tempfile::tempdir().unwrap();
     let (state_dir, finder_dir, remote_parent, remote_folder, local_folder, local_recovery) =
@@ -2508,10 +2609,44 @@ fn manager_source_reports_pending_verified_and_held_drive_access() {
     secrets.set_locked(true);
     mgr.dispatch(UiCommand::CheckAccountAccess(id.clone()));
     let held = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
-        s.accounts[0].status == AccountStatus::SignInRequired
+        s.accounts[0].status == AccountStatus::SignInRequired && s.sign_in_error.is_some()
     });
-    assert!(held.action_error.unwrap().contains("choose Check access"));
+    let failure = held.sign_in_error.unwrap();
+    assert_eq!(
+        failure.kind(),
+        rclone_adapter::SignInFailureKind::CredentialHelper
+    );
+    assert!(
+        failure
+            .numbered_steps()
+            .contains("Unlock your macOS login Keychain")
+    );
     secrets.set_locked(false);
+
+    runner.push_run(FakeRunScript {
+        exit_status: ExitStatusInfo {
+            code: Some(1),
+            signal: None,
+        },
+        ..script(
+            StreamKind::Stderr,
+            "Description: No code returned by remote server: access_denied",
+        )
+    });
+    mgr.dispatch(UiCommand::ReconnectAccount(id.clone()));
+    let denied = wait_for_snapshot(&mgr, Duration::from_secs(5), |s| {
+        s.sign_in_error.as_ref().is_some_and(|failure| {
+            failure.kind() == rclone_adapter::SignInFailureKind::AccessDenied
+        })
+    });
+    let failure = denied.sign_in_error.unwrap();
+    assert_eq!(denied.accounts[0].status, AccountStatus::SignInRequired);
+    assert_eq!(
+        failure.cause(),
+        "Google didn't allow FolderSync to access your Drive."
+    );
+    assert!(failure.numbered_steps().contains("Test users"));
+    assert!(!failure.numbered_steps().contains("Keychain"));
 
     let mut browser_wait = script(
         StreamKind::Stderr,

@@ -122,9 +122,14 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
         );
     }
 
-    c = c
-        .child(header)
-        .child(paragraphs.child(labeled_para("Next:", &item.next_step, None)));
+    if matches!(item.kind, AttentionKind::Authentication { .. }) {
+        for step in item.next_step.lines() {
+            paragraphs = paragraphs.child(text(step.to_owned()));
+        }
+    } else {
+        paragraphs = paragraphs.child(labeled_para("Next:", &item.next_step, None));
+    }
+    c = c.child(header).child(paragraphs);
 
     let mut actions = view()
         .flex_row()
@@ -172,6 +177,17 @@ fn attention_card(ctrl: AppController, snap: &UiSnapshot, item: &AttentionItem) 
                     .child(link_button("Open Accounts", S_COMPACT, move || {
                         c2.navigate(ScreenRoute::Accounts);
                     }));
+            }
+            if let Some(mid) = &item.mapping_id
+                && let Some(rid) = snap.mapping(mid).and_then(|mapping| {
+                    mapping
+                        .last_run
+                        .as_ref()
+                        .filter(|run| run.outcome == sync_core::RunOutcome::AuthenticationFailure)
+                        .and(mapping.last_engine_run_id.as_ref())
+                })
+            {
+                actions = actions.child(super::run_details_link(&ctrl, mid, rid, S_COMPACT));
             }
         }
         AttentionKind::VolumeMissing { can_check_again } => {

@@ -20,8 +20,9 @@ pub use access_token::{
     AccessTokenUnavailable, DriveAccessToken, read_drive_access_token_after_listing,
 };
 pub use auth::{
-    AuthUrlCallback, DriveAuthError, DriveAuthOutcome, DriveAuthRequest, extract_auth_url,
-    run_drive_auth, run_drive_auth_locked,
+    AuthUrlCallback, DriveAuthError, DriveAuthOutcome, DriveAuthRequest, SignInFailure,
+    SignInFailureKind, extract_auth_url, redact_sign_in_values, run_drive_auth,
+    run_drive_auth_locked, sanitize_sign_in_details,
 };
 pub use config::{
     AccountConfigLock, AccountLockAttempt, ConfigError, DriveRemoteConfigSpec, ImportRemoteSpec,

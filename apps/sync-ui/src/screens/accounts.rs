@@ -442,18 +442,32 @@ fn authorization_card(ctrl: AppController, snap: &UiSnapshot) -> View {
         ));
     if is_demo {
         let c_complete = ctrl.clone();
-        buttons = buttons.child(
-            app_button(
-                "Simulate sign-in complete (demo)",
-                BtnKind::Primary,
-                true,
-                false,
-                None,
-                None,
-                move || c_complete.send(UiCommand::CheckAccountAccess(demo_id.clone())),
+        let c_deny = ctrl.clone();
+        buttons = buttons
+            .child(
+                app_button(
+                    "Simulate sign-in complete (demo)",
+                    BtnKind::Primary,
+                    true,
+                    false,
+                    None,
+                    None,
+                    move || c_complete.send(UiCommand::CheckAccountAccess(demo_id.clone())),
+                )
+                .test_id("accounts-simulate-signin-btn"),
             )
-            .test_id("accounts-simulate-signin-btn"),
-        );
+            .child(
+                app_button(
+                    "Simulate sign-in denied (demo)",
+                    BtnKind::Default,
+                    true,
+                    false,
+                    None,
+                    None,
+                    move || c_deny.send(UiCommand::DemoDenySignIn),
+                )
+                .test_id("accounts-simulate-denied-btn"),
+            );
     }
     let buttons = buttons.child(
         app_button(

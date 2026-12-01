@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rclone_adapter::SignInFailure;
 use sync_core::archive::ArchiveCandidate;
 use sync_core::{
     AccountId, AvailableAction, CloudCollection, DEFAULT_EXCLUSIONS, Execution, Intent,
@@ -403,6 +404,7 @@ pub struct InspectedRunSnapshot {
     pub copied: String,
     pub totals: Option<String>,
     pub key_errors: Vec<String>,
+    pub sign_in_failure: Option<SignInFailure>,
     pub next_step: String,
     pub log_lines: Vec<String>,
     pub log_path: Option<String>,
@@ -2257,6 +2259,7 @@ pub struct UiSnapshot {
     pub status_notice: Option<String>,
     /// Actionable manager error displayed prominently in the UI with a Dismiss control.
     pub action_error: Option<String>,
+    pub sign_in_error: Option<SignInFailure>,
 }
 
 impl UiSnapshot {
@@ -2443,6 +2446,7 @@ pub enum UiCommand {
     },
     ReconnectAccount(AccountId),
     CancelReconnect,
+    DemoDenySignIn,
     CheckAccountAccess(AccountId),
     RemoveAccount(AccountId),
     SetOpenAtLogin(bool),

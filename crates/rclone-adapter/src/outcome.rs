@@ -5,9 +5,10 @@
 //! <https://github.com/rclone/rclone/blob/v1.76.0/lib/exitcode/exitcode.go#L13-L18>
 
 use crate::{
+    auth::SignInFailureKind,
     log_parser::{
-        BisyncMarker, LogEvent, LogLevel, RESYNC_ABORT_MESSAGE, is_raw_usage_error, parse_log_line,
-        strip_ansi_codes,
+        BisyncMarker, LogEvent, LogLevel, RESYNC_ABORT_MESSAGE, is_plaintext_token_refresh_failure,
+        is_raw_usage_error, parse_log_line, strip_ansi_codes,
     },
     process::{ExitStatusInfo, RunOutput, StreamKind},
 };
@@ -155,6 +156,9 @@ impl DiagnosticSummary {
                             s.raw_invalid_usage
                                 .get_or_insert_with(|| trimmed.to_string());
                         }
+                        if is_plaintext_token_refresh_failure(trimmed) {
+                            s.record_auth_failure(trimmed);
+                        }
                         s.last_raw_line = Some(trimmed.to_string());
                     }
                 }
@@ -192,7 +196,7 @@ impl DiagnosticSummary {
                                 s.access_check.get_or_insert_with(|| detail.clone());
                             }
                             BisyncMarker::AuthFailure { detail } => {
-                                s.auth_failure.get_or_insert_with(|| detail.clone());
+                                s.record_auth_failure(detail);
                             }
                             BisyncMarker::InvalidConfig { detail } => {
                                 s.invalid_config.get_or_insert_with(|| detail.clone());
@@ -240,6 +244,17 @@ impl DiagnosticSummary {
             }
         }
         s
+    }
+
+    fn record_auth_failure(&mut self, detail: &str) {
+        if self.auth_failure.is_none()
+            || SignInFailureKind::from_diagnostic(detail) == SignInFailureKind::Expired
+                && self.auth_failure.as_deref().is_some_and(|previous| {
+                    SignInFailureKind::from_diagnostic(previous) == SignInFailureKind::Unknown
+                })
+        {
+            self.auth_failure = Some(detail.to_owned());
+        }
     }
 
     fn fallback_reason(&self, exit_status: ExitStatusInfo) -> String {
@@ -588,6 +603,19 @@ mod tests {
         process::{BoundedLineBuffer, ChildIdentity, OutputLimits, OutputLine},
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn classifies_plaintext_token_refresh_failure() {
+        let line = "2026/01/02 03:04:05 CRITICAL: Failed to create file system for \"sample:\": couldn't fetch token: invalid_grant: Token has been expired or revoked.";
+        let status = ExitStatusInfo {
+            code: Some(1),
+            signal: None,
+        };
+        assert!(matches!(
+            classify_outcome(status, &[parse_log_line(line)], false),
+            Outcome::AuthFailure { .. }
+        ));
+    }
 
     #[test]
     fn diagnoses_drive_upload_limit_after_noisy_notices_and_stats() {
