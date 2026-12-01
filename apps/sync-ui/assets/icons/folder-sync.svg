@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  FolderSync App Icon — Final Small-Size Master ("Twin Bridge", 16 px & 32 px slots)
-  Hand-tuned for 16x16, 16x16@2x (32px), and 32x32 iconset slots:
-    - Enlarged espresso sync medallion (r=184 core, r=216 cream halo) & bold 52-unit arrows
-      so both opposing arrows remain legible instead of collapsing into a dark dot.
-    - Dropped cloud silhouette and drive status bar to eliminate sub-pixel noise.
-    - Bold, slightly expanded twin folder silhouettes (sage-mist cloud & warm linen local)
-      so both folders stay clearly readable around the larger medallion.
+  FolderSync App Icon — Final Small-Size Master ("Sky Loop", 16 px & 32 px slots + in-app brand mark)
+  Hand-tuned for 16x16, 16x16@2x (32px), 32x32 iconset slots, and the 22 pt / 120 pt in-app brand mark:
+    - Slightly enlarged layered folders and cleaner step separation so both folders read
+      immediately at 16 px and 32 px without sub-pixel clutter.
+    - Enlarged, heavier two-tone azure/navy circular sync loop (r=114, stroke-width=46)
+      so both curved arrows and arrowheads stay crisp down to 16 px while remaining balanced
+      at 120 pt on the Welcome screen.
   Canvas: 1024x1024, matching macOS Big Sur+ 824x824 continuous squircle silhouette.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <!-- macOS Big Sur+ continuous squircle (824x824 centred, r≈185 continuous) -->
+    <!-- macOS Big Sur+ continuous squircle (824x824 centered, r≈185 continuous) -->
     <path id="squircle" d="
       M 318 100 L 706 100
       C 790 100, 834 118, 870 154
@@ -30,55 +30,62 @@
       <use href="#squircle"/>
     </clipPath>
 
-    <!-- Warm terracotta-cedar tile background (slightly punchier contrast for small sizes) -->
-    <linearGradient id="tileBg" x1="0" y1="0" x2="0.1" y2="1">
-      <stop offset="0%" stop-color="#D8724F"/>
-      <stop offset="52%" stop-color="#B34E33"/>
-      <stop offset="100%" stop-color="#80301E"/>
+    <!-- Luminous macOS Finder sky-to-azure tile background (slightly punchier contrast for small sizes) -->
+    <linearGradient id="tileBg" x1="0" y1="0" x2="0.05" y2="1">
+      <stop offset="0%" stop-color="#4AC5F8"/>
+      <stop offset="50%" stop-color="#2096E9"/>
+      <stop offset="100%" stop-color="#1070D0"/>
     </linearGradient>
+
+    <radialGradient id="tileGlow" cx="0.42" cy="0.10" r="0.72">
+      <stop offset="0%" stop-color="#DCF7FF" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#DCF7FF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#DCF7FF" stop-opacity="0"/>
+    </radialGradient>
 
     <linearGradient id="tileRim" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
       <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#2D0D06" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#06366E" stop-opacity="0.38"/>
     </linearGradient>
 
-    <!-- Simplified high-contrast folder fills (cool sage-mist cloud & warm linen local) -->
-    <linearGradient id="cloudFolderBack" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#B9D4CB"/>
-      <stop offset="100%" stop-color="#96B8AC"/>
-    </linearGradient>
-    <linearGradient id="cloudFolderFront" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#ECF6F3"/>
-      <stop offset="100%" stop-color="#CBE1D9"/>
+    <!-- Simplified high-contrast frosted rear folder -->
+    <linearGradient id="rearFolder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#DDF4FF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#ADE0FC" stop-opacity="0.88"/>
     </linearGradient>
 
-    <linearGradient id="localFolderBack" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#EEDDC6"/>
-      <stop offset="100%" stop-color="#D7BC9C"/>
+    <!-- Crisp snow-white front folder -->
+    <linearGradient id="frontBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D5ECFE"/>
+      <stop offset="100%" stop-color="#ADD5F6"/>
     </linearGradient>
-    <linearGradient id="localFolderFront" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="frontFace" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#F1E4D2"/>
+      <stop offset="100%" stop-color="#E4F3FE"/>
     </linearGradient>
 
-    <!-- Deep espresso medallion for crisp arrow legibility -->
-    <linearGradient id="badgeBg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#422B27"/>
-      <stop offset="100%" stop-color="#221412"/>
+    <!-- Bold userSpaceOnUse gradients for crisp arrow legibility at 16/22/32/120 px -->
+    <linearGradient id="arcTop" gradientUnits="userSpaceOnUse" x1="340" y1="476" x2="610" y2="584">
+      <stop offset="0%" stop-color="#3BB3F3"/>
+      <stop offset="100%" stop-color="#1674D8"/>
+    </linearGradient>
+    <linearGradient id="arcBottom" gradientUnits="userSpaceOnUse" x1="604" y1="620" x2="334" y2="720">
+      <stop offset="0%" stop-color="#155EC4"/>
+      <stop offset="100%" stop-color="#093680"/>
     </linearGradient>
 
-    <!-- Crisp, tight shadows that stay clean at 16/32 px without muddy blur -->
+    <!-- Tight cool shadows that stay clean at 16/32 px without muddy blur -->
     <filter id="tileShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
-      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#2E1008" flood-opacity="0.34"/>
+      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#093870" flood-opacity="0.28"/>
     </filter>
 
-    <filter id="folderShadow" filterUnits="userSpaceOnUse" x="120" y="140" width="784" height="760">
-      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#4A1A0E" flood-opacity="0.32"/>
+    <filter id="rearShadow" filterUnits="userSpaceOnUse" x="190" y="150" width="720" height="590">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#094286" flood-opacity="0.22"/>
     </filter>
 
-    <filter id="badgeShadow" filterUnits="userSpaceOnUse" x="220" y="220" width="584" height="600">
-      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#2B120C" flood-opacity="0.38"/>
+    <filter id="frontShadow" filterUnits="userSpaceOnUse" x="110" y="250" width="730" height="620">
+      <feDropShadow dx="0" dy="16" stdDeviation="16" flood-color="#073976" flood-opacity="0.34"/>
     </filter>
   </defs>
 
@@ -87,63 +94,55 @@
     <use href="#squircle" fill="url(#tileBg)"/>
   </g>
   <g clip-path="url(#tileClip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#tileGlow)"/>
     <use href="#squircle" fill="none" stroke="url(#tileRim)" stroke-width="8"/>
   </g>
 
-  <!-- 2. Upper-right folder silhouette (Cloud folder, sage-mist — no cloud detail) -->
-  <g filter="url(#folderShadow)">
+  <!-- 2. Rear frosted cloud-copy folder silhouette (stepped up-right) -->
+  <g filter="url(#rearShadow)">
     <path d="
-      M 402 198
-      L 548 198
-      C 574 198, 588 210, 604 230
-      C 616 245, 628 254, 652 254
-      L 790 254
-      C 820 254, 844 278, 844 308
-      L 844 558
-      C 844 588, 820 612, 790 612
-      L 402 612
-      C 372 612, 348 588, 348 558
-      L 348 252
-      C 348 222, 372 198, 402 198 Z"
-      fill="url(#cloudFolderBack)"/>
-    <rect x="348" y="286" width="496" height="326" rx="52" fill="url(#cloudFolderFront)"/>
+      M 314 206
+      L 468 206
+      C 496 206, 514 218, 532 242
+      C 544 258, 558 268, 584 268
+      L 790 268
+      C 822 268, 848 294, 848 326
+      L 848 618
+      C 848 650, 822 676, 790 676
+      L 314 676
+      C 282 676, 256 650, 256 618
+      L 256 264
+      C 256 232, 282 206, 314 206 Z"
+      fill="url(#rearFolder)"/>
   </g>
 
-  <!-- 3. Lower-left folder silhouette (Local folder, warm linen — no drive bar) -->
-  <g filter="url(#folderShadow)">
+  <!-- 3. Front snow-white local folder silhouette (stepped down-left) -->
+  <g filter="url(#frontShadow)">
     <path d="
-      M 234 412
-      L 380 412
-      C 406 412, 420 424, 436 444
-      C 448 459, 460 468, 484 468
-      L 622 468
-      C 652 468, 676 492, 676 522
-      L 676 772
-      C 676 802, 652 826, 622 826
-      L 234 826
-      C 204 826, 180 802, 180 772
-      L 180 466
-      C 180 436, 204 412, 234 412 Z"
-      fill="url(#localFolderBack)"/>
-    <rect x="180" y="500" width="496" height="326" rx="52" fill="url(#localFolderFront)"/>
-  </g>
+      M 234 312
+      L 388 312
+      C 416 312, 434 324, 452 348
+      C 464 364, 478 374, 504 374
+      L 710 374
+      C 742 374, 768 400, 768 432
+      L 768 740
+      C 768 772, 742 798, 710 798
+      L 234 798
+      C 202 798, 176 772, 176 740
+      L 176 370
+      C 176 338, 202 312, 234 312 Z"
+      fill="url(#frontBack)"/>
+    <rect x="176" y="400" width="592" height="398" rx="56" fill="url(#frontFace)"/>
 
-  <!-- 4. Enlarged high-contrast bidirectional sync medallion (cx=512, cy=512) -->
-  <g filter="url(#badgeShadow)">
-    <!-- Bold cream halo separating medallion cleanly from both folders at 16/32 px -->
-    <circle cx="512" cy="512" r="216" fill="#FFFDF9"/>
-    <circle cx="512" cy="512" r="184" fill="url(#badgeBg)"/>
+    <!-- 4. Bold circular two-way sync loop centered on front face (cx=472, cy=599) -->
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="46">
+      <!-- Top clockwise arc + bold arrowhead (sky-azure) -->
+      <path d="M 373.3 542.0 A 114 114 0 0 1 579.1 560.0" stroke="url(#arcTop)"/>
+      <polyline points="534.6,533.2 579.1,560.0 602.7,513.7" stroke="url(#arcTop)"/>
 
-    <!-- Top arrow (pointing right: local -> cloud, luminous gold, 52-unit stroke, snapped for 16/32 px) -->
-    <g stroke="#FFD882" stroke-width="52" stroke-linecap="round" stroke-linejoin="round" fill="none">
-      <line x1="414" y1="438" x2="598" y2="438"/>
-      <polyline points="546,388 602,438 546,488"/>
-    </g>
-
-    <!-- Bottom arrow (pointing left: cloud -> local, crisp white, 52-unit stroke, snapped for 16/32 px) -->
-    <g stroke="#FFFFFF" stroke-width="52" stroke-linecap="round" stroke-linejoin="round" fill="none">
-      <line x1="610" y1="586" x2="426" y2="586"/>
-      <polyline points="478,536 422,586 478,636"/>
+      <!-- Bottom clockwise arc + bold arrowhead (deep sapphire-navy) -->
+      <path d="M 570.7 656.0 A 114 114 0 0 1 364.9 638.0" stroke="url(#arcBottom)"/>
+      <polyline points="409.4,664.8 364.9,638.0 341.3,684.3" stroke="url(#arcBottom)"/>
     </g>
   </g>
 </svg>

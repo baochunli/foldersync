@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn twin_bridge_mark_fits_sidebar_and_welcome_in_both_appearances() {
+    fn sky_loop_mark_fits_sidebar_and_welcome_in_both_appearances() {
         assert_eq!(
             include_bytes!("../../assets/icons/folder-sync.svg").as_slice(),
             include_bytes!("../../../../packaging/icon/FolderSync-small.svg").as_slice(),

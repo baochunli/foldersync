@@ -41,7 +41,7 @@ Options:
   --nsh-bin <path>    Path to pinned NSH 0.6.1 CLI (default: \$HOME/.local/bin/nsh)
   --icon <path>       Override the app icon with a PNG (at least 512x512) or .icns
                       outside the repo. Defaults to \$FOLDERSYNC_ICON if set,
-                      otherwise uses the bundled Twin Bridge icon.
+                      otherwise uses the bundled Sky Loop icon.
   --dev-shared-dir    Create a fresh disposable state directory under <repo>/target/
                       with an absolute-path temporary exception for its finder/ child
   -h, --help          Show this help
