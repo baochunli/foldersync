@@ -173,8 +173,10 @@ Initialization uses the same validated base profile, except:
 ### Adopt two populated folders
 
 Review uses `lsjson <endpoint> --recursive --files-only --hash-type=md5
---filter-from <frozen-filter-file> --log-level=ERROR` with the qualified binary
-and app-owned config. Drive adds `--fast-list --drive-skip-gdocs
+--filter-from <frozen-filter-file> --log-level=ERROR` with the qualified binary.
+Mac-only review, staging checks, and verification use a private empty config.
+Commands that access Drive use the encrypted account config and its password
+command. Drive listings add `--fast-list --drive-skip-gdocs
 --drive-skip-shortcuts`. MD5 is read from Drive file metadata. The comparison
 requires equal size and a common checksum. A missing hash is a difference.
 If setup cannot verify a required copy, it stops before moving that file.

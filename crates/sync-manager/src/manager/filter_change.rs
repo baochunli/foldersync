@@ -1153,6 +1153,7 @@ pub(super) fn run_job(
         FilterJob::Restore => migration.recover(true, account_lock),
         FilterJob::Adopt { reviewed } => {
             adoption::run(inner, &mapping_id, reviewed, &control, account_lock)
+                .map_err(adoption::engine_error)
         }
         FilterJob::Archive { .. } => unreachable!(),
     };

@@ -1,6 +1,8 @@
 use std::time::SystemTime;
 
-use rclone_adapter::{ControlledProcessRunner, LsJsonEntry, ProcessRunner, qualify_pinned_binary};
+use rclone_adapter::{
+    ControlledProcessRunner, EngineIdentity, LsJsonEntry, ProcessRunner, qualify_pinned_binary,
+};
 use sync_core::validation::canonical_case_fold;
 
 use super::*;
@@ -34,8 +36,12 @@ impl SyncManager {
     ) -> Result<AdoptionComparison, ManagerError> {
         check_preview_cancellation(cancellation)?;
         let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
-        let drive = self.mapping_drive(command, &control)?;
-        let prepared = self.prepare_mapping(command.clone(), drive.as_ref())?;
+        let drive = self
+            .mapping_drive(command, &control)
+            .map_err(engine_error)?;
+        let prepared = self
+            .prepare_mapping(command.clone(), drive.as_ref())
+            .map_err(engine_error)?;
         compare(
             &self.inner,
             &prepared.command,
@@ -44,6 +50,7 @@ impl SyncManager {
             progress,
         )
         .map(|compared| compared.review)
+        .map_err(engine_error)
     }
 
     pub fn start_adoption(
@@ -158,27 +165,18 @@ fn compare(
         filter_bytes.as_bytes(),
     )?;
 
-    let (local_request, remote) = match (&command.remote_endpoint, drive) {
-        (RemoteEndpoint::DriveRemote { path, .. }, Some(drive)) => (
-            LsJsonRequest::local_fixture(
-                drive.request.engine().clone(),
-                drive.account.config_path.clone(),
-            )
-            .map_err(compare_engine)?,
-            path.clone(),
-        ),
+    let (engine, remote) = match (&command.remote_endpoint, drive) {
+        (RemoteEndpoint::DriveRemote { path, .. }, Some(drive)) => {
+            (drive.request.engine().clone(), path.clone())
+        }
         (RemoteEndpoint::LocalDir(root), None) => {
             let engine = qualify_pinned_binary()?
                 .ok_or_else(|| adoption_rejected("The pinned sync engine is unavailable."))?;
-            let config = scratch.path().join("rclone.conf");
-            write_private_file_under("adoption fixture config", &inner.state_dir, &config, b"")?;
-            (
-                LsJsonRequest::local_fixture(engine, config).map_err(compare_engine)?,
-                absolute_argument(root)?.into(),
-            )
+            (engine, absolute_argument(root)?.into())
         }
         _ => return Err(adoption_rejected("Choose a supported Drive folder.")),
     };
+    let local_request = local_request(engine, scratch.path())?;
     let local_runner = ControlledProcessRunner {
         runner: &RealProcessRunner,
         control: cancellation,
@@ -383,12 +381,45 @@ fn absolute_argument(path: &Path) -> Result<&str, ManagerError> {
         .ok_or_else(|| adoption_rejected("A folder name could not be read."))
 }
 
+fn local_request(engine: EngineIdentity, scratch: &Path) -> Result<LsJsonRequest, ManagerError> {
+    let config = scratch.join("rclone.conf");
+    fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&config)
+        .map_err(compare_io)?;
+    LsJsonRequest::local_fixture(engine, config).map_err(compare_engine)
+}
+
 fn compare_io(error: io::Error) -> ManagerError {
     adoption_rejected(format!("Could not compare the folders: {error}."))
 }
 
 fn compare_engine(error: rclone_adapter::LsJsonError) -> ManagerError {
     drive_error(error.into())
+}
+
+pub(super) fn config_decryption_failed(diagnostic: &str) -> bool {
+    diagnostic
+        .to_ascii_lowercase()
+        .contains("unable to decrypt configuration")
+}
+
+fn config_decryption_error() -> ManagerError {
+    ManagerError::Engine {
+        cause: "The sync engine was unable to decrypt its configuration.".into(),
+        next_step: "Retry folder setup. If the error persists, open diagnostics.".into(),
+    }
+}
+
+pub(super) fn engine_error(error: ManagerError) -> ManagerError {
+    match &error {
+        ManagerError::PreflightRejected { cause, .. } if config_decryption_failed(cause) => {
+            config_decryption_error()
+        }
+        _ => error,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -663,11 +694,12 @@ pub(super) fn run(
         guard.store.insert_generation(&generation)?;
     }
 
+    let scratch = tempfile::tempdir_in(&inner.state_dir).map_err(compare_io)?;
     let execution = AdoptionExecution::new(
         inner,
         &mapping,
         &generation,
-        &account,
+        scratch.path(),
         drive.as_ref(),
         control,
     )?;
@@ -695,6 +727,14 @@ pub(super) fn run(
         .store
         .get_run(&run_id)?
         .ok_or_else(|| adoption_rejected("The baseline could not be checked."))?;
+    if run.outcome_kind.as_deref() == Some("invalid_config")
+        && run
+            .outcome_detail
+            .as_deref()
+            .is_some_and(config_decryption_failed)
+    {
+        return Err(config_decryption_error());
+    }
     if run.outcome_kind.as_deref() != Some("success")
         || run.files_transferred != 0
         || run.bytes_transferred != 0
@@ -841,9 +881,7 @@ fn validate_conflict_names(
         fs::create_dir_all(file.parent().expect("path contains filename")).map_err(compare_io)?;
         fs::File::create_new(file).map_err(compare_io)?;
     }
-    let config = scratch.path().join("rclone.conf");
     let filters = scratch.path().join("filters.txt");
-    write_private_file_under("adoption fixture config", &inner.state_dir, &config, b"")?;
     let frozen = render_filters_file(&effective_exclusions(&command.extra_exclusions)?);
     write_private_file_under(
         "adoption filters",
@@ -853,7 +891,7 @@ fn validate_conflict_names(
     )?;
     let engine = qualify_pinned_binary()?
         .ok_or_else(|| adoption_rejected("The pinned sync engine is unavailable."))?;
-    let request = LsJsonRequest::local_fixture(engine, config).map_err(compare_engine)?;
+    let request = local_request(engine, scratch.path())?;
     let runner = ControlledProcessRunner {
         runner: &RealProcessRunner,
         control,
@@ -887,7 +925,7 @@ impl<'a> AdoptionExecution<'a> {
         inner: &'a ManagerInner,
         mapping: &'a MappingRecord,
         generation: &'a GenerationRecord,
-        account: &AccountRecord,
+        scratch: &Path,
         drive: Option<&'a LockedDrive<'a>>,
         control: &'a ProcessControl,
     ) -> Result<Self, ManagerError> {
@@ -897,8 +935,7 @@ impl<'a> AdoptionExecution<'a> {
             qualify_pinned_binary()?
                 .ok_or_else(|| adoption_rejected("The pinned sync engine is unavailable."))?
         };
-        let local = LsJsonRequest::local_fixture(engine, account.config_path.clone())
-            .map_err(compare_engine)?;
+        let local = local_request(engine, scratch)?;
         let limit = inner.state.lock().unwrap().bandwidth_limit_mib_s;
         Ok(Self {
             inner,

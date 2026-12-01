@@ -11541,6 +11541,15 @@ fn execute_prepared_job(
             } else {
                 classify_run_outcome(&run_out)
             };
+            let classified = match classified {
+                Outcome::AuthFailure { reason }
+                    if prepared.plan.mode == RunMode::Adopt
+                        && adoption::config_decryption_failed(&reason) =>
+                {
+                    Outcome::InvalidConfig { reason }
+                }
+                other => other,
+            };
             // Recount after a Drive limit, or for a stopped local fixture
             // that may have exited before its final stats interval.
             let observe_partial = prepared.is_init && {
