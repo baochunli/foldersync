@@ -181,6 +181,12 @@ command. Drive listings add `--fast-list --drive-skip-gdocs
 requires equal size and a common checksum. A missing hash is a difference.
 If setup cannot verify a required copy, it stops before moving that file.
 
+Each Drive command in adoption gets its own deadline when it starts. Routine
+checks and moves get two minutes. Recursive inventories and the Drive baseline
+get 30 minutes. Staged file transfers get 30 minutes plus the time estimated
+from the file size and configured bandwidth cap, using 1 MiB/s when there
+is no cap. The Mac checksum pass uses its own cancellation control.
+
 After the chosen copies agree, the Mac file dates are aligned with the Drive
 dates for the usual `--compare size,modtime --check-sync true` profile.
 Adoption seeds a fresh baseline using `--resync-mode path1 --immutable

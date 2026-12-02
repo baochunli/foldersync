@@ -374,6 +374,7 @@ Drive shares the same generation and initial-direction workflow as local
 mappings. The local folder is Path1 and Drive is Path2. Use an empty
 destination to upload or download. When both sides hold data, Review
 compares the included files and asks how to resolve each difference.
+If that comparison times out, choose **Check again** in Review.
 Preflight checks the names rclone exposes and
 excludes native Google documents and shortcuts. A truncated inventory or an
 inventory that exceeds its two-minute engine deadline blocks first sync.

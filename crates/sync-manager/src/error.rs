@@ -49,6 +49,9 @@ pub enum ManagerError {
     /// Unsupported filesystem entry or filename compatibility findings blocked onboarding.
     #[error("{cause} Next step: {next_step}")]
     PreflightRejected { cause: String, next_step: String },
+    /// The process control deadline expired during an endpoint command.
+    #[error("process error during the remote command: operation timed out")]
+    DriveCommandTimedOut,
     #[error("{0}")]
     GoogleSignIn(SignInFailure),
     /// Another mutating job is currently active globally (§3).
@@ -133,6 +136,7 @@ impl ManagerError {
             | Self::UnsupportedSchemaVersion { cause, .. }
             | Self::Engine { cause, .. }
             | Self::Io { cause, .. } => cause.clone(),
+            Self::DriveCommandTimedOut => self.to_string(),
             Self::GoogleSignIn(failure) => failure.cause().into(),
             Self::Validation(err) => err.cause.clone(),
             Self::ValidationList(errs) => errs
@@ -160,6 +164,9 @@ impl ManagerError {
             | Self::UnsupportedSchemaVersion { next_step, .. }
             | Self::Engine { next_step, .. }
             | Self::Io { next_step, .. } => next_step.clone(),
+            Self::DriveCommandTimedOut => {
+                "Verify network access, account credentials, and the pinned rclone binary.".into()
+            }
             Self::GoogleSignIn(failure) => failure.numbered_steps(),
             Self::Validation(err) => err.next_step.clone(),
             Self::ValidationList(errs) => errs

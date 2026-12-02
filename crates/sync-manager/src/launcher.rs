@@ -8,12 +8,13 @@ use std::{
 };
 
 use rclone_adapter::{
-    BackupDir2, BisyncRequest, BoundedLineBuffer, ChildIdentity, EngineIdentity, ExitStatusInfo,
-    OutputLine, PasswordCommand, Path2, ProcessRunner, RealProcessRunner, RunHandle, RunMode,
-    RunOutput, SpawnOptions, StopHandle, qualify_binary, qualify_pinned_binary,
+    BackupDir2, BisyncRequest, BoundedLineBuffer, ChildIdentity, ControlledProcessRunner,
+    EngineIdentity, ExitStatusInfo, OutputLine, PasswordCommand, Path2, ProcessControl,
+    ProcessRunner, RealProcessRunner, RunHandle, RunMode, RunOutput, SpawnOptions, StopHandle,
+    qualify_binary, qualify_pinned_binary,
 };
 
-use crate::error::ManagerError;
+use crate::{accounts::ADOPTION_TREE_TIMEOUT, error::ManagerError};
 
 const FORCE_STOP_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -254,7 +255,21 @@ struct RealPreparedBackend {
 
 impl PreparedLaunchBackend for RealPreparedBackend {
     fn spawn(self: Box<Self>, options: SpawnOptions) -> Result<LaunchedRun, ManagerError> {
-        let handle = self.req.spawn(self.runner.as_ref(), options)?;
+        let runner = self.runner.as_ref();
+        let handle = if self.req.mode() == RunMode::Adopt
+            && matches!(self.req.path2(), Path2::DriveRemote { .. })
+        {
+            let control = ProcessControl::with_timeout(ADOPTION_TREE_TIMEOUT);
+            self.req.spawn(
+                &ControlledProcessRunner {
+                    runner,
+                    control: &control,
+                },
+                options,
+            )?
+        } else {
+            self.req.spawn(runner, options)?
+        };
         let identity = handle.identity().clone();
         Ok(LaunchedRun {
             identity,
