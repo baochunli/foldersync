@@ -24,7 +24,13 @@ use nsh_core::{
     prelude::*,
 };
 #[cfg(target_os = "macos")]
-use nsh_platform_macos::objc2_app_kit::NSApplicationActivationPolicy;
+use nsh_platform_macos::{
+    objc2::{MainThreadMarker, runtime::AnyObject},
+    objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSRunningApplication,
+        NSWindowCollectionBehavior,
+    },
+};
 
 use crate::contract::{
     IconKind, SYNC_ALL_NOW_LABEL, ScreenRoute, Tone, UiCommand, selected_stop_target,
@@ -121,27 +127,89 @@ fn activation_policy_for_window(visible: bool, minimized: bool) -> NSApplication
 }
 
 #[cfg(target_os = "macos")]
-fn update_activation_policy(policy: NSApplicationActivationPolicy) {
-    use nsh_platform_macos::{
-        objc2::MainThreadMarker,
-        objc2_app_kit::{NSApplication, NSRunningApplication},
-    };
+fn if_activation_allowed(policy: NSApplicationActivationPolicy, work: impl FnOnce()) {
+    // Leave command-line and background NSH test hosts alone.
+    if policy != NSApplicationActivationPolicy::Prohibited {
+        work();
+    }
+}
 
+#[cfg(target_os = "macos")]
+fn with_activatable_application(work: impl FnOnce(&NSApplication)) {
     let Some(main_thread) = MainThreadMarker::new() else {
         return;
     };
-    // Leave command-line and background NSH test hosts alone.
-    if NSRunningApplication::currentApplication().activationPolicy()
-        == NSApplicationActivationPolicy::Prohibited
+    if_activation_allowed(
+        NSRunningApplication::currentApplication().activationPolicy(),
+        || {
+            work(&NSApplication::sharedApplication(main_thread));
+        },
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn update_activation_policy(policy: NSApplicationActivationPolicy) {
+    with_activatable_application(|app| {
+        if app.activationPolicy() != policy {
+            app.setActivationPolicy(policy);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_main_window_for_focus() {
+    with_activatable_application(|app| {
+        // NSH's standalone main window shares the application delegate, even
+        // while AppKit's mainWindow is nil (for example, when closed to the tray).
+        if let Some(delegate) = app.delegate()
+            && let Some(window) = app.windows().iter().find(|window| {
+                window.delegate().is_some_and(|window_delegate| {
+                    std::ptr::eq::<AnyObject>(window_delegate.as_ref(), delegate.as_ref())
+                })
+            })
+        {
+            window.setCollectionBehavior(
+                window.collectionBehavior() | NSWindowCollectionBehavior::MoveToActiveSpace,
+            );
+        }
+        if app.activationPolicy() == NSApplicationActivationPolicy::Accessory {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
+        if app.isHidden() {
+            app.unhide(None);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn activate_main_window_application() {
+    with_activatable_application(|app| {
+        if !app.isActive() {
+            app.activate();
+            if !app.isActive() {
+                // A status menu action can be denied cooperative activation.
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+        }
+    });
+}
+
+fn bring_main_window_to_front() {
+    #[cfg(test)]
+    tests::record_bring_main_window_call();
+
+    // NSH restores minimized windows and makes them key. Request activation
+    // once it has ordered the window in, when AppKit has a window to activate.
+    #[cfg(target_os = "macos")]
+    spawn(async {
+        let _ = run_on_main_thread(prepare_main_window_for_focus).await;
+        main_window().focus();
+        marshal_to_main_thread(activate_main_window_application);
+    });
+    #[cfg(not(target_os = "macos"))]
     {
-        return;
-    }
-    let app = NSApplication::sharedApplication(main_thread);
-    if app.activationPolicy() != policy
-        && app.setActivationPolicy(policy)
-        && policy == NSApplicationActivationPolicy::Regular
-    {
-        app.activate();
+        main_window().focus();
     }
 }
 
@@ -200,8 +268,7 @@ pub fn App() -> impl IntoElement {
         .snapshot
         .with_untracked(|s| should_show_window_at_launch(s, launched_at_login))
     {
-        main_window().show();
-        main_window().focus();
+        bring_main_window_to_front();
     }
 
     // Consume coalesced latest snapshots & control events off the NSH thread via
@@ -241,8 +308,7 @@ pub fn App() -> impl IntoElement {
                     if !checked_initial_launch_visibility {
                         checked_initial_launch_visibility = true;
                         if should_show_window_at_launch(&snap, launched_at_login) {
-                            main_window().show();
-                            main_window().focus();
+                            bring_main_window_to_front();
                         }
                     }
                     c_updates.apply_snapshot(*snap);
@@ -255,8 +321,7 @@ pub fn App() -> impl IntoElement {
                         }
                         UiControlEvent::ShowWindowAndNavigate(route) => {
                             c_updates.navigate(route);
-                            main_window().show();
-                            main_window().focus();
+                            bring_main_window_to_front();
                         }
                         UiControlEvent::SystemAction {
                             request_id,
@@ -331,10 +396,7 @@ pub fn App() -> impl IntoElement {
                 tray().icon(tray_icon).tooltip(tip).menu([
                     MenuItem::new(status_line).disabled(true),
                     MenuItem::separator(),
-                    MenuItem::new("Show window").on_select(|| {
-                        main_window().show();
-                        main_window().focus();
-                    }),
+                    MenuItem::new("Show window").on_select(bring_main_window_to_front),
                     MenuItem::new(SYNC_ALL_NOW_LABEL)
                         .disabled(ready_count == 0 || quitting)
                         .on_select(move || {
@@ -447,10 +509,7 @@ pub fn App() -> impl IntoElement {
                     [
                         MenuItem::new("Show window")
                             .shortcut("mod+0")
-                            .on_select(|| {
-                                main_window().show();
-                                main_window().focus();
-                            }),
+                            .on_select(bring_main_window_to_front),
                         MenuItem::separator(),
                         MenuItem::role(MenuRole::Minimize),
                         MenuItem::role(MenuRole::Zoom),
@@ -665,7 +724,13 @@ mod tests {
     use crate::demo::DemoSource;
     use crate::theme::{PAPER_MONO_FONT, mono_font_family};
 
-    use super::{AppController, detail_view, overview_view, start_ui_timers};
+    use std::cell::RefCell;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{App, AppController, detail_view, overview_view, start_ui_timers};
     use nsh_core::prelude::*;
 
     #[component]
@@ -1044,5 +1109,120 @@ mod tests {
 
         let no_map = DemoSource::new(DemoPreset::WelcomeNoMappings).snapshot();
         assert!(should_show_window_at_launch(&no_map, true));
+    }
+
+    thread_local! {
+        static SHOW_WINDOW_CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record_bring_main_window_call() {
+        SHOW_WINDOW_CALLS.with_borrow(|calls| {
+            if let Some(calls) = calls {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    #[test]
+    fn launch_and_both_show_window_menu_items_call_the_shared_handler() {
+        use std::time::{Duration, Instant};
+
+        use nsh_core::{
+            Command, EventKind, EventPayload, PayloadValue, ROOT_ID,
+            desktop::{DesktopCommand, MenuItem, WindowRequest},
+            element::Root,
+            platform::Os,
+        };
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Screen, start};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let mut config = EngineConfig::new(Root::new::<App>(move || {
+            SHOW_WINDOW_CALLS.set(Some(Arc::clone(&observed)));
+        }));
+        config.environment.os = Os::MacOs;
+        config.viewport = size(px(1120.0), px(760.0));
+        let (engine, batches) = start(config).unwrap();
+        let mut screen = Screen::default();
+        let menu_ids = |screen: &Screen| {
+            screen
+                .commands()
+                .iter()
+                .filter_map(|(_, command)| {
+                    let Command::Desktop(command) = command else {
+                        return None;
+                    };
+                    let (source, items) = match command.as_ref() {
+                        DesktopCommand::SetTray(Some(tray)) => ("Tray", tray.menu.as_ref()),
+                        DesktopCommand::SetMenu(Some(menu)) => ("Window", menu.as_ref()),
+                        _ => return None,
+                    };
+                    let mut id = None;
+                    MenuItem::each_action(items, &mut |action| {
+                        if action.label == "Show window" {
+                            id = Some(action.id);
+                        }
+                    });
+                    id.map(|id| (source, id))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let focus_requests = |screen: &Screen| {
+            screen
+                .commands()
+                .iter()
+                .filter_map(|(node, command)| {
+                    let Command::Desktop(command) = command else {
+                        return None;
+                    };
+                    match command.as_ref() {
+                        DesktopCommand::Request(
+                            request @ (WindowRequest::Show | WindowRequest::Focus),
+                        ) if *node == ROOT_ID => Some(request.clone()),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let pump = |screen: &mut Screen, ready: &dyn Fn(&Screen) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready(screen) {
+                let batch = batches
+                    .recv_deadline(deadline)
+                    .expect("expected window update");
+                screen.apply(&batch);
+            }
+        };
+
+        pump(&mut screen, &|s| {
+            menu_ids(s).len() == 2 && !focus_requests(s).is_empty()
+        });
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1, "Launch");
+        assert_eq!(focus_requests(&screen), [WindowRequest::Focus], "Launch");
+        for (source, id) in menu_ids(&screen) {
+            screen.clear_commands();
+            engine.control().dispatch_event(
+                ROOT_ID,
+                EventKind::Menu,
+                EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+            );
+            pump(&mut screen, &|s| !focus_requests(s).is_empty());
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1, "{source}");
+            assert_eq!(focus_requests(&screen), [WindowRequest::Focus], "{source}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prohibited_policy_skips_native_activation() {
+        use super::{NSApplicationActivationPolicy as Policy, if_activation_allowed};
+
+        let mut activations = 0;
+        if_activation_allowed(Policy::Prohibited, || activations += 1);
+        assert_eq!(activations, 0);
+        if_activation_allowed(Policy::Accessory, || activations += 1);
+        if_activation_allowed(Policy::Regular, || activations += 1);
+        assert_eq!(activations, 2);
     }
 }
