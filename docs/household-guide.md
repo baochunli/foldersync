@@ -222,8 +222,11 @@ move or delete in Finder. Open a ZIP to retrieve an included file.
   Removing an exclusion from a mapping populated on both sides still requires
   reviewing both folders.
 - FolderSync appears in the Dock and app switcher while its window is open.
-  Closing the window leaves it running in the menu bar. Use **Show window**
-  to reopen it. **Quit FolderSync** stops new runs and exits the app. If a
+  Closing the window leaves it running in the menu bar. Choose **Show window**
+  from the FolderSync menu bar icon or the **Window** menu (⌘0) to bring it
+  to the front. This also restores a minimized or hidden window. If the
+  window was on another desktop Space, it comes to your current Space.
+  **Quit FolderSync** stops new runs and exits the app. If a
   run is active, **Stop and quit** requests a clean stop. Open FolderSync again
   to continue on schedule. When you plan to eject a disk, pause scheduling and
   wait for the current run to finish first.
