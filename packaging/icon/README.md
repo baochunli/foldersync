@@ -12,7 +12,7 @@ face so the app sits naturally beside Finder’s blue folders and system icons.
 | `FolderSync-small.svg` | Simplified master for the 16 and 32 px slots. Keep the NSH brand mark copy at `apps/sync-ui/assets/icons/folder-sync.svg` in sync. |
 | `FolderSync.icns` | Default macOS app icon installed by the packaging script. |
 | `FolderSync-menubar.svg` | 18 pt monochrome menu bar template. Keep the NSH copy at `apps/sync-ui/assets/icons/tray.svg` in sync. |
-| `FolderSync-sidebar.svg` | 18 pt monochrome Finder sidebar outline master ("Loop Folder"). |
+| `FolderSync-sidebar.svg` | 18 pt monochrome Finder sidebar outline master ("Corner Loop"). |
 | `FolderSyncSidebarTemplate.pdf` | 18 pt vector template PDF embedded in `FolderSync.app` and referenced by `CFBundleIcons.CFBundlePrimaryIcon.CFBundleSymbolName`. |
 
 ## Regenerate the ICNS
