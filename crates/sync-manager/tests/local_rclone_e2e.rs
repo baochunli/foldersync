@@ -1782,6 +1782,7 @@ fn verify_normal_stop_and_resume(point: NormalStopPoint) {
     let run = mgr.list_runs(&id).unwrap().remove(0);
     assert_eq!(run.mode, "normal");
     let log = fs::read_to_string(&run.log_path).unwrap();
+    let stopped_remote = tree_hashes(&fx.remote_dir);
     match point {
         NormalStopPoint::Listing => {
             assert!(
@@ -1789,24 +1790,32 @@ fn verify_normal_stop_and_resume(point: NormalStopPoint) {
                 "{log}"
             );
             assert!(!log.contains("Applying changes"), "{log}");
-            assert_eq!(tree_hashes(&fx.remote_dir), baseline);
+            assert_eq!(stopped_remote, baseline);
         }
         NormalStopPoint::Transfer => {
-            // The interrupt handler can remove the partial before the copy
-            // finishes, which can suppress bisync's shutdown-completed log.
+            // Partial cleanup can race the active copy. In that case either
+            // bisync's fatal exit or the SIGINT handler can exit first.
+            let partial_removed = log.contains("Bisync aborted. Must run --resync to recover.")
+                && log.lines().any(|line| {
+                    line.contains("Failed to copy:")
+                        && line.contains(".partial")
+                        && line.contains("no such file or directory")
+                });
             assert!(
                 run.exit_code == Some(130)
                     || (run.exit_code == Some(8)
-                        && log.contains("Graceful shutdown completed successfully")),
-                "{log}"
+                        && log.contains("Graceful shutdown completed successfully"))
+                    || (run.exit_code == Some(7) && partial_removed),
+                "unexpected transfer stop exit: {:?}, signal {:?}\n{log}",
+                run.exit_code,
+                run.exit_signal
             );
             assert!(
                 log.contains("Signal received: interrupt")
                     && log.contains("Attempting to gracefully shutdown"),
                 "{log}"
             );
-            let copied = tree_hashes(&fx.remote_dir);
-            assert!(baseline.len() < copied.len() && copied.len() < truth.len());
+            assert!(baseline.len() < stopped_remote.len() && stopped_remote.len() < truth.len());
         }
         NormalStopPoint::ForceAfterTransfer => {
             assert_eq!(run.exit_signal, Some(2), "{log}");
@@ -1814,7 +1823,7 @@ fn verify_normal_stop_and_resume(point: NormalStopPoint) {
                 !log.contains("Graceful shutdown completed successfully"),
                 "{log}"
             );
-            assert_eq!(tree_hashes(&fx.remote_dir), truth);
+            assert_eq!(stopped_remote, truth);
             // New changes must still reconcile after restarting from the
             // interrupted listing update.
             let bytes = b"added on the remote side while stopped";
@@ -1842,20 +1851,57 @@ fn verify_normal_stop_and_resume(point: NormalStopPoint) {
     let finished = mgr.wait_until_idle(TIMEOUT).unwrap();
     let resumed = mgr.list_runs(&id).unwrap().remove(0);
     let retry_log = fs::read_to_string(&resumed.log_path).unwrap();
+    let recovered_transfer = matches!(point, NormalStopPoint::Transfer)
+        && (log.contains("Bisync aborted. Must run --resync to recover.")
+            || retry_log.contains("Reverting to prior backup as --recover is set."));
+    if recovered_transfer {
+        assert!(
+            retry_log.contains("Backup listing is valid."),
+            "continuation did not validate the backup listings\n\
+             resumed run: {resumed:#?}\ncontinuation log:\n{retry_log}\nstopped run log:\n{log}"
+        );
+        eprintln!(
+            "Validated the backup listings after exit {:?}",
+            run.exit_code
+        );
+    }
     match finished.mappings[0].last_run_outcome {
         Some(RunOutcome::Success) => {}
         Some(RunOutcome::SuccessWithConflicts)
-            if matches!(point, NormalStopPoint::ForceAfterTransfer) =>
+            if recovered_transfer || matches!(point, NormalStopPoint::ForceAfterTransfer) =>
         {
-            // The prior baseline may see the already-published blob as new on
-            // both sides. Bisync logs a warning before checking byte equality.
-            assert_eq!(resumed.conflict_paths, ["blob.bin"]);
-            assert!(
-                retry_log.contains("Files are equal! Skipping: blob.bin"),
-                "{retry_log}"
+            // From the prior baseline, each published copy is new on both
+            // sides. Bisync logs a conflict before checking byte equality.
+            let published: Vec<_> = stopped_remote
+                .keys()
+                .filter(|path| !baseline.contains_key(*path))
+                .cloned()
+                .collect();
+            let mut conflicts = resumed.conflict_paths.clone();
+            conflicts.sort();
+            assert_eq!(conflicts, published, "{retry_log}");
+            for path in conflicts {
+                assert_eq!(stopped_remote[&path], truth[&path]);
+                assert!(
+                    retry_log.contains(&format!("Files are equal! Skipping: {path}")),
+                    "{retry_log}"
+                );
+            }
+        }
+        outcome => {
+            let workdir = fs::read_dir(&resumed.workdir_path).and_then(|entries| {
+                let mut names = entries
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                names.sort();
+                Ok(names)
+            });
+            panic!(
+                "normal continuation was unsuccessful: {outcome:?}\n\
+                 resumed run: {resumed:#?}\nworkdir: {workdir:?}\n\
+                 continuation log:\n{retry_log}\nstopped run: {run:#?}\nstopped run log:\n{log}"
             );
         }
-        outcome => panic!("normal continuation was unsuccessful: {outcome:?}\n{retry_log}"),
     }
     assert_eq!(resumed.mode, "normal");
     let argv: serde_json::Value =

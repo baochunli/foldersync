@@ -75,7 +75,10 @@ the run fails in a way that needs review or there is no safe way to resume from
 the preserved work directory.
 
 In rclone 1.76.0, bisync compares fresh listings against the last usable
-baseline. After an abrupt exit, if a current listing is missing, `--recover`
+baseline. If neither backup listing exists before a regular sync, FolderSync
+copies both valid current listings into rclone's backup filenames. This gives
+rclone a baseline even if a Stop interrupts transfers before its first backup.
+If a current listing is missing after an interrupted run, `--recover`
 validates and restores both `.lst-old` files when available. This fallback
 is triggered by missing listings, so corrupt current listings can still
 prevent continuation. The new scan writes fresh `.lst-new` staging files.
@@ -460,10 +463,12 @@ recorded successful initialization.
 
 ## Changing exclusions
 
-Review shows added and removed exclusions. For an established mapping with
-files on both sides, adding exclusions runs one migration while the mapping
-holds its run slot. The old generation first catches up under its frozen
-filters. Then a check compares the remaining sync scope under the new filters.
+Review shows added and removed exclusions. On Drive, Review takes priority
+over automatic change checks while it reads the folder and counts the files
+to move. For an established mapping with files on both sides, adding
+exclusions runs one migration while the mapping holds its run slot. The old
+generation first catches up under its frozen filters. Then a check compares
+the remaining sync scope under the new filters.
 
 For Drive, FolderSync derives the move list from a fresh rclone inventory and
 records it in the run log. Before the first move, it saves a recovery hold
