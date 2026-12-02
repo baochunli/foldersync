@@ -12,15 +12,16 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use rclone_adapter::{
     AccountConfigLock, AccountLockAttempt, AuthUrlCallback, ConfigError, ControlledProcessRunner,
     DriveAuthError, DriveAuthRequest, DriveRemoteConfigSpec, DuplicateDirFinding, EngineIdentity,
     ImportRemoteSpec, LsJsonEntry, LsJsonError, LsJsonRequest, PasswordCommand, ProcessControl,
-    ProcessRunner, RealProcessRunner, ResolvedRemotePath, SignInFailure, SignInFailureKind,
-    check_config_recovery_state, cleanup_account_setup_temp_files,
-    create_drive_remote_config_locked, find_duplicate_dir_names,
+    ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner, ResolvedRemotePath, RunHandle,
+    SignInFailure, SignInFailureKind, SpawnOptions, check_config_recovery_state,
+    cleanup_account_setup_temp_files, create_drive_remote_config_locked, find_duplicate_dir_names,
     import_single_remote_into_encrypted_config_locked, is_global_default_rclone_config,
     list_dirs_with_runner, pinned_binary_path, qualify_binary, qualify_pinned_binary,
     resolve_folder_path_with_runner, run_drive_auth_locked, verify_encrypted_config,
@@ -291,6 +292,9 @@ impl From<DriveAuthError> for AccountError {
 impl From<LsJsonError> for AccountError {
     fn from(err: LsJsonError) -> Self {
         match err {
+            LsJsonError::Process(ProcessError::TimedOut) => {
+                ManagerError::DriveCommandTimedOut.into()
+            }
             LsJsonError::AuthenticationRequired { reason } => {
                 SignInFailure::from_stderr(&reason).into()
             }
@@ -454,7 +458,43 @@ pub(crate) struct LockedDrive<'a> {
     lock: DriveLock<'a>,
     pub account: AccountRecord,
     pub request: LsJsonRequest,
-    pub runner: ControlledProcessRunner<'a>,
+    pub runner: DriveRunner<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DriveRunner<'a> {
+    pub runner: &'a dyn ProcessRunner,
+    pub control: &'a ProcessControl,
+    command_timeout: Option<Duration>,
+}
+
+impl DriveRunner<'_> {
+    pub(crate) fn with_command_timeout(self, timeout: Duration) -> Self {
+        Self {
+            command_timeout: Some(timeout),
+            ..self
+        }
+    }
+}
+
+impl ProcessRunner for DriveRunner<'_> {
+    fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
+        let command_control = self.command_timeout.map(|timeout| {
+            let timeout = if spec.args.first().is_some_and(|arg| arg == "lsjson")
+                && spec.args.iter().any(|arg| arg == "--recursive")
+            {
+                ADOPTION_TREE_TIMEOUT
+            } else {
+                timeout
+            };
+            self.control.with_timeout_cap(timeout)
+        });
+        ControlledProcessRunner {
+            runner: self.runner,
+            control: command_control.as_ref().unwrap_or(self.control),
+        }
+        .spawn(spec, options)
+    }
 }
 
 enum DriveLock<'a> {
@@ -471,9 +511,20 @@ impl DriveLock<'_> {
     }
 }
 
-pub(crate) const DRIVE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const DRIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const ADOPTION_TREE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-impl LockedDrive<'_> {
+impl<'a> LockedDrive<'a> {
+    pub(crate) fn with_adoption_timeouts(
+        mut self,
+        control: &'a ProcessControl,
+        command_timeout: Duration,
+    ) -> Self {
+        self.runner = self.runner.with_command_timeout(command_timeout);
+        self.runner.control = control;
+        self
+    }
+
     pub(crate) fn read_access_token_after_listing(
         &self,
     ) -> Result<rclone_adapter::DriveAccessToken, rclone_adapter::AccessTokenUnavailable> {
@@ -1780,9 +1831,10 @@ impl AccountService {
             lock,
             account,
             request,
-            runner: ControlledProcessRunner {
+            runner: DriveRunner {
                 runner: self.process_runner.as_ref(),
                 control,
+                command_timeout: None,
             },
         })
     }

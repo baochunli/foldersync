@@ -8,9 +8,13 @@ use sync_core::validation::canonical_case_fold;
 use super::*;
 use crate::{
     AdoptionChoice, AdoptionComparison, AdoptionGroup,
+    accounts::ADOPTION_TREE_TIMEOUT,
     adoption::{Change, Contents, Resolution, Side, adoption_rejected, inventory},
     archive_transaction::{open_absolute_dir, open_child_dir, rename_exclusive},
 };
+
+#[cfg(test)]
+mod tests;
 
 impl SyncManager {
     pub fn compare_saved_adoption(
@@ -34,14 +38,33 @@ impl SyncManager {
         cancellation: &ProcessControl,
         progress: &mut impl FnMut(PreflightPhase),
     ) -> Result<AdoptionComparison, ManagerError> {
+        self.compare_for_adoption_with_timeout(
+            command,
+            cancellation,
+            progress,
+            DRIVE_COMMAND_TIMEOUT,
+        )
+        .map_err(|error| match error {
+            ManagerError::DriveCommandTimedOut => ManagerError::PreflightRejected {
+                cause: "Comparing the folders took too long.".into(),
+                next_step: "Choose Check again.".into(),
+            },
+            error => engine_error(error),
+        })
+    }
+
+    fn compare_for_adoption_with_timeout(
+        &self,
+        command: &AddMappingCommand,
+        cancellation: &ProcessControl,
+        progress: &mut impl FnMut(PreflightPhase),
+        timeout: Duration,
+    ) -> Result<AdoptionComparison, ManagerError> {
         check_preview_cancellation(cancellation)?;
-        let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = self
-            .mapping_drive(command, &control)
-            .map_err(engine_error)?;
-        let prepared = self
-            .prepare_mapping(command.clone(), drive.as_ref())
-            .map_err(engine_error)?;
+            .mapping_drive(command, cancellation)?
+            .map(|drive| drive.with_adoption_timeouts(cancellation, timeout));
+        let prepared = self.prepare_mapping(command.clone(), drive.as_ref())?;
         compare(
             &self.inner,
             &prepared.command,
@@ -50,7 +73,6 @@ impl SyncManager {
             progress,
         )
         .map(|compared| compared.review)
-        .map_err(engine_error)
     }
 
     pub fn start_adoption(
@@ -620,7 +642,8 @@ pub(super) fn run(
     check_preview_cancellation(control)?;
     let lock = queued_lock.map_err(drive_error)?;
     let drive = if mapping.remote_endpoint_kind == "drive_remote" {
-        let drive = initialization_drive(inner, &account, control, lock.as_ref())?;
+        let drive = initialization_drive(inner, &account, control, lock.as_ref())?
+            .with_adoption_timeouts(control, DRIVE_COMMAND_TIMEOUT);
         drive_mapping_configuration_matches(&drive, &mapping, &account.remote_root_folder_id)?;
         Some(drive)
     } else {
@@ -687,7 +710,7 @@ pub(super) fn run(
         (&account, lock.as_ref()),
         &all_mappings,
         gen_num,
-        InitialSetup::Adoption,
+        InitialSetup::Adoption(control),
         &|| control.check().is_err(),
     )?
     .ok_or_else(|| adoption_rejected("The setup stopped."))?;
@@ -699,14 +722,8 @@ pub(super) fn run(
     }
 
     let scratch = tempfile::tempdir_in(&inner.state_dir).map_err(compare_io)?;
-    let execution = AdoptionExecution::new(
-        inner,
-        &mapping,
-        &generation,
-        scratch.path(),
-        drive.as_ref(),
-        control,
-    )?;
+    let execution =
+        AdoptionExecution::new(inner, &mapping, &generation, scratch.path(), drive, control)?;
     execution.apply(&journal)?;
     let mac = execution.verify_live(&journal.resolution, true)?;
 
@@ -722,7 +739,7 @@ pub(super) fn run(
         )?
     };
     let run_id = prepared.run.id.clone();
-    execute_prepared_job(inner, prepared, drive.as_ref(), false, Ok(None));
+    execute_prepared_job(inner, prepared, execution.drive.as_ref(), false, Ok(None));
     check_preview_cancellation(control)?;
     let run = inner
         .state
@@ -917,7 +934,7 @@ struct AdoptionExecution<'a> {
     inner: &'a ManagerInner,
     mapping: &'a MappingRecord,
     generation: &'a GenerationRecord,
-    drive: Option<&'a LockedDrive<'a>>,
+    drive: Option<LockedDrive<'a>>,
     local: LsJsonRequest,
     runner: ControlledProcessRunner<'a>,
     control: &'a ProcessControl,
@@ -930,10 +947,10 @@ impl<'a> AdoptionExecution<'a> {
         mapping: &'a MappingRecord,
         generation: &'a GenerationRecord,
         scratch: &Path,
-        drive: Option<&'a LockedDrive<'a>>,
+        drive: Option<LockedDrive<'a>>,
         control: &'a ProcessControl,
     ) -> Result<Self, ManagerError> {
-        let engine = if let Some(drive) = drive {
+        let engine = if let Some(drive) = &drive {
             drive.request.engine().clone()
         } else {
             qualify_pinned_binary()?
@@ -941,6 +958,7 @@ impl<'a> AdoptionExecution<'a> {
         };
         let local = local_request(engine, scratch)?;
         let limit = inner.state.lock().unwrap().bandwidth_limit_mib_s;
+        let drive = drive.map(|drive| drive.with_adoption_timeouts(control, DRIVE_COMMAND_TIMEOUT));
         Ok(Self {
             inner,
             mapping,
@@ -982,7 +1000,7 @@ impl<'a> AdoptionExecution<'a> {
     }
 
     fn request(&self, side: Side) -> (&LsJsonRequest, &dyn ProcessRunner) {
-        if let Some(drive) = self.drive
+        if let Some(drive) = &self.drive
             && matches!(side, Side::Drive | Side::DriveRecovery)
         {
             (&drive.request, &drive.runner)
@@ -1138,6 +1156,15 @@ impl<'a> AdoptionExecution<'a> {
                 change.source
             )));
         }
+        let transfer_runner = self.drive.as_ref().map(|drive| {
+            // Give the reviewed file time to transfer even at the lowest cap.
+            let bytes = u64::try_from(change.expected.size).unwrap_or_default();
+            let bytes_per_second = u64::from(self.limit.unwrap_or(1).max(1)) * 1024 * 1024;
+            let seconds = bytes.div_ceil(bytes_per_second).min(u64::from(u32::MAX));
+            drive
+                .runner
+                .with_command_timeout(ADOPTION_TREE_TIMEOUT + Duration::from_secs(seconds))
+        });
         if change.literal_move {
             let tracked = AdoptionRunner {
                 runner: source_runner,
@@ -1151,7 +1178,7 @@ impl<'a> AdoptionExecution<'a> {
             reject_symlinks_under_root("adoption source", Path::new("/"), Path::new(&source_path))?;
             let cloud_stage = format!("{}-staging/{index}", self.root(Side::DriveRecovery, id));
             let tracked = AdoptionRunner {
-                runner: target_runner,
+                runner: transfer_runner.as_ref().expect("Drive staging runner"),
                 staging,
                 state: &self.inner.state_dir,
             };
@@ -1165,11 +1192,21 @@ impl<'a> AdoptionExecution<'a> {
                 return Err(adoption_rejected("The uploaded copy failed verification."));
             }
             target_request
-                .move_adoption_file(&cloud_stage, &target_path, &tracked)
+                .move_adoption_file(
+                    &cloud_stage,
+                    &target_path,
+                    &AdoptionRunner {
+                        runner: target_runner,
+                        ..tracked
+                    },
+                )
                 .map_err(compare_engine)?;
         } else {
             let tracked = AdoptionRunner {
-                runner: source_runner,
+                runner: transfer_runner
+                    .as_ref()
+                    .filter(|_| source_request.is_drive())
+                    .map_or(source_runner, |runner| runner),
                 staging,
                 state: &self.inner.state_dir,
             };
@@ -1334,7 +1371,7 @@ impl<'a> AdoptionExecution<'a> {
                 ));
             }
         }
-        if let Some(drive) = self.drive {
+        if let Some(drive) = &self.drive {
             verify_drive_generation(drive, self.mapping, self.generation)
                 .map_err(|(_, error)| *error)?;
         }

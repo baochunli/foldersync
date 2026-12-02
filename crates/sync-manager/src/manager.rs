@@ -9003,12 +9003,28 @@ struct InitPreflightOutput {
 }
 
 #[derive(Clone, Copy)]
-enum InitialSetup {
+enum InitialSetup<'a> {
     Directional(Option<InitPreference>),
-    Adoption,
+    Adoption(&'a ProcessControl),
 }
 
-impl InitialSetup {
+impl<'a> InitialSetup<'a> {
+    fn open_drive(
+        self,
+        inner: &'a ManagerInner,
+        account: &AccountRecord,
+        queued_lock: Option<&'a AccountConfigLock>,
+        directional_control: &'a ProcessControl,
+    ) -> Result<LockedDrive<'a>, ManagerError> {
+        match self {
+            Self::Directional(_) => {
+                initialization_drive(inner, account, directional_control, queued_lock)
+            }
+            Self::Adoption(control) => initialization_drive(inner, account, control, queued_lock)
+                .map(|drive| drive.with_adoption_timeouts(control, DRIVE_COMMAND_TIMEOUT)),
+        }
+    }
+
     fn direction(
         self,
         mapping_id: &MappingId,
@@ -9019,7 +9035,7 @@ impl InitialSetup {
             Self::Directional(expected) => {
                 decide_init_direction(mapping_id, local, remote, expected)
             }
-            Self::Adoption => Ok(InitPreference::Path1),
+            Self::Adoption(_) => Ok(InitPreference::Path1),
         }
     }
 }
@@ -9144,7 +9160,7 @@ fn run_init_preflight_unlocked(
     (account, queued_lock): (&AccountRecord, Option<&AccountConfigLock>),
     all_mappings: &[MappingRecord],
     gen_num: i64,
-    setup: InitialSetup,
+    setup: InitialSetup<'_>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<InitPreflightOutput>, ManagerError> {
     if is_cancelled() {
@@ -9237,7 +9253,7 @@ fn run_init_preflight_unlocked(
             }
             RemoteEndpoint::DriveRemote { .. } => {
                 let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-                let drive = initialization_drive(inner, account, &control, queued_lock)?;
+                let drive = setup.open_drive(inner, account, queued_lock, &control)?;
                 drive_mapping_configuration_matches(
                     &drive,
                     &mapping,
@@ -9387,7 +9403,7 @@ fn run_init_preflight_unlocked(
         }
         RemoteEndpoint::DriveRemote { .. } => {
             let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-            let drive = initialization_drive(inner, account, &control, queued_lock)?;
+            let drive = setup.open_drive(inner, account, queued_lock, &control)?;
             drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
             drive
                 .verify_collection(&mapping.collection)
