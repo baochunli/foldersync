@@ -64,10 +64,13 @@ the menu bar uses its own template.
 
 If Finder still shows the old icon after installation, follow these steps in order.
 
-1. In **System Settings → General → Login Items & Extensions → Finder**, turn
-   **FolderSync Finder** off and back on.
+1. Turn FolderSync's Finder extension off and back on. In **System Settings →
+   General → Login Items & Extensions**, scroll to **Extensions**. Recent macOS
+   versions list it under **File Providers** as **FolderSync**, not under
+   **Finder**. On macOS 14, look under **Privacy & Security → Extensions**.
+   See [Getting started](getting-started.md) step 7.
 2. Press **Option–Command–Esc**, select **Finder**, and click **Relaunch**.
-3. Remove the synced folder from **Favourites** and drag it back into that section.
+3. Remove the synced folder from **Favorites** and drag it back into that section.
 4. Log out of macOS and log back in.
 
 ## Ad Hoc vs. Developer ID Signing
