@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,8 @@ class PackagingIconTests(unittest.TestCase):
         self.default = packaging / "icon" / "FolderSync.icns"
         self.default.parent.mkdir(parents=True)
         self.default.write_text("built-in icon")
+        self.sidebar = packaging / "icon" / "FolderSyncSidebarTemplate.pdf"
+        self.sidebar.write_bytes(b"%PDF-1.4\n%fake sidebar template\n")
         self.override = self.root / "override.icns"
         self.override.write_text("custom icon")
         self.build = packaging / "build-app.sh"
@@ -91,11 +94,171 @@ class PackagingIconTests(unittest.TestCase):
         with self.subTest("symlinked file"):
             self.assertIn("bundled icon", self.package().stderr)
         self.default.unlink()
+        self.sidebar.unlink()
         self.default.parent.rmdir()
         self.default.parent.symlink_to(self.root, target_is_directory=True)
         (self.root / self.default.name).write_text("symlinked directory")
         with self.subTest("symlinked directory"):
             self.assertIn("bundled icon", self.package().stderr)
+
+    def test_sidebar_icon_requires_regular_file_and_real_directories(self) -> None:
+        self.sidebar.unlink()
+        with self.subTest("missing"):
+            result = self.package()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("sidebar template", result.stderr)
+        self.sidebar.mkdir()
+        with self.subTest("directory"):
+            result = self.package()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("sidebar template", result.stderr)
+        self.sidebar.rmdir()
+        other_pdf = self.root / "other.pdf"
+        other_pdf.write_bytes(b"%PDF-1.4\n")
+        self.sidebar.symlink_to(other_pdf)
+        with self.subTest("symlinked file"):
+            result = self.package()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("sidebar template", result.stderr)
+        self.sidebar.unlink()
+        self.default.unlink()
+        self.sidebar.parent.rmdir()
+        self.sidebar.parent.symlink_to(self.root, target_is_directory=True)
+        (self.root / self.sidebar.name).write_bytes(b"%PDF-1.4\n")
+        with self.subTest("symlinked directory with app icon override"):
+            result = self.package("--icon", str(self.override))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("sidebar template", result.stderr)
+
+    def test_packaged_app_stages_sidebar_template_and_preserves_app_icon_override(self) -> None:
+        # Build minimal fake repo artifacts so build-app.sh completes bundle staging
+        # without compiling Rust/Swift or invoking real codesign.
+        (self.repo / "NOTICE").write_text("notice\n")
+        (self.repo / "LICENSE").write_text("mit\n")
+        notices = self.repo / "packaging" / "notices"
+        notices.mkdir(parents=True)
+        (notices / "NSH-LICENSE-APACHE-2.0.txt").write_text("apache\n")
+        (notices / "RCLONE-LICENSE-MIT.txt").write_text("mit\n")
+        fonts = self.repo / "apps" / "sync-ui" / "assets" / "fonts"
+        fonts.mkdir(parents=True)
+        (fonts / "OFL.txt").write_text("ofl\n")
+
+        ext_build = self.repo / "apps" / "finder-extension" / "build.sh"
+        ext_build.parent.mkdir(parents=True)
+        ext_build.write_text(
+            "#!/bin/bash\nset -eu\nout=\"\"\nent=\"\"\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  case \"$1\" in\n"
+            "    --out) out=\"$2\"; shift 2 ;;\n"
+            "    --entitlements-out) ent=\"$2\"; shift 2 ;;\n"
+            "    --bundle-id|--version|--build|--arch) shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "mkdir -p \"$out/FolderSyncFinder.appex/Contents/MacOS\"\n"
+            "printf 'stub' > \"$out/FolderSyncFinder.appex/Contents/MacOS/FolderSyncFinder\"\n"
+            "printf '<plist version=\"1.0\"><dict/></plist>' > \"$ent\"\n"
+        )
+        ext_build.chmod(0o755)
+
+        full_nsh = self.root / "nsh-full"
+        full_nsh.write_text(
+            "#!/bin/bash\nset -eu\n"
+            "if [[ \"$1\" == --version ]]; then echo 'nsh 0.6.1'; exit; fi\n"
+            "while [[ \"$1\" != --out ]]; do shift; done\n"
+            "out=\"$2\"\n"
+            "mkdir -p \"$out/FolderSync.app/Contents/MacOS\" \"$out/FolderSync.app/Contents/Resources\"\n"
+            "printf '#!/bin/sh\\n' > \"$out/FolderSync.app/Contents/MacOS/FolderSync\"\n"
+            "chmod 755 \"$out/FolderSync.app/Contents/MacOS/FolderSync\"\n"
+            "cat > \"$out/FolderSync.app/Contents/Info.plist\" <<'PLIST'\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "  <key>CFBundleIdentifier</key><string>dev.foldersync.app</string>\n"
+            "  <key>CFBundleShortVersionString</key><string>1.0.0</string>\n"
+            "  <key>CFBundleVersion</key><string>1</string>\n"
+            "</dict></plist>\n"
+            "PLIST\n"
+        )
+        full_nsh.chmod(0o755)
+
+        fake_codesign = self.root / "codesign"
+        fake_codesign.write_text("#!/bin/sh\nexit 0\n")
+        fake_codesign.chmod(0o755)
+
+        for label, extra_args, expected_app_icon in (
+            ("default", (), self.default.read_bytes()),
+            ("override", ("--icon", str(self.override)), self.override.read_bytes()),
+        ):
+            with self.subTest(mode=label):
+                out_dir = self.repo / "target" / f"pkg-{label}"
+                result = subprocess.run(
+                    ["bash", str(self.build), "--arch", "arm64", "--nsh-bin", str(full_nsh), "--out", str(out_dir), *extra_args],
+                    env={
+                        **os.environ,
+                        "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                        "HOME": str(self.root / "home"),
+                        "FOLDERSYNC_STATE_DIR": str(self.root / "state"),
+                        "FOLDERSYNC_ICON": "",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                app = out_dir / "FolderSync.app"
+                self.assertEqual((app / "Contents" / "Resources" / "AppIcon.icns").read_bytes(), expected_app_icon)
+                sidebar_out = app / "Contents" / "Resources" / "FolderSyncSidebarTemplate.pdf"
+                self.assertTrue(sidebar_out.is_file())
+                self.assertEqual(sidebar_out.read_bytes(), self.sidebar.read_bytes())
+                plist = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+                self.assertEqual(plist["CFBundleIconFile"], "AppIcon")
+                self.assertEqual(
+                    plist["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleSymbolName"],
+                    "FolderSyncSidebarTemplate",
+                )
+
+    def test_finder_extension_mock_host_stages_sidebar_template_and_plist_key(self) -> None:
+        ext_script = common.REPO_ROOT / "apps" / "finder-extension" / "build.sh"
+        bundled_pdf = common.REPO_ROOT / "packaging" / "icon" / "FolderSyncSidebarTemplate.pdf"
+        self.assertTrue(bundled_pdf.is_file())
+        self.assertTrue(bundled_pdf.read_bytes().startswith(b"%PDF-"))
+
+        target_dir = common.REPO_ROOT / "target"
+        target_dir.mkdir(exist_ok=True)
+        out_dir = target_dir / f"test-finder-sidebar-{os.getpid()}"
+        dev_state = None
+        try:
+            result = subprocess.run(
+                ["bash", str(ext_script), "--with-mock-host", "--no-sign", "--out", str(out_dir)],
+                env={
+                    **os.environ,
+                    "HOME": str(self.root / "home"),
+                    "FOLDERSYNC_STATE_DIR": str(self.root / "state"),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for line in result.stdout.splitlines():
+                if line.strip().startswith("State dir:"):
+                    dev_state = Path(line.split("State dir:", 1)[1].strip())
+            host_app = out_dir / "FolderSyncHost.app"
+            sidebar_out = host_app / "Contents" / "Resources" / "FolderSyncSidebarTemplate.pdf"
+            self.assertTrue(sidebar_out.is_file(), "mock host app must contain FolderSyncSidebarTemplate.pdf")
+            self.assertEqual(sidebar_out.read_bytes(), bundled_pdf.read_bytes())
+            host_plist = plistlib.loads((host_app / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(
+                host_plist["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleSymbolName"],
+                "FolderSyncSidebarTemplate",
+            )
+            appex_plist = plistlib.loads(
+                (host_app / "Contents" / "PlugIns" / "FolderSyncFinder.appex" / "Contents" / "Info.plist").read_bytes()
+            )
+            self.assertEqual(appex_plist["NSExtension"]["NSExtensionPointIdentifier"], "com.apple.FinderSync")
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            if dev_state is not None and dev_state.is_relative_to(target_dir):
+                shutil.rmtree(dev_state, ignore_errors=True)
 
     def test_explicit_icon_inside_repository_is_rejected(self) -> None:
         for args, env_icon in ((("--icon", str(self.default)), ""), ((), str(self.default))):

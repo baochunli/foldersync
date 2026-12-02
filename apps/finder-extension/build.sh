@@ -298,6 +298,22 @@ if [[ "$WITH_MOCK_HOST" -eq 1 ]]; then
   plutil -replace CFBundleVersion -string "$APP_BUILD" "${STAGED_APP}/Contents/Info.plist"
   plutil -replace FolderSyncSharedDir -string "$REAL_SHARED_DIR" "${STAGED_APP}/Contents/Info.plist"
   plutil -lint "${STAGED_APP}/Contents/Info.plist" >/dev/null
+
+  SIDEBAR_ICON_SOURCE="$(python3 - "$REPO_ROOT" <<'PY'
+import sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+packaging = repo / "packaging"
+icon_dir = packaging / "icon"
+sidebar_icon = icon_dir / "FolderSyncSidebarTemplate.pdf"
+if any(path.is_symlink() for path in (packaging, icon_dir, sidebar_icon)) or not sidebar_icon.is_file():
+    sys.exit("Error: bundled sidebar template must be a regular file at packaging/icon/FolderSyncSidebarTemplate.pdf with no symlinked components.")
+print(sidebar_icon)
+PY
+)"
+  mkdir -p "${STAGED_APP}/Contents/Resources"
+  cp "$SIDEBAR_ICON_SOURCE" "${STAGED_APP}/Contents/Resources/FolderSyncSidebarTemplate.pdf"
 fi
 
 if [[ "$SKIP_SIGN" -eq 0 ]]; then
