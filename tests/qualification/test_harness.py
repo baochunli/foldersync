@@ -217,48 +217,93 @@ class PackagingIconTests(unittest.TestCase):
                     "FolderSyncSidebarTemplate",
                 )
 
+    def build_mock_host(self) -> Path:
+        # build.sh requires its output and generated handoff state under the repo's
+        # target/. Use the private fixture repo so its cleanup owns both paths.
+        target_dir = self.repo / "target"
+        if self.repo.is_symlink() or target_dir.is_symlink():
+            raise ValueError(f"refusing symlinked mock-host target or ancestor: {target_dir}")
+        target_dir.mkdir(exist_ok=True)
+        out_dir = Path(tempfile.mkdtemp(prefix="test-finder-sidebar-", dir=target_dir))
+        ext_dir = Path("apps") / "finder-extension"
+        shutil.copytree(common.REPO_ROOT / ext_dir, self.repo / ext_dir)
+        result = subprocess.run(
+            ["bash", str(self.repo / ext_dir / "build.sh"), "--with-mock-host", "--no-sign", "--out", str(out_dir)],
+            env={
+                **os.environ,
+                "HOME": str(self.root / "home"),
+                "FOLDERSYNC_STATE_DIR": str(self.root / "state"),
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return out_dir / "FolderSyncHost.app"
+
     def test_finder_extension_mock_host_stages_sidebar_template_and_plist_key(self) -> None:
-        ext_script = common.REPO_ROOT / "apps" / "finder-extension" / "build.sh"
-        bundled_pdf = common.REPO_ROOT / "packaging" / "icon" / "FolderSyncSidebarTemplate.pdf"
+        bundled_pdf = common.REPO_ROOT / self.sidebar.relative_to(self.repo)
         self.assertTrue(bundled_pdf.is_file())
         self.assertTrue(bundled_pdf.read_bytes().startswith(b"%PDF-"))
+        shutil.copyfile(bundled_pdf, self.sidebar)
 
-        target_dir = common.REPO_ROOT / "target"
-        target_dir.mkdir(exist_ok=True)
-        out_dir = target_dir / f"test-finder-sidebar-{os.getpid()}"
-        dev_state = None
+        host_app = self.build_mock_host()
+        sidebar_out = host_app / "Contents" / "Resources" / "FolderSyncSidebarTemplate.pdf"
+        self.assertTrue(sidebar_out.is_file(), "mock host app must contain FolderSyncSidebarTemplate.pdf")
+        self.assertEqual(sidebar_out.read_bytes(), bundled_pdf.read_bytes())
+        host_plist = plistlib.loads((host_app / "Contents" / "Info.plist").read_bytes())
+        self.assertEqual(
+            host_plist["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleSymbolName"],
+            "FolderSyncSidebarTemplate",
+        )
+        appex_plist = plistlib.loads(
+            (host_app / "Contents" / "PlugIns" / "FolderSyncFinder.appex" / "Contents" / "Info.plist").read_bytes()
+        )
+        self.assertEqual(appex_plist["NSExtension"]["NSExtensionPointIdentifier"], "com.apple.FinderSync")
+
+    def test_finder_extension_mock_host_refuses_symlinked_target(self) -> None:
+        outside = self.root / "outside"
+        sentinel = outside / f"test-finder-sidebar-{os.getpid()}" / "keep.txt"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("keep")
+        target = self.repo / "target"
+        target.symlink_to(outside, target_is_directory=True)
+
         try:
-            result = subprocess.run(
-                ["bash", str(ext_script), "--with-mock-host", "--no-sign", "--out", str(out_dir)],
-                env={
-                    **os.environ,
-                    "HOME": str(self.root / "home"),
-                    "FOLDERSYNC_STATE_DIR": str(self.root / "state"),
-                },
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for line in result.stdout.splitlines():
-                if line.strip().startswith("State dir:"):
-                    dev_state = Path(line.split("State dir:", 1)[1].strip())
-            host_app = out_dir / "FolderSyncHost.app"
-            sidebar_out = host_app / "Contents" / "Resources" / "FolderSyncSidebarTemplate.pdf"
-            self.assertTrue(sidebar_out.is_file(), "mock host app must contain FolderSyncSidebarTemplate.pdf")
-            self.assertEqual(sidebar_out.read_bytes(), bundled_pdf.read_bytes())
-            host_plist = plistlib.loads((host_app / "Contents" / "Info.plist").read_bytes())
-            self.assertEqual(
-                host_plist["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleSymbolName"],
-                "FolderSyncSidebarTemplate",
-            )
-            appex_plist = plistlib.loads(
-                (host_app / "Contents" / "PlugIns" / "FolderSyncFinder.appex" / "Contents" / "Info.plist").read_bytes()
-            )
-            self.assertEqual(appex_plist["NSExtension"]["NSExtensionPointIdentifier"], "com.apple.FinderSync")
+            with self.assertRaisesRegex(ValueError, "symlinked.*target"):
+                self.build_mock_host()
         finally:
-            shutil.rmtree(out_dir, ignore_errors=True)
-            if dev_state is not None and dev_state.is_relative_to(target_dir):
-                shutil.rmtree(dev_state, ignore_errors=True)
+            self.assertTrue(target.is_symlink())
+            self.assertEqual(set(outside.rglob("*")), {sentinel.parent, sentinel})
+            self.assertEqual(sentinel.read_text(), "keep")
+
+    def test_sidebar_renderer_rejects_unsupported_svg(self) -> None:
+        icon_dir = common.REPO_ROOT / "packaging" / "icon"
+        renderer = self.root / "render_sidebar_pdf"
+        env = {
+            **os.environ,
+            "HOME": str(self.root / "home"),
+            "FOLDERSYNC_STATE_DIR": str(self.root / "state"),
+        }
+        subprocess.run(
+            ["swiftc", str(icon_dir / "scripts" / "render_sidebar_pdf.swift"), "-o", str(renderer)],
+            env=env,
+            check=True,
+        )
+        master = (icon_dir / "FolderSync-sidebar.svg").read_text()
+        svg = self.root / "input.svg"
+        pdf = self.root / "output.pdf"
+        for unsupported, svg_text in (
+            ("transform", master.replace("<g ", '<g transform="translate(1 0)" ', 1)),
+            ("fill", master.replace('fill="none"', 'fill="red"')),
+            ("circle", master.replace("</g>", '<circle cx="9" cy="9" r="2"/></g>')),
+            ("opacity", master.replace("<path ", '<path opacity="0.5" ', 1)),
+        ):
+            with self.subTest(unsupported=unsupported):
+                svg.write_text(svg_text)
+                result = subprocess.run([str(renderer), str(svg), str(pdf)], env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(unsupported, result.stderr)
+                self.assertFalse(pdf.exists())
 
     def test_explicit_icon_inside_repository_is_rejected(self) -> None:
         for args, env_icon in ((("--icon", str(self.default)), ""), ((), str(self.default))):

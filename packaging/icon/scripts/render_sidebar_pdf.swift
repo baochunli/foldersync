@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-// Renders a monochrome single-colour SVG outline master into a pure-vector,
+// Renders a monochrome single-color SVG outline master into a pure-vector,
 // transparent-background macOS template PDF via CoreGraphics (no GUI window).
 // Usage: render_sidebar_pdf <input.svg> <output.pdf>
 
@@ -20,19 +20,26 @@ struct StrokeShape {
     let lineJoin: CGLineJoin
 }
 
-func parseLineCap(_ raw: String?) -> CGLineCap {
+func rejectSVG(_ message: String) -> Never {
+    fputs("SVG error: \(message)\n", stderr)
+    exit(1)
+}
+
+func parseLineCap(_ raw: String) -> CGLineCap {
     switch raw {
+    case "butt": return .butt
     case "round": return .round
     case "square": return .square
-    default: return .butt
+    default: rejectSVG("unsupported stroke-linecap '\(raw)'")
     }
 }
 
-func parseLineJoin(_ raw: String?) -> CGLineJoin {
+func parseLineJoin(_ raw: String) -> CGLineJoin {
     switch raw {
+    case "miter": return .miter
     case "round": return .round
     case "bevel": return .bevel
-    default: return .miter
+    default: rejectSVG("unsupported stroke-linejoin '\(raw)'")
     }
 }
 
@@ -126,10 +133,30 @@ func appendSVGArc(
     }
 }
 
+// Keep every nonseparator character so unsupported commands or punctuation
+// cannot disappear between valid numbers.
+let svgTokenPattern = try! NSRegularExpression(pattern: #"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[^ \t\r\n,]"#)
+
+func svgTokens(_ text: String) -> [String] {
+    let source = text as NSString
+    return svgTokenPattern.matches(in: text, range: NSRange(location: 0, length: source.length))
+        .map { source.substring(with: $0.range) }
+}
+
+func finiteNumber(_ text: String) -> Double? {
+    guard let number = Double(text), number.isFinite else { return nil }
+    return number
+}
+
+func svgNumbers(_ text: String) -> [Double]? {
+    let tokens = svgTokens(text)
+    let numbers = tokens.compactMap(finiteNumber)
+    return tokens.count == numbers.count ? numbers : nil
+}
+
 func parseSVGPath(_ d: String) -> CGPath {
-    let tokens = try! NSRegularExpression(pattern: "[A-Za-z]|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?")
-        .matches(in: d, range: NSRange(d.startIndex..., in: d))
-        .map { String(d[Range($0.range, in: d)!]) }
+    let tokens = svgTokens(d)
+    guard tokens.first == "M" else { rejectSVG("path data must start with an absolute M command") }
 
     let path = CGMutablePath()
     var i = 0
@@ -138,12 +165,19 @@ func parseSVGPath(_ d: String) -> CGPath {
     var start = CGPoint.zero
 
     func nextDouble() -> Double {
-        guard i < tokens.count, let v = Double(tokens[i]) else {
-            fputs("Unexpected end or number in SVG path near token \(i)\n", stderr)
-            exit(1)
+        guard i < tokens.count, let v = finiteNumber(tokens[i]) else {
+            rejectSVG("expected a finite number in path data near token \(i + 1)")
         }
         i += 1
         return v
+    }
+
+    func nextArcFlag() -> Bool {
+        guard i < tokens.count, tokens[i] == "0" || tokens[i] == "1" else {
+            rejectSVG("expected a separate 0 or 1 arc flag near path token \(i + 1)")
+        }
+        i += 1
+        return tokens[i - 1] == "1"
     }
 
     while i < tokens.count {
@@ -178,26 +212,21 @@ func parseSVGPath(_ d: String) -> CGPath {
             let rx = nextDouble()
             let ry = nextDouble()
             let rot = nextDouble()
-            let la = nextDouble() != 0
-            let sw = nextDouble() != 0
+            let la = nextArcFlag()
+            let sw = nextArcFlag()
             let p = CGPoint(x: nextDouble(), y: nextDouble())
             appendSVGArc(to: path, from: cur, rx: rx, ry: ry, xAxisRotationDeg: rot, largeArc: la, sweep: sw, to: p)
             cur = p
         default:
-            fputs("Unsupported SVG path command '\(cmd)'\n", stderr)
-            exit(1)
+            rejectSVG("unsupported path data near token \(i + 1): '\(tok)'")
         }
     }
     return path
 }
 
 func parsePolyline(_ pointsAttr: String) -> CGPath {
-    let nums = try! NSRegularExpression(pattern: "[-+]?(?:\\d+\\.?\\d*|\\.\\d+)")
-        .matches(in: pointsAttr, range: NSRange(pointsAttr.startIndex..., in: pointsAttr))
-        .compactMap { Double(pointsAttr[Range($0.range, in: pointsAttr)!]) }
-    guard nums.count >= 4, nums.count % 2 == 0 else {
-        fputs("Invalid SVG polyline points: \(pointsAttr)\n", stderr)
-        exit(1)
+    guard let nums = svgNumbers(pointsAttr), nums.count >= 4, nums.count % 2 == 0 else {
+        rejectSVG("polyline points must contain at least two finite coordinate pairs")
     }
     let path = CGMutablePath()
     path.move(to: CGPoint(x: nums[0], y: nums[1]))
@@ -209,11 +238,19 @@ func parsePolyline(_ pointsAttr: String) -> CGPath {
     return path
 }
 
+struct StrokeStyle {
+    var fillIsNone = false
+    var hasStroke = false
+    var width: CGFloat = 1
+    var cap: CGLineCap = .butt
+    var join: CGLineJoin = .miter
+}
+
 final class SVGCollector: NSObject, XMLParserDelegate {
-    var width: CGFloat = 18
-    var height: CGFloat = 18
+    var width: CGFloat = 0
+    var height: CGFloat = 0
     var shapes: [StrokeShape] = []
-    private var styleStack: [(width: CGFloat, cap: CGLineCap, join: CGLineJoin)] = [(1.0, .butt, .miter)]
+    private var elements: [(name: String, style: StrokeStyle)] = []
 
     func parser(
         _ parser: XMLParser,
@@ -222,23 +259,69 @@ final class SVGCollector: NSObject, XMLParserDelegate {
         qualifiedName qName: String?,
         attributes: [String: String]
     ) {
-        let cur = styleStack.last!
-        let lw = attributes["stroke-width"].flatMap { Double($0) }.map { CGFloat($0) } ?? cur.width
-        let cap = attributes["stroke-linecap"].map { parseLineCap($0) } ?? cur.cap
-        let join = attributes["stroke-linejoin"].map { parseLineJoin($0) } ?? cur.join
-        styleStack.append((lw, cap, join))
-
-        if elementName == "svg", let vb = attributes["viewBox"] {
-            let parts = vb.split { $0 == " " || $0 == "," }.compactMap { Double($0) }
-            if parts.count == 4 {
-                width = CGFloat(parts[2])
-                height = CGFloat(parts[3])
-            }
-        } else if elementName == "path", let d = attributes["d"] {
-            shapes.append(StrokeShape(path: parseSVGPath(d), lineWidth: lw, lineCap: cap, lineJoin: join))
-        } else if elementName == "polyline", let pts = attributes["points"] {
-            shapes.append(StrokeShape(path: parsePolyline(pts), lineWidth: lw, lineCap: cap, lineJoin: join))
+        let parent = elements.last
+        var allowed: Set<String> = ["fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"]
+        switch elementName {
+        case "svg": allowed.formUnion(["xmlns", "width", "height", "viewBox"])
+        case "g": break
+        case "path": allowed.insert("d")
+        case "polyline": allowed.insert("points")
+        default: rejectSVG("unsupported element <\(elementName)>")
         }
+        if let name = attributes.keys.sorted().first(where: { !allowed.contains($0) }) {
+            rejectSVG("unsupported attribute '\(name)' on <\(elementName)>")
+        }
+
+        if elementName == "svg" {
+            guard parent == nil, attributes["xmlns"] == "http://www.w3.org/2000/svg" else {
+                rejectSVG("expected one root <svg> with the SVG namespace")
+            }
+            guard let box = svgNumbers(attributes["viewBox"] ?? ""), box.count == 4,
+                  box[0] == 0, box[1] == 0, box[2] > 0, box[3] > 0,
+                  finiteNumber(attributes["width"] ?? "") == box[2],
+                  finiteNumber(attributes["height"] ?? "") == box[3] else {
+                rejectSVG("<svg> requires positive numeric width and height matching a zero-origin viewBox")
+            }
+            width = box[2]
+            height = box[3]
+        } else if parent?.name != "svg" && parent?.name != "g" {
+            rejectSVG("<\(elementName)> must be inside <svg> or <g>")
+        }
+
+        var style = parent?.style ?? StrokeStyle()
+        if let fill = attributes["fill"] {
+            guard fill == "none" else { rejectSVG("unsupported fill '\(fill)' on <\(elementName)>. Use fill='none'.") }
+            style.fillIsNone = true
+        }
+        if let stroke = attributes["stroke"] {
+            guard stroke == "currentColor" || stroke == "black" else {
+                rejectSVG("unsupported stroke '\(stroke)' on <\(elementName)>. Use currentColor or black.")
+            }
+            style.hasStroke = true
+        }
+        if let rawWidth = attributes["stroke-width"] {
+            guard let number = finiteNumber(rawWidth), number > 0 else {
+                rejectSVG("stroke-width must be a positive number on <\(elementName)>")
+            }
+            style.width = number
+        }
+        if let cap = attributes["stroke-linecap"] { style.cap = parseLineCap(cap) }
+        if let join = attributes["stroke-linejoin"] { style.join = parseLineJoin(join) }
+        elements.append((elementName, style))
+
+        guard elementName == "path" || elementName == "polyline" else { return }
+        guard style.fillIsNone, style.hasStroke else {
+            rejectSVG("<\(elementName)> requires fill='none' and a currentColor or black stroke, directly or inherited")
+        }
+        let path: CGPath
+        if elementName == "path" {
+            guard let data = attributes["d"] else { rejectSVG("<path> requires a d attribute") }
+            path = parseSVGPath(data)
+        } else {
+            guard let points = attributes["points"] else { rejectSVG("<polyline> requires a points attribute") }
+            path = parsePolyline(points)
+        }
+        shapes.append(StrokeShape(path: path, lineWidth: style.width, lineCap: style.cap, lineJoin: style.join))
     }
 
     func parser(
@@ -247,7 +330,19 @@ final class SVGCollector: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
-        if styleStack.count > 1 { styleStack.removeLast() }
+        elements.removeLast()
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard string.allSatisfy(\.isWhitespace) else { rejectSVG("unsupported text content") }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        rejectSVG("unsupported CDATA content")
+    }
+
+    func parser(_ parser: XMLParser, foundProcessingInstructionWithTarget target: String, data: String?) {
+        rejectSVG("unsupported processing instruction '\(target)'")
     }
 }
 
@@ -259,10 +354,10 @@ guard let svgData = try? Data(contentsOf: URL(fileURLWithPath: svgPath)) else {
 let collector = SVGCollector()
 let parser = XMLParser(data: svgData)
 parser.delegate = collector
-guard parser.parse(), !collector.shapes.isEmpty else {
-    fputs("Failed to parse shapes from \(svgPath)\n", stderr)
-    exit(1)
+guard parser.parse() else {
+    rejectSVG("invalid XML at line \(parser.lineNumber): \(parser.parserError?.localizedDescription ?? svgPath)")
 }
+guard !collector.shapes.isEmpty else { rejectSVG("no supported shapes in \(svgPath)") }
 
 var mediaBox = CGRect(x: 0, y: 0, width: collector.width, height: collector.height)
 let outURL = URL(fileURLWithPath: pdfPath) as CFURL
@@ -281,6 +376,7 @@ for shape in collector.shapes {
     ctx.setLineWidth(shape.lineWidth)
     ctx.setLineCap(shape.lineCap)
     ctx.setLineJoin(shape.lineJoin)
+    if shape.lineJoin == .miter { ctx.setMiterLimit(4) }
     ctx.addPath(shape.path)
     ctx.strokePath()
 }

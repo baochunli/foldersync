@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   FolderSync Finder Sidebar Template Glyph — Final ("Loop Folder")
-  Original 18x18 pt single-colour macOS template artwork (MIT license).
-  Rendered as a monochrome outline glyph on a transparent background so Finder
-  tints it automatically in sidebar blue (light & dark) and white when selected:
-    - Single clean folder outline calibrated to Finder Favourites optical size
-      and stroke weight.
-    - Centered circular two-way sync loop echoing the Sky Loop app icon mark.
+  Original 18x18 pt single-color macOS template artwork (MIT license).
+  Transparent outline for Finder sidebar tinting.
+  The folder outline matches Finder favorites in optical size and stroke weight.
+  The centered two-way sync loop echoes the Sky Loop app icon mark.
   Compiled to FolderSyncSidebarTemplate.pdf via packaging/icon/scripts/render_sidebar_pdf.swift.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">

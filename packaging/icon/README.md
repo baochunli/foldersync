@@ -13,7 +13,7 @@ face so the app sits naturally beside Finder’s blue folders and system icons.
 | `FolderSync.icns` | Default macOS app icon installed by the packaging script. |
 | `FolderSync-menubar.svg` | 18 pt monochrome menu bar template. Keep the NSH copy at `apps/sync-ui/assets/icons/tray.svg` in sync. |
 | `FolderSync-sidebar.svg` | 18 pt monochrome Finder sidebar outline master ("Loop Folder"). |
-| `FolderSyncSidebarTemplate.pdf` | 18 pt vector template PDF embedded in `FolderSync.app` for Finder sidebar rows (referenced by `CFBundleIcons.CFBundlePrimaryIcon.CFBundleSymbolName`). |
+| `FolderSyncSidebarTemplate.pdf` | 18 pt vector template PDF embedded in `FolderSync.app` and referenced by `CFBundleIcons.CFBundlePrimaryIcon.CFBundleSymbolName`. |
 
 ## Regenerate the ICNS
 
@@ -49,7 +49,25 @@ swiftc "$icon/scripts/render_sidebar_pdf.swift" -o "$scratch/render_sidebar_pdf"
 cp "$scratch/FolderSyncSidebarTemplate.pdf" "$icon/FolderSyncSidebarTemplate.pdf"
 ```
 
-Because the resource name ends with `Template`, AppKit marks the loaded
-`NSImage` as a monochrome template automatically so Finder tints it in sidebar
-blue (light and dark mode) and white on selected rows. The app icon
-(`AppIcon.icns`) and `--icon` override stay independent.
+Use the following SVG elements and attributes for the stroke-only master.
+
+- One `<svg>` with the SVG namespace, positive unitless `width` and `height`,
+  and a matching `viewBox` starting at `0 0`.
+- Nested `<g>` groups and `<path>` or `<polyline>` shapes. Paths start with
+  absolute `M` and support `L`, `C`, `A`, and `Z` (also `z`). Arc flags are
+  separate `0` or `1` tokens. Polylines use finite coordinate pairs.
+- Shapes inherit presentation attributes from their ancestors. They require
+  `fill="none"` and `stroke="currentColor"` or `stroke="black"`. The PDF uses
+  black strokes. Optional attributes are positive unitless `stroke-width`,
+  `stroke-linecap` (`butt`, `round`, `square`), and `stroke-linejoin` (`miter`,
+  `round`, `bevel`).
+
+The renderer rejects transforms, CSS, other fills, and unsupported elements
+or attributes before writing the PDF.
+
+Finder on macOS 27.2 resolves `CFBundleIcons.CFBundlePrimaryIcon.CFBundleSymbolName`
+for the sidebar entry of a folder watched by the Finder Sync extension. The
+headless probe used macOS 27.2.1 in light and dark appearance with the default
+accent color. Other macOS versions may ignore the key and show the app icon.
+The key affects sidebar artwork only. The app and Dock use the app icon, and
+the menu bar uses its own template. [Refresh a cached sidebar icon](../../docs/release.md#refresh-a-cached-sidebar-icon)
