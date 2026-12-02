@@ -27,7 +27,8 @@ packaging/build-app.sh --icon /path/to/FolderSync-icon.png
 
 You can also set `FOLDERSYNC_ICON` to the file path. `--icon` takes precedence.
 For PNG input the build centers the artwork on a light rounded tile and
-generates the `.icns` before signing.
+generates the `.icns` before signing. Overriding the app icon leaves the Finder
+sidebar template glyph (`FolderSyncSidebarTemplate.pdf`) unchanged.
 
 ### Bundle Layout
 
@@ -38,7 +39,8 @@ generates the `.icns` before signing.
 | `Contents/MacOS/FolderSync` | NSH 0.6.1 pure-Rust macOS executable (`CFBundleIdentifier = dev.foldersync.app`) |
 | `Contents/Helpers/rclone` | Pinned `rclone` `1.76.0` executable copied from `.tools/rclone/1.76.0/rclone` after SHA-256 verification against `packaging/qualification-manifest.toml` |
 | `Contents/Resources/rclone-manifest.json` | Sealed metadata recording rclone version, platform, fixed relative path (`Contents/Helpers/rclone`), upstream archive SHA-256, upstream executable SHA-256, and post-signing helper SHA-256 |
-| `Contents/Resources/AppIcon.icns` | App icon referenced by `CFBundleIconFile` |
+| `Contents/Resources/AppIcon.icns` | App icon referenced by `CFBundleIconFile` (Dock and Applications icon) |
+| `Contents/Resources/FolderSyncSidebarTemplate.pdf` | 18 pt monochrome sidebar template referenced by `CFBundleIcons.CFBundlePrimaryIcon.CFBundleSymbolName` |
 | `Contents/PlugIns/FolderSyncFinder.appex` | Sandboxed macOS Finder Sync extension (`CFBundleIdentifier = dev.foldersync.app.finder-extension`, `FolderSyncHostBundleIdentifier = dev.foldersync.app`) |
 | `Contents/Resources/Notices/` | `NOTICE.txt`, `FOLDERSYNC-LICENSE.txt` (MIT), verbatim `NSH-LICENSE-APACHE-2.0.txt` (NSH `v0.6.1`), verbatim `RCLONE-LICENSE-MIT.txt` (rclone `v1.76.0`), and `PAPER-MONO-OFL.txt` (SIL OFL 1.1). Exact upstream URLs and SHA-256 digests are recorded in [`packaging/notices/SOURCES.md`](../packaging/notices/SOURCES.md). |
 
@@ -48,6 +50,28 @@ staged copy before signing. Signing changes the helper's bytes. The build record
 pin), and `bundled_sha256` (the signed helper) before sealing the outer app.
 Startup qualification verifies the seal and uses `bundled_sha256` for the
 packaged helper. [Engine profile](engine-profile.md)
+
+### Finder sidebar icon
+
+Finder on macOS 27.2 resolves `CFBundleIcons.CFBundlePrimaryIcon.CFBundleSymbolName`
+for the sidebar entry of a folder watched by the Finder Sync extension. The
+headless probe used macOS 27.2.1 in light and dark appearance with the default
+accent color. Other macOS versions may ignore the key and show the app icon.
+The key affects sidebar artwork only. The app and Dock use the app icon, and
+the menu bar uses its own template.
+
+#### Refresh a cached sidebar icon
+
+If Finder still shows the old icon after installation, follow these steps in order.
+
+1. Turn FolderSync's Finder extension off and back on. In **System Settings →
+   General → Login Items & Extensions**, scroll to **Extensions**. Recent macOS
+   versions list it under **File Providers** as **FolderSync**, not under
+   **Finder**. On macOS 14, look under **Privacy & Security → Extensions**.
+   See [Getting started](getting-started.md) step 7.
+2. Press **Option–Command–Esc**, select **Finder**, and click **Relaunch**.
+3. Remove the synced folder from **Favorites** and drag it back into that section.
+4. Log out of macOS and log back in.
 
 ## Ad Hoc vs. Developer ID Signing
 

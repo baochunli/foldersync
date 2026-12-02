@@ -7,6 +7,7 @@ set -euo pipefail
 #   (b) the Finder Sync extension at Contents/PlugIns/FolderSyncFinder.appex
 #   (c) verbatim third-party license/NOTICE files at Contents/Resources/Notices/
 #   (d) the application icon at Contents/Resources/AppIcon.icns
+#   (e) the Finder sidebar template glyph at Contents/Resources/FolderSyncSidebarTemplate.pdf
 # Then sign strictly inner -> outer (default ad hoc "-"; --sign <identity> for Developer ID)
 # and verify with `codesign --verify --deep --strict`.
 #
@@ -172,6 +173,20 @@ print(icon)
 PY
 )"
 
+SIDEBAR_ICON_SOURCE="$(python3 - "$REPO_ROOT" <<'PY'
+import sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+packaging = repo / "packaging"
+icon_dir = packaging / "icon"
+sidebar_icon = icon_dir / "FolderSyncSidebarTemplate.pdf"
+if any(path.is_symlink() for path in (packaging, icon_dir, sidebar_icon)) or not sidebar_icon.is_file():
+    sys.exit("Error: bundled sidebar template must be a regular file at packaging/icon/FolderSyncSidebarTemplate.pdf with no symlinked components.")
+print(sidebar_icon)
+PY
+)"
+
 if [[ ! -x "$NSH_BIN" ]]; then
   echo "Error: pinned NSH binary not found or not executable at $NSH_BIN" >&2
   echo "Install NSH 0.6.1 via: curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.6.1 sh" >&2
@@ -315,6 +330,30 @@ done
 echo "==> Embedding application icon at Contents/Resources/AppIcon.icns"
 cp "$BUNDLE_ICON" "${STAGED_APP}/Contents/Resources/AppIcon.icns"
 plutil -replace CFBundleIconFile -string AppIcon "$APP_PLIST"
+
+echo "==> Embedding Finder sidebar template glyph at Contents/Resources/FolderSyncSidebarTemplate.pdf"
+cp "$SIDEBAR_ICON_SOURCE" "${STAGED_APP}/Contents/Resources/FolderSyncSidebarTemplate.pdf"
+python3 - "$APP_PLIST" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+with plist_path.open("rb") as f:
+    data = plistlib.load(f)
+icons = data.setdefault("CFBundleIcons", {})
+if not isinstance(icons, dict):
+    icons = {}
+    data["CFBundleIcons"] = icons
+primary = icons.setdefault("CFBundlePrimaryIcon", {})
+if not isinstance(primary, dict):
+    primary = {}
+    icons["CFBundlePrimaryIcon"] = primary
+primary["CFBundleSymbolName"] = "FolderSyncSidebarTemplate"
+with plist_path.open("wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+PY
+plutil -lint "$APP_PLIST" >/dev/null
 
 SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 SIGN_MODE="adhoc"
