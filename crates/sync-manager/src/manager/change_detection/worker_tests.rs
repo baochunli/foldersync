@@ -1115,16 +1115,16 @@ fn review2_pending_change_counts_down_to_the_retry_deadline() {
     assert_eq!(watch.pending_at, Some(retry));
 }
 
-fn manual_action_during_poll(
-    action: impl FnOnce(&SyncManager, MappingId) -> Result<CommandAcceptance, ManagerError>,
-) -> Option<CommandOutcome> {
+fn manual_action_during_poll<T>(
+    action: impl FnOnce(&SyncManager, MappingId) -> Result<T, ManagerError>,
+) -> Option<T> {
     let mut fx = Fixture::new()?;
     let (feed, requests) = server(&[]);
     fx.open(feed);
     let manager = fx.manager();
     let inner = &manager.inner;
     let account = &fx.account;
-    let accepted = thread::scope(|scope| {
+    let result = thread::scope(|scope| {
         let (ready, poll_ready) = mpsc::sync_channel(1);
         let poll = scope.spawn(move || {
             let control = ProcessControl::default();
@@ -1144,34 +1144,50 @@ fn manual_action_during_poll(
         });
         poll_ready.recv_timeout(Duration::from_secs(2)).unwrap();
         let result = action(manager, fx.mapping.clone());
-        assert!(
-            poll.join().unwrap(),
-            "manual action should cancel the live poll"
-        );
-        result.unwrap()
+        let canceled = poll.join().unwrap();
+        let result = result.unwrap();
+        assert!(canceled, "manual action should cancel the live poll");
+        result
     });
     fx.idle();
     assert!(requests.join().unwrap().is_empty());
-    Some(accepted.outcome)
+    Some(result)
 }
 
 #[test]
 fn review2_sync_now_cancels_a_live_poll_before_endpoint_preflight() {
-    let Some(outcome) = manual_action_during_poll(|manager, mapping| manager.run_now(mapping))
+    let Some(accepted) = manual_action_during_poll(|manager, mapping| manager.run_now(mapping))
     else {
         return;
     };
-    assert!(matches!(outcome, CommandOutcome::RunQueued { .. }));
+    assert!(matches!(accepted.outcome, CommandOutcome::RunQueued { .. }));
 }
 
 #[test]
 fn review2_sync_all_cancels_a_live_poll_before_endpoint_preflight() {
-    let Some(outcome) = manual_action_during_poll(|manager, _| manager.sync_ready_mappings())
+    let Some(accepted) = manual_action_during_poll(|manager, _| manager.sync_ready_mappings())
     else {
         return;
     };
     assert!(
-        matches!(outcome, CommandOutcome::ReadyMappingsQueued { mapping_ids } if mapping_ids.len() == 1)
+        matches!(accepted.outcome, CommandOutcome::ReadyMappingsQueued { mapping_ids } if mapping_ids.len() == 1)
+    );
+}
+
+#[test]
+fn drive_exclusion_preview_cancels_a_live_poll_before_checking_the_account() {
+    let Some(preview) = manual_action_during_poll(|manager, mapping| {
+        manager.propose_filter_change(&mapping, ["build/**".to_owned()].into())
+    }) else {
+        return;
+    };
+    assert_eq!(preview.preflight().layout_error, None);
+    assert!(preview.preflight().remote_inventory.is_ok());
+    assert!(
+        preview
+            .added_exclusions()
+            .iter()
+            .any(|pattern| pattern == "build/**")
     );
 }
 
@@ -1292,12 +1308,15 @@ fn assert_successful_queue(fx: &Fixture, ids: &[MappingId]) {
 
 #[test]
 fn review2_remove_mapping_cancels_a_live_poll() {
-    let Some(outcome) =
+    let Some(accepted) =
         manual_action_during_poll(|manager, mapping| manager.remove_mapping(mapping))
     else {
         return;
     };
-    assert!(matches!(outcome, CommandOutcome::MappingRemoved { .. }));
+    assert!(matches!(
+        accepted.outcome,
+        CommandOutcome::MappingRemoved { .. }
+    ));
 }
 
 #[test]

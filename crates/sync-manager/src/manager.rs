@@ -2359,6 +2359,9 @@ impl SyncManager {
             previous_filters: old.is_subset(&new).then(|| old.clone()),
             ..WizardInventoryCache::default()
         };
+        check_preview_cancellation(cancellation)?;
+        let _priority = matches!(cmd.remote_endpoint, RemoteEndpoint::DriveRemote { .. })
+            .then(|| ManualSyncPriority::acquire(&self.inner));
         let preflight = self.preflight_mapping_preview_cached(
             &cmd,
             Some(mapping_id),
@@ -7151,6 +7154,14 @@ fn open_work_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+fn flush_directory(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?
+        .sync_all()
+}
+
 fn valid_bisync_listing(path: &Path) -> bool {
     let Ok(file) = open_work_file(path) else {
         return false;
@@ -7239,13 +7250,11 @@ fn valid_bisync_name(name: &str) -> bool {
     true
 }
 
-fn usable_bisync_workdir(state_dir: &Path, workdir: &Path, allow_old: bool) -> bool {
-    if reject_symlinks_under_root("bisync workdir", state_dir, workdir).is_err() {
-        return false;
-    }
+fn bisync_listing_paths(state_dir: &Path, workdir: &Path) -> Option<[PathBuf; 2]> {
+    reject_symlinks_under_root("bisync workdir", state_dir, workdir).ok()?;
     let (files, has_lock) = inspect_workdir_readonly(workdir);
     if has_lock {
-        return false;
+        return None;
     }
     let bases: BTreeSet<_> = files
         .iter()
@@ -7256,10 +7265,14 @@ fn usable_bisync_workdir(state_dir: &Path, workdir: &Path, allow_old: bool) -> b
                 .filter(|base| base.is_empty() || base.ends_with('.'))
         })
         .collect();
-    let Some(base) = bases.first().filter(|_| bases.len() == 1) else {
+    let base = bases.first().filter(|_| bases.len() == 1)?;
+    Some(["path1.lst", "path2.lst"].map(|name| workdir.join(format!("{base}{name}"))))
+}
+
+fn usable_bisync_workdir(state_dir: &Path, workdir: &Path, allow_old: bool) -> bool {
+    let Some(listings) = bisync_listing_paths(state_dir, workdir) else {
         return false;
     };
-    let listings = ["path1.lst", "path2.lst"].map(|name| workdir.join(format!("{base}{name}")));
     let missing = listings.iter().any(|path| {
         fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
     });
@@ -7275,6 +7288,41 @@ fn usable_bisync_workdir(state_dir: &Path, workdir: &Path, allow_old: bool) -> b
     } else {
         listings.iter().all(|path| valid_bisync_listing(path))
     }
+}
+
+/// rclone 1.76.0 saves its first .lst-old pair after transfers. A Stop can
+/// retire the current pair earlier. Seed the missing backup from the same
+/// generation before spawning, so --recover can validate an intact pair.
+fn seed_bisync_listing_backup(state_dir: &Path, workdir: &Path) -> io::Result<()> {
+    let Some(listings) = bisync_listing_paths(state_dir, workdir) else {
+        return Ok(());
+    };
+    let backups = listings
+        .each_ref()
+        .map(|path| path.with_extension("lst-old"));
+    if !backups.iter().all(|path| {
+        fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    }) || !listings.iter().all(|path| valid_bisync_listing(path))
+    {
+        return Ok(());
+    }
+    let stage = |path: &Path| -> io::Result<tempfile::NamedTempFile> {
+        let mut source = open_work_file(path)?;
+        let mut copy = tempfile::NamedTempFile::new_in(workdir)?;
+        io::copy(&mut source, &mut copy)?;
+        copy.as_file().sync_all()?;
+        Ok(copy)
+    };
+    let [path1, path2] = &listings;
+    let [backup1, backup2] = &backups;
+    let copy1 = stage(path1)?;
+    let copy2 = stage(path2)?;
+    copy1.persist_noclobber(backup1).map_err(|err| err.error)?;
+    if let Err(err) = copy2.persist_noclobber(backup2) {
+        fs::remove_file(backup1)?;
+        return Err(err.error);
+    }
+    flush_directory(workdir)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10962,13 +11010,6 @@ fn preserve_resume_partial(
         Err(err) => return Err(err),
     }
 
-    let flush_directory = |directory: &Path| {
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(directory)?
-            .sync_all()
-    };
     // Publish and durably link the recovery name before removing the source.
     // An interruption before unlink can leave two copies, both safe to inspect.
     let recovery_parent = recovery_root.parent().unwrap_or(recovery_root);
@@ -11238,6 +11279,20 @@ fn execute_prepared_job(
             return;
         }
     };
+    if prepared.plan.mode == RunMode::Normal
+        && let Err(err) = seed_bisync_listing_backup(&inner.state_dir, &prepared.run.workdir_path)
+    {
+        finish_with_launch_error(
+            inner,
+            prepared.run,
+            ManagerError::Io {
+                cause: format!("Could not save the sync listings before starting rclone: {err}"),
+                next_step: "Check available storage and permissions in the state directory."
+                    .to_string(),
+            },
+        );
+        return;
+    }
 
     // Validate filesystem inputs outside the mutex. Recheck the active run
     // and cancellation under the lock immediately before spawn and PID commit.

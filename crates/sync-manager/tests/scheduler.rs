@@ -679,6 +679,11 @@ fn normal_continuation_accepts_old_listings_and_preserves_an_unowned_lock() {
         let fx = Fixture::new();
         fx.add("notes");
         fx.initialize("notes");
+        let dir = &fx.launcher.launched_plans()[0].workdir;
+        let listing = |side: &str, suffix: &str| dir.join(format!("fixture.{side}.lst{suffix}"));
+        for side in ["path1", "path2"] {
+            assert!(!listing(side, "-old").exists());
+        }
         let (running, running_rx) = mpsc::channel();
         fx.launcher.push_script(FakeLaunchScript {
             wait_for_stop: true,
@@ -687,17 +692,12 @@ fn normal_continuation_accepts_old_listings_and_preserves_an_unowned_lock() {
         });
         fx.manager.run_now("notes").unwrap();
         running_rx.recv_timeout(DEADLINE).unwrap();
-        let dir = &fx.launcher.launched_plans()[1].workdir;
         let session = dir.join("fixture");
         let lock = session.with_extension("lck");
         for side in ["path1", "path2"] {
-            fs::copy(
-                dir.join(format!("fixture.{side}.lst")),
-                dir.join(format!("fixture.{side}.lst-old")),
-            )
-            .unwrap();
+            // rclone can retire both listings before writing its first backup.
+            fs::rename(listing(side, ""), listing(side, "-err")).unwrap();
         }
-        fs::remove_file(dir.join("fixture.path1.lst")).unwrap();
         if unowned_lock {
             fs::write(
                 &lock,
@@ -708,6 +708,12 @@ fn normal_continuation_accepts_old_listings_and_preserves_an_unowned_lock() {
 
         fx.manager.force_stop("notes").unwrap();
         let stopped = fx.idle();
+        for side in ["path1", "path2"] {
+            assert_eq!(
+                fs::read(listing(side, "-old")).expect("baseline was backed up before launch"),
+                fs::read(listing(side, "-err")).unwrap(),
+            );
+        }
         assert_eq!(
             stopped.mappings[0].last_run_outcome,
             Some(RunOutcome::Stopped)
