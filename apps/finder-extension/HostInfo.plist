@@ -24,6 +24,14 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>CFBundleIcons</key>
+    <dict>
+        <key>CFBundlePrimaryIcon</key>
+        <dict>
+            <key>CFBundleSymbolName</key>
+            <string>FolderSyncSidebarTemplate</string>
+        </dict>
+    </dict>
     <key>FolderSyncDarwinSnapshotNotification</key>
     <string>dev.foldersync.finder.snapshot-updated</string>
     <key>FolderSyncDarwinActionNotification</key>
