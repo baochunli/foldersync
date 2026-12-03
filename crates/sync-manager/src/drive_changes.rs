@@ -322,21 +322,29 @@ pub(crate) mod tests {
     pub(crate) fn server(
         responses: &[(u16, &str)],
     ) -> (DriveFeed, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
         let responses: Vec<_> = responses
             .iter()
             .map(|(status, body)| (*status, body.to_string()))
             .collect();
+        fake_server(responses, || false)
+    }
+
+    pub(crate) fn fake_server(
+        responses: impl IntoIterator<Item = (u16, String), IntoIter: Send + 'static>,
+        stopped: impl Fn() -> bool + Send + 'static,
+    ) -> (DriveFeed, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let responses = responses.into_iter();
         let worker = std::thread::spawn(move || {
             responses
-                .into_iter()
-                .map(|(status, body)| {
+                .map_while(|(status, body)| {
                     let deadline = Instant::now() + Duration::from_secs(8);
                     let mut stream = loop {
                         match listener.accept() {
                             Ok((stream, _)) => break stream,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && stopped() => return None,
                             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                                 std::thread::sleep(Duration::from_millis(2));
                             }
@@ -356,7 +364,7 @@ pub(crate) mod tests {
                         request.push_str(&line);
                     }
                     write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                    request
+                    Some(request)
                 })
                 .collect()
         });

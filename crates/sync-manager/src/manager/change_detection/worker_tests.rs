@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    FixedClock,
-    drive_changes::tests::server,
+    FakeBisyncLauncher, FakeLaunchScript, FixedClock,
+    drive_changes::tests::{fake_server, server},
     platform::{DiskSpaceInfo, FakeProcessInspector},
     secrets::{InMemorySecretStore, SecretStore, SecretString, scoped_credential_key},
     store::RunHistoryEntry,
@@ -24,7 +24,7 @@ const CLEAN: &str = r#"{"newStartPageToken":"frontier","changes":[]}"#;
 const CHANGED: &str =
     r#"{"newStartPageToken":"changed","changes":[{"fileId":"moved","removed":true}]}"#;
 const LATER: &str = "2099-01-01T00:00:00Z";
-const FIXTURE_DRIVE_FOLDERS: usize = 14;
+const FIXTURE_DRIVE_FOLDERS: usize = 15;
 
 struct ParkedWatcher(mpsc::Receiver<()>);
 
@@ -39,26 +39,36 @@ impl LocalChangeWatcher for ParkedWatcher {
 
 struct TestVolume {
     volume: MountedVolume,
+    external: Option<MountedVolume>,
     present: AtomicBool,
     probes: AtomicUsize,
 }
 
 impl VolumeProbe for TestVolume {
-    fn probe(&self, _: &Path) -> io::Result<MountedVolume> {
+    fn probe(&self, path: &Path) -> io::Result<MountedVolume> {
         if std::thread::current().name() == Some("foldersync-worker") {
             self.probes.fetch_add(1, Ordering::SeqCst);
         }
         self.present
             .load(Ordering::SeqCst)
-            .then(|| self.volume.clone())
+            .then(|| {
+                self.external
+                    .as_ref()
+                    .filter(|v| path.starts_with(&v.mount_path))
+                    .unwrap_or(&self.volume)
+                    .clone()
+            })
             .ok_or(io::ErrorKind::NotFound.into())
     }
 
-    fn find(&self, _: &LocalBinding) -> io::Result<Option<MountedVolume>> {
-        Ok(self
-            .present
-            .load(Ordering::SeqCst)
-            .then(|| self.volume.clone()))
+    fn find(&self, binding: &LocalBinding) -> io::Result<Option<MountedVolume>> {
+        Ok(self.present.load(Ordering::SeqCst).then(|| {
+            self.external
+                .as_ref()
+                .filter(|v| v.identity == binding.volume)
+                .unwrap_or(&self.volume)
+                .clone()
+        }))
     }
 }
 
@@ -81,7 +91,7 @@ impl TestJournal {
 }
 
 impl LocalJournal for Arc<TestJournal> {
-    fn checkpoint(&self, _: &Path, _: &MountedVolume) -> Option<LocalCheckpoint> {
+    fn checkpoint(&self, _: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint> {
         self.checkpoints.fetch_add(1, Ordering::SeqCst);
         let pending = self.gate.lock().unwrap().take();
         if let Some((started, proceed)) = pending {
@@ -89,10 +99,12 @@ impl LocalJournal for Arc<TestJournal> {
             proceed.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         self.available.load(Ordering::SeqCst).then(|| {
-            LocalCheckpoint::fixture(
+            let mut point = LocalCheckpoint::fixture(
                 Uuid::from_u128(self.tree.load(Ordering::SeqCst).into()),
                 self.revision.load(Ordering::SeqCst),
-            )
+            );
+            point.journal_id.clone_from(&volume.identity.stable_id);
+            point
         })
     }
 }
@@ -404,6 +416,7 @@ impl Fixture {
                         free_bytes: 10_000_000_000,
                     },
                 },
+                external: None,
                 present: AtomicBool::new(true),
                 probes: AtomicUsize::new(0),
             }),
@@ -461,7 +474,17 @@ impl Fixture {
             mapping.collection.display_path = format!("Data/Research{i}");
             mapping.collection.folder_id = format!("research-id{i}");
             mapping.local_binding.relative_dir = format!("local-{i}").into();
-            mapping.local_recovery_root = self.root.join(format!("recovery-{i}"));
+            if let Some(volume) = &self.volume.external {
+                mapping.local_binding.volume.clone_from(&volume.identity);
+                mapping
+                    .local_binding
+                    .mount_path
+                    .clone_from(&volume.mount_path);
+            }
+            mapping.local_recovery_root = mapping
+                .local_binding
+                .mount_path
+                .join(format!("recovery-{i}"));
             mapping.remote_endpoint_value = format!("household:Data/Research{i}");
             mapping.cloud_recovery_path = format!("household:Recovery/research-id{i}");
             generation.id = GenerationId::new(format!("fixture-generation-{i}"));
@@ -501,13 +524,18 @@ impl Fixture {
     }
 
     fn open(&mut self, drive_feed: DriveFeed) {
-        let mut cfg = ManagerConfig::with_state_dir(&self.state);
-        cfg.clock = self.clock.clone();
-        cfg.process_inspector = Arc::new(FakeProcessInspector::default());
-        cfg.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
+        let launcher = Arc::new(RealBisyncLauncher::with_process_runner(
             Some(self.binary.clone()),
             self.runner.clone(),
         ));
+        self.open_with_launcher(drive_feed, launcher);
+    }
+
+    fn open_with_launcher(&mut self, drive_feed: DriveFeed, launcher: Arc<dyn BisyncLauncher>) {
+        let mut cfg = ManagerConfig::with_state_dir(&self.state);
+        cfg.clock = self.clock.clone();
+        cfg.process_inspector = Arc::new(FakeProcessInspector::default());
+        cfg.launcher = launcher;
         let mut accounts = AccountServiceConfig::with_state_dir(&self.state);
         accounts.secret_store = self.secrets.clone();
         accounts.process_runner = self.runner.clone();
@@ -580,6 +608,17 @@ impl Fixture {
             )
             .unwrap()
         })
+    }
+
+    fn back_off_live_poll(&self) {
+        // Model a prior poll failure so tests of inline observations exercise
+        // fallback rather than waiting on a due background poll.
+        let mut guard = self.manager().inner.state.lock().unwrap();
+        let account = guard.store.get_account(&self.account).unwrap().unwrap();
+        let mut watch = DriveWatch::new(account);
+        watch.failures = 3;
+        watch.finish(self.clock.now_utc(), &Err(FeedError::Unavailable));
+        guard.drive_watches.insert(self.account.clone(), watch);
     }
 
     fn sample_local(&self) {
@@ -1089,6 +1128,7 @@ fn review2_stale_watch_falls_back_to_an_observation_before_skipping() {
     fx.automatic();
     assert_eq!(fx.runs(), 1);
     fx.advance(TimeDelta::seconds(30)); // Pass the bounded renewal window.
+    fx.back_off_live_poll();
     fx.automatic();
     assert_eq!(
         fx.runs(),
@@ -1226,7 +1266,7 @@ fn sync_t37_sync_all_queues_nine_before_drive_checks() {
 #[test]
 fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
     let Some(mut fx) = Fixture::new() else { return };
-    let mut ids = fx.add_mappings(FIXTURE_DRIVE_FOLDERS);
+    let mut ids = fx.add_mappings(14);
     ids.sort();
     let (feed, requests) = server(&[
         (200, ROOT),
@@ -1315,6 +1355,223 @@ fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
         assert_eq!(slots[&mapping], due.timestamp().rem_euclid(3600));
     }
     assert!(requests.join().unwrap().is_empty());
+}
+
+#[test]
+fn busy_drive_account_reaches_hourly_cadence_after_restart() {
+    let Some(mut fx) = Fixture::new() else { return };
+    const SIMULATION_SECS: i64 = 36 * 60;
+    Arc::get_mut(&mut fx.volume).unwrap().external = Some(MountedVolume {
+        identity: VolumeIdentity::new(VolumeKind::External, "fixture-usb-apfs"),
+        mount_path: fx.root.join("external"),
+        display_name: "Fixture external disk".into(),
+        ..fx.volume.volume.clone()
+    });
+    let ids = fx.add_mappings(FIXTURE_DRIVE_FOLDERS);
+    let start = fx.clock.now_utc();
+    {
+        let store = SqliteStateStore::open(&fx.state.join("state.sqlite")).unwrap();
+        for id in &ids {
+            let mut mapping = store.get_mapping(id).unwrap().unwrap();
+            store
+                .update_mapping_schedule_interval(id, 300, &mapping.updated_at)
+                .unwrap();
+            mapping.last_run_completed_at = Some((start - TimeDelta::minutes(5)).to_rfc3339());
+            mapping.last_run_outcome = Some(RunOutcome::Success);
+            store.update_mapping_runtime(&mapping).unwrap();
+        }
+    }
+    let (stop, stopped) = mpsc::channel::<()>();
+    let reply = r#"{"id":"test-root","mimeType":"application/vnd.google-apps.folder","trashed":false,"startPageToken":"frontier","newStartPageToken":"frontier","changes":[]}"#;
+    let (feed, requests) = fake_server(
+        std::iter::repeat_with(move || (200, reply.into())),
+        move || matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+    );
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    let (started, running) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let proceed = Mutex::new(proceed);
+    let script = FakeLaunchScript {
+        // Normal success without an unchanged-check workdir proof. The
+        // scheduler must converge even when full runs cannot be skipped.
+        on_wait: Some(Arc::new(move || {
+            let _ = started.send(());
+            let _ = proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        })),
+        ..Default::default()
+    };
+    for _ in 0..=SIMULATION_SECS / 12 {
+        launcher.push_script(script.clone());
+    }
+    fx.open_with_launcher(feed, launcher);
+    let inner = &fx.manager().inner;
+    {
+        let guard = inner.state.lock().unwrap();
+        assert!(
+            guard
+                .schedules
+                .values()
+                .all(|s| s.last_finished == start - TimeDelta::minutes(5))
+        );
+        assert!(guard.drive_watches.is_empty());
+        assert!(guard.skip_baselines.is_empty());
+    }
+
+    let durations = [12, 14, 18, 20, 22, 23, 24, 25, 26, 26, 27, 27, 28, 28, 28];
+    let mut job = 0;
+    let mut finish_at = None;
+    let mut poll_times = Vec::new();
+    let mut fallback_at_ten_minutes = Vec::new();
+    for second in 0..=SIMULATION_SECS {
+        fx.clock.set(start + TimeDelta::seconds(second));
+        if finish_at == Some(second) {
+            release.send(()).unwrap();
+            finish_at = None;
+        }
+        if finish_at.is_none() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let busy = {
+                    let guard = inner.state.lock().unwrap();
+                    guard.worker_busy || !guard.job_queue.is_empty()
+                };
+                if !busy {
+                    break;
+                }
+                if running.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    finish_at = Some(second + durations[job % durations.len()]);
+                    job += 1;
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker stalled at second {second}"
+                );
+            }
+        }
+
+        // Keep the production order: local samples, mapping admission, then
+        // account poll selection. The real worker holds its account lock
+        // through each blocked fake bisync and until the run is committed.
+        fx.sample_local();
+        fx.tick();
+        if fx.poll_live() {
+            poll_times.push(second);
+        }
+        if second == 600 {
+            let guard = inner.state.lock().unwrap();
+            let slots = hourly_slots(&guard.store.list_mappings().unwrap());
+            for row in build_snapshot(&guard, fx.clock.as_ref()).unwrap().mappings {
+                if let Some(reason) = row.change_watch_unavailable_reason {
+                    fallback_at_ten_minutes.push((row.id, reason));
+                } else if row
+                    .next_poll_at
+                    .is_none_or(|due| due.timestamp().rem_euclid(3600) != slots[&row.id])
+                {
+                    fallback_at_ten_minutes
+                        .push((row.id, format!("{:?}, no hourly slot", row.execution)));
+                }
+            }
+        }
+    }
+    // A red run may still be in bisync. Release it before joining the worker.
+    drop(release);
+    fx.idle();
+    let histories: Vec<_> = ids
+        .iter()
+        .map(|id| (id, fx.manager().list_recent_run_history(id, 30).unwrap()))
+        .collect();
+    fx.close();
+    drop(stop);
+    let request_count = requests.join().unwrap().len();
+    let mut repeats = Vec::new();
+    for (id, history) in histories {
+        let mut chronological = history.iter().rev();
+        let Some(RunHistoryEntry::Engine(first)) = chronological.next() else {
+            panic!("{id} did not run a full sync: {history:?}");
+        };
+        assert_eq!(first.mode, "normal");
+        assert_eq!(first.outcome_kind.as_deref(), Some("success"));
+        let finished: DateTime<Utc> = first.finished_at.as_ref().unwrap().parse().unwrap();
+        assert!(start + TimeDelta::seconds(SIMULATION_SECS) >= finished + TimeDelta::minutes(30));
+        for entry in chronological {
+            let at: DateTime<Utc> = match entry {
+                RunHistoryEntry::Engine(run) => &run.started_at,
+                RunHistoryEntry::Skipped(check) => &check.checked_at,
+            }
+            .parse()
+            .unwrap();
+            if at < finished + TimeDelta::minutes(30) {
+                repeats.push((id, at - finished));
+            }
+        }
+    }
+    let repeated_mappings = repeats
+        .iter()
+        .map(|(id, _)| *id)
+        .collect::<BTreeSet<_>>()
+        .len();
+    assert!(
+        fallback_at_ten_minutes.is_empty() && repeats.is_empty() && !poll_times.is_empty(),
+        "missing hourly slots at 10min: {fallback_at_ten_minutes:?}; {} early rechecks across {repeated_mappings} mappings; {job} bisyncs; Drive watch turns at {poll_times:?}, {request_count} total requests",
+        repeats.len()
+    );
+}
+
+#[test]
+fn sync_delayed_drive_poll_preserves_cadence_until_it_fails() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[(200, ROOT), (200, CLEAN), (429, "")]);
+    fx.open(feed);
+    fx.seed_live();
+    fx.manager()
+        .set_schedule_interval(fx.mapping.clone(), 60)
+        .unwrap();
+    assert!(fx.poll_live());
+    fx.automatic();
+    fx.manager()
+        .set_schedule_interval(fx.mapping.clone(), 300)
+        .unwrap();
+
+    let (started, release) = fx.journal.hold_next();
+    fx.manager().run_now(fx.mapping.clone()).unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    fx.advance(TimeDelta::seconds(29)); // The last poll turns 90 seconds old.
+    fx.tick();
+    fx.advance(TimeDelta::minutes(3));
+    fx.tick();
+    let row = || {
+        build_snapshot(&fx.manager().inner.state.lock().unwrap(), fx.clock.as_ref())
+            .unwrap()
+            .mappings
+            .remove(0)
+    };
+    let strict_proof = {
+        let guard = fx.manager().inner.state.lock().unwrap();
+        guard.drive_watches[&fx.account]
+            .fresh(&guard.store, fx.clock.now_utc())
+            .unwrap()
+    };
+    let poll_while_running = fx.poll_live();
+    release.send(()).unwrap();
+    fx.idle();
+    assert!(!poll_while_running);
+    assert!(!strict_proof);
+    assert_eq!(row().change_watch_unavailable_reason, None);
+    assert!(fx.poll_live());
+    let fallback = row();
+    assert_eq!(
+        fallback.change_watch_unavailable_reason.as_deref(),
+        Some("Google Drive is limiting change checks.")
+    );
+    assert_eq!(
+        fallback.next_poll_at,
+        Some(fx.clock.now_utc() + TimeDelta::minutes(5))
+    );
+    assert_eq!(requests.join().unwrap().len(), 3);
 }
 
 #[test]
@@ -1441,7 +1698,15 @@ fn live_poll_reuses_proof_backs_off_and_checks_once_on_wake() {
         .accounts
         .locked_drive(&fx.account, &control)
         .unwrap();
-    assert!(!fx.poll_live());
+    assert!(fx.poll_live());
+    let snapshot =
+        build_snapshot(&fx.manager().inner.state.lock().unwrap(), fx.clock.as_ref()).unwrap();
+    assert_eq!(
+        snapshot.mappings[0]
+            .change_watch_unavailable_reason
+            .as_deref(),
+        Some("Another Google Drive operation is using the account.")
+    );
     drop(owned);
     assert!(fx.poll_live());
     fx.advance(TimeDelta::seconds(89));
@@ -1827,6 +2092,7 @@ fn full_baseline_clean_skip_dirty_sides_and_full_deadline_use_the_normal_worker(
         (200, CLEAN), // Deadline full.
     ]);
     fx.open(feed);
+    fx.back_off_live_poll();
     let events = fx.manager().subscribe_events(128);
     fx.automatic();
     assert_eq!(
@@ -1895,6 +2161,7 @@ fn in_flight_checks_yield_to_run_now_pause_volume_loss_and_restart() {
         (200, CLEAN), // Full after volume returns.
     ]);
     fx.open(feed);
+    fx.back_off_live_poll();
     fx.automatic();
     assert_eq!(fx.runs(), 1);
     let start_check = |fx: &Fixture| {
@@ -1991,6 +2258,7 @@ fn removing_mapping_cancels_in_flight_unchanged_check_without_errors() {
     };
     let (feed, requests) = server(&[(200, ROOT), (200, START)]);
     fx.open(feed);
+    fx.back_off_live_poll();
     fx.automatic();
     assert_eq!(fx.runs(), 1);
     assert_eq!(requests.join().unwrap().len(), 2);
@@ -2183,6 +2451,7 @@ fn workdir_damage_engine_change_and_open_recovery_prevent_skips() {
         (200, CLEAN),
     ]);
     fx.open(feed);
+    fx.back_off_live_poll();
     fx.automatic();
     assert_eq!(fx.runs(), 1);
     {

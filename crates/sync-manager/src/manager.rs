@@ -6564,6 +6564,7 @@ fn schedule_tick(
     changed: &BTreeSet<PathBuf>,
 ) -> Result<BTreeSet<PathBuf>, ManagerError> {
     let now = inner.clock.now_utc();
+    change_detection::note_sync_delayed_poll(guard, now)?;
     let mut roots = BTreeSet::new();
     let mut queued = false;
     let mut watch_changed = false;
@@ -6640,9 +6641,18 @@ fn schedule_tick(
                 .pending
                 .as_ref()
                 .filter(|_| live_supported && schedule.retry_deadline().is_none());
-            // Give the account poll one bounded turn before an ordinary fallback.
-            // An overdue full safety check still enters the queue immediately.
-            let fallback_due = !account_poll_first && debounce.is_none() && now >= check_at;
+            let interval_due = debounce.is_none() && now >= check_at;
+            // Stop refilling the queue while an account check is due so the
+            // poll can run as soon as the current work drains. A folder can
+            // still do its first full sync to establish local watch coverage.
+            let fallback_waits_for_poll = interval_due
+                && !stopped
+                && !has_recovery
+                && fallback_reason.is_some()
+                && schedule.synced_local.is_some()
+                && schedule.retry_deadline().is_none()
+                && change_detection::poll_before_fallback(guard, &mapping, now)?;
+            let fallback_due = interval_due && !account_poll_first && !fallback_waits_for_poll;
             let cause = debounce
                 .filter(|pending| now >= pending.due_at())
                 .map(|pending| pending.cause);
