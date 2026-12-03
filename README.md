@@ -123,16 +123,17 @@ them. **Sync all now** queues ready folders immediately. Overview shows when
 FolderSync is checking folders and which ones are waiting their turn. Watching
 pauses while your Mac sleeps or is offline.
 
-When live watching is working on both sides, FolderSync runs a safety check
-once an hour. If watching becomes unavailable, the **Fallback schedule** in
-Mapping Detail applies right away. It defaults to five minutes and also applies
-to shared drives and network volumes. Detail shows the cadence, recent check
-times, and why watching is unavailable. Overview and Detail show **Change
-noticed — syncing shortly** when a detected change is waiting to sync, and the
-estimated next check or retry otherwise. Activity shows the queue and why a
-change-triggered sync started. Checks that find no changes can skip a full
-scan. Recent skips appear in the diagnostics export. Activity omits them and
-**Last run** keeps its previous time.
+When FolderSync can watch both folders, it schedules safety checks about once
+an hour, at a different time for each mapping. If watching becomes unavailable,
+the **Fallback schedule** in Mapping Detail applies right away. It defaults
+to five minutes and also applies to shared drives and network volumes. Detail
+shows the cadence, recent check times, and why watching is unavailable.
+Overview and Detail show **Change noticed — syncing shortly** when a detected
+change is waiting to sync, and the estimated next check or retry otherwise.
+Activity shows the queue and why a change-triggered sync started. Checks
+that find no changes can skip a full scan. Recent skips appear in the
+diagnostics export. Activity omits them and **Last run** keeps its previous
+time.
 
 After **Stop**, local and Drive edits wait for the next scheduled continuation,
 which checks both folders. For a stopped regular sync, **Sync now** can start

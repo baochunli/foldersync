@@ -563,27 +563,30 @@ pub(super) fn fallback_reason(
             ));
         }
         if watch.healthy_for_cadence(&guard.store, now)? {
-            let local = guard
-                .schedules
-                .get(&mapping.id)
-                .filter(|s| s.local_checked_at.is_some())
-                .and_then(|s| s.local.as_ref());
-            if let Some(local) = local {
+            let schedule = guard.schedules.get(&mapping.id).filter(|s| {
+                mapping.active_generation_id.as_ref() == Some(&s.generation)
+                    && s.local_checked_at.is_some()
+            });
+            if let Some(schedule) = schedule
+                && let Some(local) = &schedule.local
+            {
                 // A replaced stream is healthy for new events, but a sync
                 // must cover the gap before we can extend the fallback.
-                if guard
-                    .skip_baselines
-                    .get(&mapping.id)
-                    .is_some_and(|baseline| {
-                        mapping.active_generation_id.as_ref() == Some(&baseline.generation_id)
-                            && baseline.local.same_watch(local)
-                    })
+                if schedule
+                    .synced_local
+                    .as_ref()
+                    .is_some_and(|synced| synced.same_watch(local))
                 {
                     return Ok(None);
                 }
-                return Ok(Some("A sync is needed to start watching this folder."));
+                return Ok(Some(
+                    "A sync is needed to cover changes the local watch may have missed.",
+                ));
             }
             return Ok(Some("Changes on this Mac can't be watched right now."));
+        }
+        if watch.failures == 0 && watch.last_checked.is_some() {
+            return Ok(Some("Waiting for the next Google Drive change check."));
         }
     }
     Ok(Some("Google Drive changes can't be watched right now."))

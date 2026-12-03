@@ -309,11 +309,13 @@ Perform on a Developer-ID-signed and notarized `FolderSync.app` built via `packa
 Add `--dry-run` to the usual owner-run `tests/qualification/run-drive.sh`
 arguments to print the manual skip scenarios for a disposable shared My Drive
 parent and APFS mapping. Use two independently authenticated accounts.
-Confirm the watched mapping shows an hourly safety check. After an unchanged
-check, confirm the diagnostic history row has no engine artifacts, Activity
-has no new row, and **Last run** keeps its previous time. Check that losing
-watch coverage immediately restores the configured fallback interval and
-that the hourly cadence returns when both watches recover. Exercise
+Confirm the watched mapping shows a safety check about every hour. After an
+unchanged check, confirm the diagnostic history row has no engine artifacts,
+Activity has no new row, and **Last run** keeps its previous time. Check that
+losing watch coverage restores the configured fallback interval. Confirm that
+a delayed Drive change check restores hourly scheduling once it succeeds and
+the local watch is healthy. A replaced local watch uses the fallback until a
+sync covers the gap. Exercise
 cross-root moves, revoked access, marker replacement, bearer expiry,
 unmount/remount, and the 24-hour full-check deadline.
 Record paired timing for unchanged checks and full listings, with separate

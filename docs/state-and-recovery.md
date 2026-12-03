@@ -433,10 +433,12 @@ The manager schedules regular syncs when mappings are Ready and Enabled. A
 stopped or retryable first sync can also be scheduled through its checked
 resume path.
 When both the local APFS journal and the Drive account's change feed are
-healthy, a mapping gets an hourly safety check. Loss of either source
-restores the configured fallback interval immediately. Shared drives,
-network volumes, and non-Drive remotes use the configured interval. It
-defaults to five minutes and is configurable from one minute to 24 hours.
+healthy, each mapping uses its own hourly safety-check slot. The next check
+uses the first slot at least 30 minutes after the previous check, so it is
+due within 90 minutes. Loss of either source restores the configured fallback
+interval immediately. Shared drives, network volumes, and non-Drive remotes
+use the configured interval. It defaults to five minutes and is configurable
+from one minute to 24 hours.
 The 24-hour full check still applies to eligible mappings.
 
 Live local events and matching Drive changes can queue a run after 45 seconds
@@ -452,7 +454,7 @@ classified run history on restart. The daily upload limit has its own
 scheduled continuation. Readiness holds block runs until their checks pass.
 The mapping snapshot exposes `next_poll_at` for its regular poll or
 `retry_at` during backoff. Times are available for eligible idle mappings.
-Local change hints can queue a run before its regular poll.
+Local change hints can bring the next check forward.
 
 Global **Pause scheduling** survives restart and holds automatic work.
 Active runs can finish, and **Sync now** stays available for enabled mappings.

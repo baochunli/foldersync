@@ -676,7 +676,7 @@ fn render_detail(
                 )
                 .child(text(reason.clone()).text_color(p.muted))
                 .into_element(),
-            None => text("Watching for changes · safety check every hour")
+            None => text("Watching for changes · safety check about every hour, at its own time")
                 .text_color(p.fg)
                 .into_element(),
         };

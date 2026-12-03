@@ -210,10 +210,10 @@ running with the Mac awake and online. Transfer time depends on the files and
 the connection.
 
 Open Mapping Detail to see the watch status and recent check times. When
-FolderSync can watch both folders, it runs an hourly safety check. The
-**Fallback schedule** applies as soon as either side can't be watched and
-defaults to five minutes. Shared drives and network volumes always use that
-schedule.
+FolderSync can watch both folders, it schedules a safety check about every
+hour. The **Fallback schedule** applies as soon as either side can't be
+watched and defaults to five minutes. Shared drives and network volumes
+always use that schedule.
 
 After first sync finishes, open the mapping and choose **Change…** next to
 **On this Mac** under **Recovery locations** while the mapping is idle. The

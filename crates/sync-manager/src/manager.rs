@@ -6109,6 +6109,9 @@ fn apply_checked_volume(
     if !is_present {
         cancel_unchanged_check(guard, &mapping.id);
         guard.skip_baselines.remove(&mapping.id);
+        if let Some(schedule) = guard.schedules.get_mut(&mapping.id) {
+            schedule.synced_local = None;
+        }
         guard.cancel_filter_change(&mapping.id);
     }
     if !is_present
@@ -6176,6 +6179,9 @@ fn restore_schedules(
 
 fn mark_environment_changed(inner: &ManagerInner, guard: &mut SharedState) {
     guard.skip_baselines.clear();
+    for schedule in guard.schedules.values_mut() {
+        schedule.synced_local = None;
+    }
     guard.change_environment = guard.change_environment.wrapping_add(1);
     let now = inner.clock.now_utc();
     for watch in guard.drive_watches.values_mut() {
@@ -6506,6 +6512,52 @@ fn prioritize_overdue_checks(
     needs_reorder
 }
 
+fn hourly_slots(mappings: &[MappingRecord]) -> BTreeMap<MappingId, i64> {
+    // list_mappings orders by creation time and ID, including after restart.
+    let enabled: Vec<_> = mappings
+        .iter()
+        .filter(|mapping| {
+            mapping.scheduling_enabled
+                && mapping.state.intent == Intent::Enabled
+                && mapping.active_generation_id.is_some()
+        })
+        .collect();
+    let hour = sync_core::policy::WATCHED_SAFETY_CHECK_INTERVAL.as_secs() as i64;
+    let count = enabled.len() as i64;
+    enabled
+        .into_iter()
+        .enumerate()
+        .map(|(rank, mapping)| (mapping.id.clone(), rank as i64 * hour / count))
+        .collect()
+}
+
+fn next_scheduled_check(
+    guard: &SharedState,
+    mapping: &MappingRecord,
+    schedule: &Schedule,
+    now: DateTime<Utc>,
+    has_recovery: bool,
+    hourly_slot: i64,
+) -> Result<(DateTime<Utc>, Option<&'static str>), ManagerError> {
+    let stopped = mapping.last_run_outcome == Some(RunOutcome::Stopped);
+    let reason = if stopped {
+        None
+    } else {
+        change_detection::fallback_reason(guard, mapping, now, has_recovery)?
+    };
+    let slot = (!stopped && reason.is_none()).then_some(hourly_slot);
+    let next = schedule.next_check(mapping.schedule_interval_secs, slot);
+    let due = if !stopped
+        && schedule.retry_deadline().is_none()
+        && let Some(baseline) = guard.skip_baselines.get(&mapping.id)
+    {
+        next.min(baseline.finished_at + change_detection::FULL_CHECK_INTERVAL)
+    } else {
+        next
+    };
+    Ok((due, reason))
+}
+
 fn schedule_tick(
     inner: &ManagerInner,
     guard: &mut SharedState,
@@ -6516,6 +6568,7 @@ fn schedule_tick(
     let mut queued = false;
     let mut watch_changed = false;
     let mappings = guard.store.list_mappings()?;
+    let slots = hourly_slots(&mappings);
     let mut orphan = None;
     for mut mapping in mappings {
         let drive_mapping = mapping.remote_endpoint_kind == "drive_remote";
@@ -6543,27 +6596,6 @@ fn schedule_tick(
                 .list_open_recovery_cases(&mapping.id)?
                 .is_empty();
             let live_supported = watch.is_some_and(|watch| watch.is_watching(now)) && !has_recovery;
-            let fallback_reason = if !stopped {
-                change_detection::fallback_reason(guard, &mapping, now, has_recovery)?
-            } else {
-                None
-            };
-            let fallback_interval = if !stopped && fallback_reason.is_none() {
-                sync_core::policy::WATCHED_SAFETY_CHECK_INTERVAL.as_secs()
-            } else {
-                mapping.schedule_interval_secs
-            };
-            watch_changed |= guard.latest_snapshot.mappings.iter().any(|view| {
-                view.id == mapping.id
-                    && view.execution == Execution::Idle
-                    && mapping.state.execution == Execution::Idle
-                    && !guard.scheduling_paused
-                    && view.change_watch_unavailable_reason.as_deref() != fallback_reason
-            });
-            let account_poll_first = watch.is_some_and(|watch| {
-                watch.resume_poll_due(now)
-                    || (fallback_reason.is_none() && watch.renewal_pending(now))
-            });
             let hint = !drive_mapping && changed.contains(&root);
             if !drive_mapping {
                 roots.insert(root);
@@ -6578,6 +6610,26 @@ fn schedule_tick(
             if hint && !stopped {
                 schedule.hint_at = Some(now);
             }
+            let schedule = &guard.schedules[&mapping.id];
+            let (check_at, fallback_reason) = next_scheduled_check(
+                guard,
+                &mapping,
+                schedule,
+                now,
+                has_recovery,
+                slots[&mapping.id],
+            )?;
+            watch_changed |= guard.latest_snapshot.mappings.iter().any(|view| {
+                view.id == mapping.id
+                    && view.execution == Execution::Idle
+                    && mapping.state.execution == Execution::Idle
+                    && !guard.scheduling_paused
+                    && view.change_watch_unavailable_reason.as_deref() != fallback_reason
+            });
+            let account_poll_first = watch.is_some_and(|watch| {
+                watch.resume_poll_due(now)
+                    || (fallback_reason.is_none() && watch.renewal_pending(now))
+            });
             let safety_check_due = !stopped
                 && schedule.retry_deadline().is_none()
                 && guard
@@ -6590,8 +6642,7 @@ fn schedule_tick(
                 .filter(|_| live_supported && schedule.retry_deadline().is_none());
             // Give the account poll one bounded turn before an ordinary fallback.
             // An overdue full safety check still enters the queue immediately.
-            let fallback_due =
-                !account_poll_first && debounce.is_none() && schedule.due(now, fallback_interval);
+            let fallback_due = !account_poll_first && debounce.is_none() && now >= check_at;
             let cause = debounce
                 .filter(|pending| now >= pending.due_at())
                 .map(|pending| pending.cause);
@@ -8332,7 +8383,7 @@ fn first_sync_next_poll(mapping: &MappingRecord, run: &RunRecord) -> Option<Date
     let finished = run.finished_at.as_deref()?.parse().ok()?;
     Some(
         Schedule::new(run.generation_id.clone(), finished)
-            .next_poll(mapping.schedule_interval_secs),
+            .next_check(mapping.schedule_interval_secs, None),
     )
 }
 
@@ -8453,6 +8504,8 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
         .expect("database is inside the state directory");
     let scheduling_paused = guard.scheduling_paused;
     let mappings = store.list_mappings()?;
+    let slots = hourly_slots(&mappings);
+    let now = clock.now_utc();
     let mut views = Vec::with_capacity(mappings.len());
 
     let mut archives = Vec::new();
@@ -8681,27 +8734,22 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             schedule.and_then(Schedule::retry_deadline)
         };
         let stopped = m.last_run_outcome == Some(RunOutcome::Stopped);
-        let change_watch_unavailable_reason = if schedule.is_some() && !stopped {
-            change_detection::fallback_reason(guard, &m, clock.now_utc(), !open_cases.is_empty())?
+        let (next_scheduled_at, change_watch_unavailable_reason) = if let Some(schedule) = schedule
+        {
+            let (at, reason) = next_scheduled_check(
+                guard,
+                &m,
+                schedule,
+                now,
+                !open_cases.is_empty(),
+                slots[&m.id],
+            )?;
+            (Some(at), reason)
         } else {
-            None
+            (None, None)
         };
-        let next_poll_at = schedule
+        let next_poll_at = next_scheduled_at
             .filter(|_| retry_at.is_none())
-            .map(|schedule| {
-                if stopped {
-                    return schedule.next_check(m.schedule_interval_secs);
-                }
-                let interval = if change_watch_unavailable_reason.is_none() {
-                    sync_core::policy::WATCHED_SAFETY_CHECK_INTERVAL.as_secs()
-                } else {
-                    m.schedule_interval_secs
-                };
-                let next = schedule.next_poll(interval);
-                guard.skip_baselines.get(&m.id).map_or(next, |baseline| {
-                    next.min(baseline.finished_at + change_detection::FULL_CHECK_INTERVAL)
-                })
-            })
             .or_else(|| {
                 if first_sync_automatic
                     && retry_at.is_none()
@@ -8719,8 +8767,7 @@ fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapsh
             .and_then(|schedule| {
                 let drive = guard.drive_watches.get(&m.account_id)?;
                 if !change_detection::watch_candidate(guard, &m)
-                    || (change_watch_unavailable_reason.is_some()
-                        && !drive.is_watching(clock.now_utc()))
+                    || (change_watch_unavailable_reason.is_some() && !drive.is_watching(now))
                     || schedule.local_checked_at.is_none()
                 {
                     return None;
@@ -10230,6 +10277,9 @@ fn prepare_run_locked(
         ));
     }
     guard.skip_baselines.remove(&mapping.id);
+    if let Some(schedule) = guard.schedules.get_mut(&mapping.id) {
+        schedule.synced_local = None;
+    }
     let mode = match purpose {
         RunPurpose::Bisync(mode) => mode,
         RunPurpose::MoveExcluded | RunPurpose::MoveArchive => RunMode::Normal,
@@ -12351,6 +12401,9 @@ fn finalize_completed_run(
             *schedule = Schedule::new(generation.clone(), now);
         }
         if verified_fence && &run.generation_id == generation {
+            if outcome_kind == "success" && run.mode == "normal" {
+                schedule.synced_local.clone_from(&local_checkpoint);
+            }
             if local_checkpoint.is_some() {
                 schedule.local = local_checkpoint;
                 schedule.local_checked_at = Some(now);

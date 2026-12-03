@@ -43,7 +43,7 @@ test("Sync all shows queued folders immediately on Overview", async () => {
 test("Detail explains the watched safety check and the configured fallback", async () => {
   const app = await open(".", DESKTOP);
   await app.press("id:open-detail-documents");
-  expect(app.texts()).toContain("Watching for changes · safety check every hour");
+  expect(app.texts()).toContain("Watching for changes · safety check about every hour, at its own time");
   expect(app.texts()).toContain("Used when live watching is unavailable.");
   expect(app.texts()).toContain("Last completed at 14:38");
 
@@ -1037,7 +1037,7 @@ test("Overview and Detail show the next check and distinguish the wrong disk", a
   expect(app.texts()).toContain("A different disk named PhotoSSD is connected");
   await app.press("id:open-detail-documents");
   expect(app.texts()).toContain("In about 7 minutes");
-  expect(app.texts()).toContain("Watching for changes · safety check every hour");
+  expect(app.texts()).toContain("Watching for changes · safety check about every hour, at its own time");
   expect(app.texts()).toContain("Last Google Drive check");
   expect(app.texts()).toContain("Fallback schedule");
   await app.press("id:nav-overview");

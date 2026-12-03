@@ -9,7 +9,7 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use sync_core::GenerationId;
+use sync_core::{GenerationId, policy::WATCHED_SAFETY_CHECK_INTERVAL};
 
 use crate::{platform::LocalCheckpoint, snapshot::ChangeCause};
 
@@ -59,6 +59,8 @@ pub(crate) struct Schedule {
     pub pending: Option<PendingChange>,
     pub local: Option<LocalCheckpoint>,
     pub local_checked_at: Option<DateTime<Utc>>,
+    /// Local watch sampled before the last successful full sync.
+    pub synced_local: Option<LocalCheckpoint>,
 }
 
 impl Schedule {
@@ -73,6 +75,7 @@ impl Schedule {
             pending: None,
             local: None,
             local_checked_at: None,
+            synced_local: None,
         }
     }
 
@@ -83,24 +86,32 @@ impl Schedule {
         }
     }
 
-    pub fn next_poll(&self, interval_secs: u64) -> DateTime<Utc> {
-        self.last_finished + TimeDelta::seconds(interval_secs.clamp(60, 86_400) as i64)
+    fn next_poll(&self, interval_secs: u64, hourly_slot: Option<i64>) -> DateTime<Utc> {
+        let Some(offset_secs) = hourly_slot else {
+            return self.last_finished + TimeDelta::seconds(interval_secs.clamp(60, 86_400) as i64);
+        };
+        let hour = WATCHED_SAFETY_CHECK_INTERVAL.as_secs() as i64;
+        let earliest = self.last_finished + TimeDelta::seconds(hour / 2);
+        let hour_start = earliest.timestamp().div_euclid(hour) * hour;
+        let slot = DateTime::from_timestamp(hour_start + offset_secs, 0)
+            .expect("hourly slot is within the scheduler's timestamp range");
+        if slot < earliest {
+            slot + TimeDelta::seconds(hour)
+        } else {
+            slot
+        }
     }
 
-    pub fn next_check(&self, interval_secs: u64) -> DateTime<Utc> {
+    pub fn next_check(&self, interval_secs: u64, hourly_slot: Option<i64>) -> DateTime<Utc> {
         // A network hint cannot distinguish a resolved outage from throttling,
         // which also uses retryable backoff.
         if let Some(retry_at) = self.retry_deadline() {
             return retry_at;
         }
-        let poll = self.next_poll(interval_secs);
+        let poll = self.next_poll(interval_secs, hourly_slot);
         self.hint_at.map_or(poll, |hint| {
             poll.min((self.last_finished + COOLDOWN).max(hint + QUIET))
         })
-    }
-
-    pub fn due(&self, now: DateTime<Utc>, interval_secs: u64) -> bool {
-        now >= self.next_check(interval_secs)
     }
 
     pub fn retry_deadline(&self) -> Option<DateTime<Utc>> {
@@ -279,6 +290,19 @@ pub(crate) fn suspended_time() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hourly_slot_includes_the_exact_half_hour_boundary() {
+        let finished = "2026-01-01T00:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut schedule = Schedule::new(GenerationId::new("test-generation"), finished);
+        let first = "2026-01-01T01:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(schedule.next_check(300, Some(0)), first);
+
+        schedule.last_finished += TimeDelta::nanoseconds(1);
+        let next = schedule.next_check(300, Some(0));
+        assert_eq!(next, first + TimeDelta::hours(1));
+        assert!(next - schedule.last_finished < TimeDelta::minutes(90));
+    }
 
     #[test]
     fn live_changes_wait_for_quiet_and_cap_continuous_churn() {
