@@ -124,10 +124,13 @@ FolderSync is checking folders and which ones are waiting their turn. Watching
 pauses while your Mac sleeps or is offline.
 
 When FolderSync can watch both folders, it schedules safety checks about once
-an hour, at a different time for each mapping. If watching becomes unavailable,
-the **Fallback schedule** in Mapping Detail applies right away. It defaults
-to five minutes and also applies to shared drives and network volumes. Detail
-shows the cadence, recent check times, and why watching is unavailable.
+an hour, at a different time for each mapping. After a restart, a folder can
+run one full sync while FolderSync reestablishes watching. A Drive check
+waiting for syncs on the same account keeps the hourly schedule in place.
+When watching is unavailable, the **Fallback schedule** in Mapping Detail
+applies. It defaults to five minutes and also applies to shared drives and
+network volumes. Detail shows the cadence, recent check times, and why
+watching is unavailable.
 Overview and Detail show **Change noticed — syncing shortly** when a detected
 change is waiting to sync, and the estimated next check or retry otherwise.
 Activity shows the queue and why a change-triggered sync started. Checks

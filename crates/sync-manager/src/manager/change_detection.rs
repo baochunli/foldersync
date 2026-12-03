@@ -38,9 +38,11 @@ pub(super) struct DriveWatch {
     cursor: Option<String>,
     next: Option<DateTime<Utc>>,
     resume_poll_until: Option<DateTime<Utc>>,
+    sync_delayed_poll: bool,
     pub last_checked: Option<DateTime<Utc>>,
     bearer_expires_at: Option<DateTime<Utc>>,
     failures: u32,
+    last_failure: Option<&'static str>,
     pub unsupported: bool,
 }
 
@@ -52,9 +54,11 @@ impl DriveWatch {
             cursor: None,
             next: None,
             resume_poll_until: None,
+            sync_delayed_poll: false,
             last_checked: None,
             bearer_expires_at: None,
             failures: 0,
+            last_failure: None,
             unsupported: false,
         }
     }
@@ -63,6 +67,7 @@ impl DriveWatch {
         self.proof.root_at = None;
         self.next = None;
         self.last_checked = None;
+        self.sync_delayed_poll = false;
         self.resume_poll_until = Some(now + TimeDelta::seconds(25));
     }
 
@@ -78,20 +83,24 @@ impl DriveWatch {
                 .is_some_and(|at| now >= at && now - at < ROOT_PROOF_INTERVAL)
     }
 
+    fn proof_matches(&self, store: &SqliteStateStore) -> Result<bool, ManagerError> {
+        Ok(self.failures == 0
+            && !self.unsupported
+            && self.cursor.is_some()
+            && self.proof.root_at.is_some()
+            && self.cursor == store.drive_change_cursor(&self.account.id)?)
+    }
+
     fn fresh_through(
         &self,
         store: &SqliteStateStore,
         now: DateTime<Utc>,
         grace: TimeDelta,
     ) -> Result<bool, ManagerError> {
-        Ok(self.failures == 0
-            && !self.unsupported
-            && self.cursor.is_some()
-            && self.proof.root_at.is_some()
-            && self
-                .last_checked
-                .is_some_and(|at| now >= at && now - at <= WATCH_POLL_INTERVAL + grace)
-            && self.cursor == store.drive_change_cursor(&self.account.id)?)
+        Ok(self
+            .last_checked
+            .is_some_and(|at| now >= at && now - at <= WATCH_POLL_INTERVAL + grace)
+            && self.proof_matches(store)?)
     }
 
     fn fresh(&self, store: &SqliteStateStore, now: DateTime<Utc>) -> Result<bool, ManagerError> {
@@ -113,6 +122,11 @@ impl DriveWatch {
         store: &SqliteStateStore,
         now: DateTime<Utc>,
     ) -> Result<bool, ManagerError> {
+        if self.sync_delayed_poll && self.last_checked.is_some_and(|at| now >= at) {
+            // This only preserves cadence. The strict expiry and freshness
+            // checks still apply to evidence used to skip a full run.
+            return self.proof_matches(store);
+        }
         if self.renewal_pending(now)
             && self
                 .bearer_expires_at
@@ -149,6 +163,18 @@ impl DriveWatch {
 
     fn finish(&mut self, now: DateTime<Utc>, result: &WatchObservation) {
         self.resume_poll_until = None;
+        self.sync_delayed_poll = false;
+        self.last_failure = result.as_ref().err().map(|error| match error {
+            FeedError::Unauthorized => "Google Drive authorization for change checks failed.",
+            FeedError::Forbidden => "Google Drive denied access to change checks.",
+            FeedError::NotFound => "The watched Google Drive folder could not be found.",
+            FeedError::RateLimited => "Google Drive is limiting change checks.",
+            FeedError::Budget => "The Google Drive change check exceeded its limit.",
+            FeedError::Cancelled => "The Google Drive change check was interrupted.",
+            FeedError::InvalidCursor => "Google Drive rejected the saved change checkpoint.",
+            FeedError::Unsupported => "Google Drive changes can't be watched for shared drives.",
+            FeedError::Unavailable => "The Google Drive change check could not be completed.",
+        });
         match result {
             Ok((_, dirty)) => {
                 self.failures = 0;
@@ -439,21 +465,8 @@ fn poll_with_proof(
     Err(FeedError::Unauthorized)
 }
 
-pub(super) fn next_account_poll(
-    inner: &ManagerInner,
-    guard: &mut SharedState,
-) -> Result<Option<AccountRecord>, ManagerError> {
-    if !guard.live_online
-        || guard.scheduling_paused
-        || guard.shutdown
-        || !guard.job_queue.is_empty()
-        || guard.manual_sync_preflights != 0
-        || guard.preflight_mapping.is_some()
-        || guard.active_live_poll.is_some()
-    {
-        return Ok(None);
-    }
-    let active = guard
+fn active_sync_mapping(guard: &SharedState) -> Option<&MappingId> {
+    guard
         .active_run
         .as_ref()
         .map(|run| &run.mapping_id)
@@ -464,8 +477,82 @@ pub(super) fn next_account_poll(
                 .as_ref()
                 .map(|job| &job.mapping_id)
         })
-        .or_else(|| guard.active_init_attempt.as_ref().map(|(id, _)| id));
-    if guard.worker_busy && active.is_none() {
+        .or_else(|| guard.active_init_attempt.as_ref().map(|(id, _)| id))
+}
+
+pub(super) fn note_sync_delayed_poll(
+    guard: &mut SharedState,
+    now: DateTime<Utc>,
+) -> Result<(), ManagerError> {
+    if guard.live_online
+        && !guard.scheduling_paused
+        && let Some(id) = active_sync_mapping(guard)
+        && let Some(mapping) = guard.store.get_mapping(id)?
+        && let Some(watch) = guard.drive_watches.get_mut(&mapping.account_id)
+        && !watch.sync_delayed_poll
+        && watch.renewal_pending(now)
+        && watch.healthy_for_cadence(&guard.store, now)?
+    {
+        watch.sync_delayed_poll = true;
+    }
+    Ok(())
+}
+
+fn account_poll_deadline(
+    guard: &SharedState,
+    account: &AccountRecord,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, ManagerError> {
+    if let Some(watch) = guard.drive_watches.get(&account.id)
+        && watch.account == *account
+        && (watch.failures != 0
+            || watch.unsupported
+            || watch.cursor == guard.store.drive_change_cursor(&account.id)?)
+    {
+        return Ok(watch.poll_due_at(now));
+    }
+    Ok(None)
+}
+
+pub(super) fn poll_before_fallback(
+    guard: &SharedState,
+    mapping: &MappingRecord,
+    now: DateTime<Utc>,
+) -> Result<bool, ManagerError> {
+    if !guard.live_online || !watch_candidate(guard, mapping) {
+        return Ok(false);
+    }
+    let Some(account) = guard.store.get_account(&mapping.account_id)? else {
+        return Ok(false);
+    };
+    Ok(account.auth_status == "ready"
+        && !guard
+            .authorization
+            .as_ref()
+            .is_some_and(|(id, _)| id == &account.id)
+        && !guard
+            .drive_watches
+            .get(&account.id)
+            .is_some_and(|watch| watch.account == account && watch.unsupported)
+        && account_poll_deadline(guard, &account, now)?.is_none_or(|at| now >= at))
+}
+
+pub(super) fn next_account_poll(
+    inner: &ManagerInner,
+    guard: &mut SharedState,
+) -> Result<Option<AccountRecord>, ManagerError> {
+    if !guard.live_online
+        || guard.scheduling_paused
+        || guard.shutdown
+        || guard.job_queue.iter().any(|job| !job.automatic)
+        || guard.manual_sync_preflights != 0
+        || guard.preflight_mapping.is_some()
+        || guard.active_live_poll.is_some()
+    {
+        return Ok(None);
+    }
+    let active = active_sync_mapping(guard);
+    if active.is_none() && (guard.worker_busy || !guard.job_queue.is_empty()) {
         return Ok(None);
     }
     let active_account = match active {
@@ -500,16 +587,7 @@ pub(super) fn next_account_poll(
         {
             continue;
         }
-        let current = guard.drive_watches.get(&account.id);
-        let due = if let Some(watch) = current.filter(|watch| watch.account == account) {
-            if watch.cursor != guard.store.drive_change_cursor(&account.id)? {
-                None
-            } else {
-                watch.poll_due_at(now)
-            }
-        } else {
-            None
-        };
+        let due = account_poll_deadline(guard, &account, now)?;
         if due.is_none_or(|at| now >= at) {
             accounts.push((due, account));
         }
@@ -554,14 +632,16 @@ pub(super) fn fallback_reason(
     if has_recovery {
         return Ok(Some("Review the sync recovery details to resume watching."));
     }
-    if let Some(watch) = guard.drive_watches.get(&mapping.account_id)
-        && guard.store.get_account(&mapping.account_id)?.as_ref() == Some(&watch.account)
+    let account = guard.store.get_account(&mapping.account_id)?;
+    if account
+        .as_ref()
+        .is_none_or(|account| account.auth_status != "ready")
     {
-        if watch.unsupported {
-            return Ok(Some(
-                "Google Drive changes can't be watched for shared drives.",
-            ));
-        }
+        return Ok(Some("The Google Drive account needs to be reconnected."));
+    }
+    if let Some(watch) = guard.drive_watches.get(&mapping.account_id)
+        && account.as_ref() == Some(&watch.account)
+    {
         if watch.healthy_for_cadence(&guard.store, now)? {
             let schedule = guard.schedules.get(&mapping.id).filter(|s| {
                 mapping.active_generation_id.as_ref() == Some(&s.generation)
@@ -585,11 +665,19 @@ pub(super) fn fallback_reason(
             }
             return Ok(Some("Changes on this Mac can't be watched right now."));
         }
-        if watch.failures == 0 && watch.last_checked.is_some() {
+        if let Some(reason) = watch.last_failure {
+            return Ok(Some(reason));
+        }
+        if watch.last_checked.is_some() {
             return Ok(Some("Waiting for the next Google Drive change check."));
         }
+        if watch.cursor.is_some() {
+            return Ok(Some(
+                "Waiting for Google Drive to verify the change checkpoint.",
+            ));
+        }
     }
-    Ok(Some("Google Drive changes can't be watched right now."))
+    Ok(Some("Waiting for the first Google Drive change check."))
 }
 
 pub(super) fn watch_account(
@@ -600,9 +688,22 @@ pub(super) fn watch_account(
     let drive = match inner.accounts.locked_drive(&account.id, control) {
         Ok(drive) => drive,
         Err(AccountError::Manager(error)) if matches!(*error, ManagerError::AccountBusy { .. }) => {
-            return Ok(false);
+            let mut guard = inner.state.lock().unwrap();
+            // The poll got a turn but the lock is still owned elsewhere.
+            // A previously observed sync delay no longer explains the wait.
+            let watch = guard
+                .drive_watches
+                .entry(account.id.clone())
+                .or_insert_with(|| DriveWatch::new(account.clone()));
+            let was_delayed = std::mem::take(&mut watch.sync_delayed_poll);
+            if watch.failures != 0 || watch.unsupported {
+                return Ok(was_delayed);
+            }
+            let reason = "Another Google Drive operation is using the account.";
+            let changed = watch.last_failure.replace(reason) != Some(reason);
+            return Ok(was_delayed || changed);
         }
-        Err(_) => {
+        Err(error) => {
             let mut guard = inner.state.lock().unwrap();
             let cursor = guard.store.drive_change_cursor(&account.id)?;
             let watch = guard
@@ -614,7 +715,11 @@ pub(super) fn watch_account(
                 watch.cursor = cursor;
             }
             watch.proof = DriveProof::default();
-            watch.finish(inner.clock.now_utc(), &Err(FeedError::Unavailable));
+            let failure = match error {
+                AccountError::AuthenticationRequired { .. } => FeedError::Unauthorized,
+                _ => FeedError::Unavailable,
+            };
+            watch.finish(inner.clock.now_utc(), &Err(failure));
             return Ok(true);
         }
     };

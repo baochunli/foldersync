@@ -435,9 +435,13 @@ resume path.
 When both the local APFS journal and the Drive account's change feed are
 healthy, each mapping uses its own hourly safety-check slot. The next check
 uses the first slot at least 30 minutes after the previous check, so it is
-due within 90 minutes. Loss of either source restores the configured fallback
-interval immediately. Shared drives, network volumes, and non-Drive remotes
-use the configured interval. It defaults to five minutes and is configurable
+due within 90 minutes. After a restart, a full sync can reestablish local
+watch coverage. A due Drive poll takes precedence over another interval job
+once the folder has local watch coverage. If sync work on that account delays
+a previously healthy poll, the hourly schedule stays in place while the poll
+waits. A failed poll or an unavailable or replaced local watch restores the
+configured fallback interval. Shared drives, network volumes, and non-Drive
+remotes use that interval. It defaults to five minutes and is configurable
 from one minute to 24 hours.
 The 24-hour full check still applies to eligible mappings.
 

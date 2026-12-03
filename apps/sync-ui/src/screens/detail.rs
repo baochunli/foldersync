@@ -672,7 +672,8 @@ fn render_detail(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    text(format!("Safety check every {} min", m.schedule_minutes)).text_color(p.fg),
+                    text(format!("Fallback check every {} min", m.schedule_minutes))
+                        .text_color(p.fg),
                 )
                 .child(text(reason.clone()).text_color(p.muted))
                 .into_element(),

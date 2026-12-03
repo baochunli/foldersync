@@ -107,9 +107,11 @@ again before launch.
   ambiguous events during bisync, so a download can cause a coalesced
   follow-up.
 - **Periodic safety checks:** An eligible mapping uses its own hourly slot
-  while its local journal is healthy and the account has fresh, valid Drive
-  change evidence. If that evidence or the journal becomes unavailable, the
-  configured fallback interval (five minutes by default) applies. Shared
+  while its local journal and Drive change watch are healthy. A due Drive poll
+  takes priority over another fallback interval job after the folder has
+  local watch coverage. The hourly slot survives a poll delayed by syncs on
+  its account. If the poll fails or journal coverage is lost, the configured
+  fallback interval (five minutes by default) applies. Shared
   drives, network volumes, and non-Drive remotes always use the configured
   interval. A watched check that skips bisync reuses the account poll.
   The 24-hour full-check deadline and all endpoint and deletion guards for
