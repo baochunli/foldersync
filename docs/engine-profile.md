@@ -106,7 +106,7 @@ again before launch.
   45-second quiet period capped at five minutes. The pre-run fence preserves
   ambiguous events during bisync, so a download can cause a coalesced
   follow-up.
-- **Periodic safety checks:** An eligible mapping uses an hourly cadence
+- **Periodic safety checks:** An eligible mapping uses its own hourly slot
   while its local journal is healthy and the account has fresh, valid Drive
   change evidence. If that evidence or the journal becomes unavailable, the
   configured fallback interval (five minutes by default) applies. Shared

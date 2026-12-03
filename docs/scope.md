@@ -12,9 +12,9 @@ space on the target volume. Each mapping has its own setup and schedule. On
 each computer, the manager runs one sync job at a time across all disks.
 
 The manager schedules verified mappings automatically. Live watching triggers
-runs as changes arrive, with an hourly safety check when the local journal
-and Drive change feed are both healthy. When either side can't be watched,
-the mapping uses its configured interval, five minutes by default.
+runs as changes arrive, with a safety check about every hour when the local
+journal and Drive change feed are both healthy. When either side can't be
+watched, the mapping uses its configured interval, five minutes by default.
 Active schedules, user pauses, and recovery holds are managed independently.
 Changing an exclusion set requires reviewing and initializing a new generation.
 A pair of populated folders requires reconciliation before that initialization.

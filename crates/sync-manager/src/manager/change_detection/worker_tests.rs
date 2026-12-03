@@ -24,6 +24,7 @@ const CLEAN: &str = r#"{"newStartPageToken":"frontier","changes":[]}"#;
 const CHANGED: &str =
     r#"{"newStartPageToken":"changed","changes":[{"fileId":"moved","removed":true}]}"#;
 const LATER: &str = "2099-01-01T00:00:00Z";
+const FIXTURE_DRIVE_FOLDERS: usize = 14;
 
 struct ParkedWatcher(mpsc::Receiver<()>);
 
@@ -132,7 +133,7 @@ impl ProcessRunner for TestRunner {
                             directory("Recovery", "recovery-id"),
                         ]
                     }
-                    "household:Data" => (0..9)
+                    "household:Data" => (0..FIXTURE_DRIVE_FOLDERS)
                         .map(|i| {
                             let suffix = if i == 0 { String::new() } else { i.to_string() };
                             directory(
@@ -141,7 +142,7 @@ impl ProcessRunner for TestRunner {
                             )
                         })
                         .collect(),
-                    "household:Recovery" => (0..9)
+                    "household:Recovery" => (0..FIXTURE_DRIVE_FOLDERS)
                         .map(|i| {
                             let suffix = if i == 0 { String::new() } else { i.to_string() };
                             directory(
@@ -681,7 +682,7 @@ fn review1_hourly_check_survives_a_one_hour_bearer_renewal() {
     assert!(fx.poll_live());
     fx.automatic();
     assert_eq!(fx.runs(), 1);
-    let check_at = fx.clock.now_utc() + TimeDelta::hours(1);
+    let check_at = issued + TimeDelta::hours(1);
     fx.manager()
         .set_schedule_interval(fx.mapping.clone(), 300)
         .unwrap();
@@ -795,6 +796,7 @@ fn review1_two_accounts_can_renew_across_tick_and_poll_delays() {
         let volume = guard.volumes[&fx.mapping].clone();
         let mut schedule = Schedule::new(baseline.generation_id.clone(), baseline.finished_at);
         schedule.local = Some(baseline.local.clone());
+        schedule.synced_local = schedule.local.clone();
         schedule.local_checked_at = Some(baseline.finished_at);
         guard.schedules.insert(other_mapping.clone(), schedule);
         guard.skip_baselines.insert(other_mapping.clone(), baseline);
@@ -892,7 +894,7 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
     };
     let next = || snapshot().next_poll_at;
     let configured = Some(finished + TimeDelta::minutes(5));
-    let hourly = Some(finished + TimeDelta::hours(1));
+    let hourly = Some("2026-01-01T01:00:00Z".parse().unwrap());
     assert_eq!(next(), hourly);
     fx.journal.available.store(false, Ordering::SeqCst);
     fx.sample_local();
@@ -901,6 +903,10 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
     fx.journal.tree.store(1, Ordering::SeqCst);
     fx.sample_local();
     assert_eq!(next(), configured, "new stream has an uncovered gap");
+    assert_eq!(
+        snapshot().change_watch_unavailable_reason.as_deref(),
+        Some("A sync is needed to cover changes the local watch may have missed.")
+    );
     fx.journal.tree.store(0, Ordering::SeqCst);
     fx.sample_local();
     assert_eq!(next(), hourly);
@@ -994,7 +1000,7 @@ fn safety_net_clean_check_reuses_a_fresh_poll_without_drive_calls() {
         "watched check still waits after five minutes"
     );
     assert_eq!(fx.runs(), 1);
-    fx.advance(TimeDelta::minutes(55));
+    fx.clock.set("2026-01-01T01:00:00Z".parse().unwrap());
     assert!(fx.poll_live());
     let root_lists = fx.runner.root_lists.load(Ordering::SeqCst);
     let drive_calls = fx.runner.drive_calls.load(Ordering::SeqCst);
@@ -1214,6 +1220,100 @@ fn sync_t37_sync_all_queues_nine_before_drive_checks() {
     fx.idle();
     assert_successful_queue(&fx, &ids);
     assert_eq!(fx.runner.drive_calls.load(Ordering::SeqCst), 7 * ids.len());
+    assert!(requests.join().unwrap().is_empty());
+}
+
+#[test]
+fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let mut ids = fx.add_mappings(FIXTURE_DRIVE_FOLDERS);
+    ids.sort();
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (200, CLEAN),
+        (200, CLEAN),
+        (200, ROOT),
+        (200, CLEAN),
+    ]);
+    fx.open(feed);
+    fx.seed_live();
+    for id in &ids {
+        fx.manager().set_schedule_interval(id.clone(), 300).unwrap();
+    }
+    assert!(fx.poll_live());
+
+    let inner = &fx.manager().inner;
+    let control = ProcessControl::default();
+    let held = inner.accounts.locked_drive(&fx.account, &control).unwrap();
+    fx.manager().sync_ready_mappings().unwrap();
+    fx.advance(TimeDelta::minutes(3));
+    assert!(!fx.poll_live(), "the manual queue owns the account turn");
+    drop(held);
+    fx.idle();
+    assert_successful_queue(&fx, &ids);
+
+    let snapshot = || build_snapshot(&inner.state.lock().unwrap(), fx.clock.as_ref()).unwrap();
+    let finished = fx.clock.now_utc();
+    for row in &snapshot().mappings {
+        assert_eq!(
+            row.change_watch_unavailable_reason.as_deref(),
+            Some("Waiting for the next Google Drive change check.")
+        );
+        assert_eq!(row.next_poll_at, Some(finished + TimeDelta::minutes(5)));
+    }
+    assert!(inner.state.lock().unwrap().skip_baselines.is_empty());
+
+    assert!(fx.poll_live());
+    fx.sample_local();
+    fx.tick();
+    let watched = fx.manager().snapshot();
+    let mut deadlines = BTreeMap::new();
+    for (rank, row) in watched.mappings.iter().enumerate() {
+        assert_eq!(row.change_watch_unavailable_reason, None, "{}", row.id);
+        let due = row.next_poll_at.unwrap();
+        assert_eq!(
+            due.timestamp().rem_euclid(3600),
+            rank as i64 * 3600 / ids.len() as i64
+        );
+        assert!(
+            (finished + TimeDelta::minutes(30)..=finished + TimeDelta::minutes(90)).contains(&due)
+        );
+        assert!(deadlines.insert(due, row.id.clone()).is_none());
+    }
+    assert_eq!(fx.runs(), ids.len(), "no second manual sync was needed");
+
+    let (&first, mapping) = deadlines.first_key_value().unwrap();
+    fx.clock.set(first - TimeDelta::seconds(1));
+    assert!(fx.poll_live());
+    fx.tick();
+    assert_eq!(fx.manager().snapshot().queue_order, Vec::<MappingId>::new());
+    fx.clock.set(first);
+    fx.tick();
+    fx.idle();
+    let started = fx
+        .manager()
+        .recent_events()
+        .into_iter()
+        .rev()
+        .find_map(|event| {
+            if let ManagerEvent::RunStarted { mapping_id, .. } = event {
+                Some(mapping_id)
+            } else {
+                None
+            }
+        });
+    assert_eq!(started.as_ref(), Some(mapping));
+    assert_eq!(fx.runs(), ids.len() + 1);
+    assert_eq!(requests.join().unwrap().len(), 5);
+
+    fx.close();
+    let (feed, requests) = server(&[]);
+    fx.open(feed);
+    let guard = fx.manager().inner.state.lock().unwrap();
+    let slots = hourly_slots(&guard.store.list_mappings().unwrap());
+    for (due, mapping) in deadlines {
+        assert_eq!(slots[&mapping], due.timestamp().rem_euclid(3600));
+    }
     assert!(requests.join().unwrap().is_empty());
 }
 

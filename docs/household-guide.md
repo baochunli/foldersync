@@ -192,7 +192,8 @@ move or delete in Finder. Open a ZIP to retrieve an included file.
   Edits and deletions can sync in either direction. Watch status and last
   check times appear in Mapping Detail, and Activity shows what prompted a run.
   Watching pauses while the Mac sleeps or is offline.
-- FolderSync runs an hourly safety check when it can watch both folders.
+- When FolderSync can watch both folders, it schedules a safety check about
+  every hour. Each mapping has its own check time.
   If either side can't be watched, it uses the **Fallback schedule** in
   Mapping Detail. The default is five minutes. Shared drives and network
   volumes always use that schedule. Mapping Detail shows how often the
