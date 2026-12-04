@@ -16,9 +16,63 @@ const WATCH_POLL_INTERVAL: TimeDelta = TimeDelta::seconds(90);
 const WATCH_RENEWAL_GRACE: TimeDelta = TimeDelta::seconds(60);
 const ROOT_PROOF_INTERVAL: TimeDelta = TimeDelta::minutes(30);
 
-/// A seeded cursor has no covered history. It invalidates the skip baseline
-/// without presenting a bootstrap or reset as a change noticed by Drive.
-type WatchObservation = Result<(String, Option<DirtyMappings>), FeedError>;
+/// An initial cursor has no history. A rejected cursor also carries its
+/// HTTP status so the replacement can request one covering reconciliation.
+type WatchObservation = Result<(String, Option<DirtyMappings>, Option<u16>), FeedError>;
+
+fn record_feed_error(
+    inner: &ManagerInner,
+    guard: &mut SharedState,
+    account: &AccountId,
+    error: &FeedError,
+) {
+    if *error == FeedError::Cancelled {
+        return;
+    }
+    let (kind, status, message) = error.diagnostic();
+    let detail = status.map_or_else(
+        || message.to_owned(),
+        |code| format!("{message} (HTTP {code})"),
+    );
+    guard.drive_feed_errors.insert(account.clone(), detail);
+    let root = &inner.state_dir;
+    let path = root.join("diagnostics/drive-feed.log");
+    let result = (|| {
+        let path = reject_symlinks_under_root("Drive feed diagnostics", root, &path)?;
+        let mut contents = String::new();
+        match open_work_file(&path) {
+            Ok(file) => {
+                file.take(32 * 1024)
+                    .read_to_string(&mut contents)
+                    .map_err(|err| ManagerError::Io {
+                        cause: format!("Could not read the Drive feed diagnostics: {err}."),
+                        next_step: "Check the state directory.".into(),
+                    })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => {
+                return Err(ManagerError::Io {
+                    cause: format!("Could not open the Drive feed diagnostics: {err}."),
+                    next_step: "Check the state directory.".into(),
+                });
+            }
+        }
+        const RETAINED_ERRORS: usize = 64;
+        let old_count = contents.lines().count();
+        let mut lines: Vec<_> = contents
+            .lines()
+            .skip(old_count.saturating_sub(RETAINED_ERRORS - 1))
+            .collect();
+        let status = status.map_or_else(|| "-".to_owned(), |code| code.to_string());
+        let line = format!("{}\t{kind}\t{status}\t{message}", inner.clock.now_rfc3339());
+        lines.push(&line);
+        let output = lines.join("\n") + "\n";
+        write_private_file_atomic_under("Drive feed diagnostics", root, &path, output.as_bytes())
+    })();
+    if let Err(error) = result {
+        eprintln!("Could not save Drive feed diagnostics: {error}");
+    }
+}
 
 #[derive(Default)]
 struct DriveFolders {
@@ -164,19 +218,9 @@ impl DriveWatch {
     fn finish(&mut self, now: DateTime<Utc>, result: &WatchObservation) {
         self.resume_poll_until = None;
         self.sync_delayed_poll = false;
-        self.last_failure = result.as_ref().err().map(|error| match error {
-            FeedError::Unauthorized => "Google Drive authorization for change checks failed.",
-            FeedError::Forbidden => "Google Drive denied access to change checks.",
-            FeedError::NotFound => "The watched Google Drive folder could not be found.",
-            FeedError::RateLimited => "Google Drive is limiting change checks.",
-            FeedError::Budget => "The Google Drive change check exceeded its limit.",
-            FeedError::Cancelled => "The Google Drive change check was interrupted.",
-            FeedError::InvalidCursor => "Google Drive rejected the saved change checkpoint.",
-            FeedError::Unsupported => "Google Drive changes can't be watched for shared drives.",
-            FeedError::Unavailable => "The Google Drive change check could not be completed.",
-        });
+        self.last_failure = result.as_ref().err().map(|error| error.diagnostic().2);
         match result {
-            Ok((_, dirty)) => {
+            Ok((_, dirty, _)) => {
                 self.failures = 0;
                 self.last_checked = dirty.is_some().then_some(now);
                 self.bearer_expires_at = self
@@ -217,8 +261,9 @@ fn poll(
     previous: Option<&str>,
     folders: &FolderOwners,
     control: &ProcessControl,
-) -> Result<(String, DirtyMappings), FeedError> {
+) -> Result<(String, DirtyMappings, Option<u16>), FeedError> {
     feed.verify_user_root(token, root_id, control)?;
+    let mut rejected = None;
     if let Some(previous) = previous {
         match feed.changes(token, previous, control) {
             Ok(batch) => {
@@ -231,15 +276,19 @@ fn poll(
                     DirtyMappings::Known(ids) if ids.is_empty() => DirtyMappings::Known(ids),
                     _ => DirtyMappings::All,
                 };
-                return Ok((batch.cursor, dirty));
+                return Ok((batch.cursor, dirty, None));
             }
-            Err(FeedError::InvalidCursor) => (),
+            Err(FeedError::InvalidCursor(status)) => rejected = Some(status),
             Err(error) => return Err(error),
         }
     }
     // A fresh cursor covers nothing before it. Persist dirty marks for all
     // mappings before any later full run can establish a baseline.
-    Ok((feed.start(token, control)?, DirtyMappings::All))
+    let next = feed.start(token, control)?;
+    if rejected.is_some() && previous == Some(next.as_str()) {
+        return Err(FeedError::Response);
+    }
+    Ok((next, DirtyMappings::All, rejected))
 }
 
 fn observe(
@@ -247,7 +296,7 @@ fn observe(
     drive: &LockedDrive<'_>,
     previous: Option<&str>,
     folders: &FolderOwners,
-) -> Result<(String, DirtyMappings), FeedError> {
+) -> Result<(String, DirtyMappings, Option<u16>), FeedError> {
     let attempt = |token: &DriveAccessToken| {
         poll(
             &inner.drive_feed,
@@ -260,7 +309,7 @@ fn observe(
     };
     let prior = drive
         .read_access_token_after_listing()
-        .map_err(|_| FeedError::Unavailable)?;
+        .map_err(|_| FeedError::TokenRead)?;
     if usable(prior.expiry(), inner.clock.now_utc()) {
         match attempt(&prior) {
             Err(FeedError::Unauthorized) => (),
@@ -269,7 +318,7 @@ fn observe(
     }
     let refreshed = drive
         .refresh_access_token()
-        .map_err(|_| FeedError::Unauthorized)?;
+        .map_err(|_| FeedError::TokenRefresh)?;
     if !usable(refreshed.expiry(), inner.clock.now_utc()) || refreshed.bearer() == prior.bearer() {
         return Err(FeedError::Unauthorized);
     }
@@ -320,29 +369,58 @@ pub(super) fn observe_remote(
         };
         let observation = observe(inner, drive, previous.as_deref(), &folders);
         let mut guard = inner.state.lock().unwrap();
-        if guard.shutdown || drive.runner.control.check().is_err() {
+        if guard.shutdown
+            || matches!(
+                drive.runner.control.check(),
+                Err(rclone_adapter::ProcessError::Canceled)
+            )
+        {
             return Ok(None);
         }
-        let (next, dirty) = match &observation {
-            Ok((next, dirty)) => (Some(next.as_str()), dirty),
+        let (next, dirty, rejected) = match observation {
+            Ok(result) => result,
             Err(error) => {
+                record_feed_error(inner, &mut guard, &drive.account.id, &error);
                 if matches!(
                     error,
-                    FeedError::RateLimited | FeedError::Forbidden | FeedError::Budget
+                    FeedError::RateLimited
+                        | FeedError::Forbidden
+                        | FeedError::Budget
+                        | FeedError::Http(_)
+                        | FeedError::Transport
                 ) {
                     guard.drive_poll_backoff.insert(
                         drive.account.id.clone(),
                         Instant::now() + DRIVE_POLL_BACKOFF,
                     );
                 }
-                (previous.as_deref(), &DirtyMappings::All)
+                return Ok(None);
             }
         };
-        let committed =
-            guard
-                .store
-                .commit_drive_changes(&drive.account, previous.as_deref(), next, dirty)?;
-        if committed && observation.is_ok() {
+        if let Some(status) = rejected {
+            record_feed_error(
+                inner,
+                &mut guard,
+                &drive.account.id,
+                &FeedError::InvalidCursor(status),
+            );
+        }
+        let committed = guard.store.commit_drive_changes(
+            &drive.account,
+            previous.as_deref(),
+            Some(&next),
+            &dirty,
+        )?;
+        if committed {
+            if rejected.is_some() {
+                notice_drive_changes(
+                    &mut guard,
+                    &drive.account.id,
+                    &dirty,
+                    Some(mapping_id),
+                    inner.clock.now_utc(),
+                )?;
+            }
             return guard.store.drive_change_version(mapping_id).map(Some);
         }
         Ok(None)
@@ -373,7 +451,7 @@ fn poll_with_proof(
         proof.token = Some(
             drive
                 .refresh_access_token()
-                .map_err(|_| FeedError::Unauthorized)?,
+                .map_err(|_| FeedError::TokenRefresh)?,
         );
         if proof
             .token
@@ -404,6 +482,7 @@ fn poll_with_proof(
                 proof.root_at = Some(now);
                 checked_root = false;
             }
+            let mut rejected = None;
             if let Some(cursor) = previous {
                 match feed.changes(token, cursor, control) {
                     Ok(batch) => {
@@ -424,13 +503,18 @@ fn poll_with_proof(
                                 &folders.known,
                                 &folders.roots,
                             )),
+                            None,
                         ));
                     }
-                    Err(FeedError::InvalidCursor) => (),
+                    Err(FeedError::InvalidCursor(status)) => rejected = Some(status),
                     Err(error) => return Err(error),
                 }
             }
-            Ok((feed.start(token, control)?, None))
+            let next = feed.start(token, control)?;
+            if rejected.is_some() && previous == Some(next.as_str()) {
+                return Err(FeedError::Response);
+            }
+            Ok((next, rejected.map(|_| DirtyMappings::All), rejected))
         })();
         match result {
             Err(FeedError::Unauthorized) => {
@@ -439,7 +523,7 @@ fn poll_with_proof(
                     let old = proof.token.take().ok_or(FeedError::Unauthorized)?;
                     let refreshed = drive
                         .refresh_access_token()
-                        .map_err(|_| FeedError::Unauthorized)?;
+                        .map_err(|_| FeedError::TokenRefresh)?;
                     if !usable(refreshed.expiry(), now) || old.bearer() == refreshed.bearer() {
                         if !checked_root {
                             let _ = check_root(refreshed.bearer());
@@ -660,7 +744,7 @@ pub(super) fn fallback_reason(
                     return Ok(None);
                 }
                 return Ok(Some(
-                    "A sync is needed to cover changes the local watch may have missed.",
+                    "The next sync will cover changes the local watch may have missed.",
                 ));
             }
             return Ok(Some("Changes on this Mac can't be watched right now."));
@@ -716,10 +800,11 @@ pub(super) fn watch_account(
             }
             watch.proof = DriveProof::default();
             let failure = match error {
-                AccountError::AuthenticationRequired { .. } => FeedError::Unauthorized,
+                AccountError::AuthenticationRequired { .. } => FeedError::TokenRead,
                 _ => FeedError::Unavailable,
             };
             watch.finish(inner.clock.now_utc(), &Err(failure));
+            record_feed_error(inner, &mut guard, &account.id, &failure);
             return Ok(true);
         }
     };
@@ -808,48 +893,74 @@ pub(super) fn watch_account(
         return Ok(false);
     }
     let now = inner.clock.now_utc();
-    let (next, dirty) = match &result {
-        Ok((next, dirty)) => (
-            Some(next.as_str()),
-            dirty.as_ref().unwrap_or(&DirtyMappings::All),
-        ),
-        Err(_) => (previous.as_deref(), &DirtyMappings::All),
+    let (next, dirty, rejected) = match &result {
+        Ok((next, dirty, rejected)) => (next, dirty, rejected),
+        Err(error) => {
+            record_feed_error(inner, &mut guard, &account.id, error);
+            if let Some(watch) = guard.drive_watches.get_mut(&account.id) {
+                watch.proof = proof;
+                watch.finish(now, &result);
+            }
+            return Ok(true);
+        }
     };
-    let committed =
-        guard
-            .store
-            .commit_drive_changes(&drive.account, previous.as_deref(), next, dirty);
+    if let Some(status) = rejected {
+        record_feed_error(
+            inner,
+            &mut guard,
+            &account.id,
+            &FeedError::InvalidCursor(*status),
+        );
+    }
+    let committed = guard.store.commit_drive_changes(
+        &drive.account,
+        previous.as_deref(),
+        Some(next),
+        dirty.as_ref().unwrap_or(&DirtyMappings::All),
+    );
     if let Some(watch) = guard.drive_watches.get_mut(&account.id) {
         watch.proof = proof;
         if !matches!(committed, Ok(true)) {
             watch.finish(now, &Err(FeedError::Unavailable));
             return committed.map(|_| true);
         }
-        watch.cursor = next.map(str::to_owned);
+        watch.cursor = Some(next.clone());
         watch.finish(now, &result);
     }
-    if let Ok((_, Some(dirty))) = result {
-        for mapping in guard.store.list_mappings()? {
-            if mapping.account_id == account.id
-                && watch_candidate(&guard, &mapping)
-                && match &dirty {
-                    DirtyMappings::All => true,
-                    DirtyMappings::Known(ids) => ids.contains(&mapping.id),
-                }
-                && let Some(generation) = mapping.active_generation_id
-            {
-                let schedule = guard
-                    .schedules
-                    .entry(mapping.id)
-                    .or_insert_with(|| Schedule::new(generation.clone(), now));
-                if schedule.generation != generation {
-                    *schedule = Schedule::new(generation, now);
-                }
-                schedule.notice(now, ChangeCause::Drive);
-            }
-        }
+    if let Some(dirty) = dirty {
+        notice_drive_changes(&mut guard, &account.id, dirty, None, now)?;
     }
     Ok(true)
+}
+
+fn notice_drive_changes(
+    guard: &mut SharedState,
+    account: &AccountId,
+    dirty: &DirtyMappings,
+    covered: Option<&MappingId>,
+    now: DateTime<Utc>,
+) -> Result<(), ManagerError> {
+    for mapping in guard.store.list_mappings()? {
+        if &mapping.account_id == account
+            && covered != Some(&mapping.id)
+            && watch_candidate(guard, &mapping)
+            && match dirty {
+                DirtyMappings::All => true,
+                DirtyMappings::Known(ids) => ids.contains(&mapping.id),
+            }
+            && let Some(generation) = mapping.active_generation_id
+        {
+            let schedule = guard
+                .schedules
+                .entry(mapping.id)
+                .or_insert_with(|| Schedule::new(generation.clone(), now));
+            if schedule.generation != generation {
+                *schedule = Schedule::new(generation, now);
+            }
+            schedule.notice(now, ChangeCause::Drive);
+        }
+    }
+    Ok(())
 }
 
 fn fresh_remote_version(
@@ -1004,7 +1115,7 @@ pub(super) fn try_skip(
         let prior_hint = guard
             .schedules
             .get(&mapping.id)
-            .and_then(|schedule| schedule.hint_at);
+            .and_then(|schedule| schedule.hint);
         (
             baseline.clone(),
             mapping,
@@ -1115,16 +1226,17 @@ pub(super) fn try_skip(
             .finished_at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
+    let cause = job.admission_cause(&guard);
     guard
         .store
-        .commit_skipped_check(&current, &generation.id, &check)?;
+        .commit_skipped_check(&current, &generation.id, &check, cause)?;
     guard.job_queue.pop_front();
     let schedule = guard
         .schedules
         .entry(mapping.id.clone())
         .or_insert_with(|| Schedule::new(generation.id, now));
-    if schedule.hint_at == prior_hint {
-        schedule.hint_at = None;
+    if schedule.hint == prior_hint {
+        schedule.hint = None;
     }
     schedule.finish(now, false, check.id.as_str());
     if let Err(error) = publish_updated_snapshot(inner, &mut guard) {
@@ -1152,7 +1264,7 @@ mod tests {
             (410, "sanitized failure"),
             (200, r#"{"startPageToken":"new"}"#),
         ]);
-        let (cursor, dirty) = poll(
+        let (cursor, dirty, _) = poll(
             &feed,
             "fake",
             "root",

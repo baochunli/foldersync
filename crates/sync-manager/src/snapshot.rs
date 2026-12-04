@@ -105,6 +105,8 @@ pub struct MappingStatusSnapshot {
     pub change_watch: Option<ChangeWatchSnapshot>,
     #[serde(default)]
     pub change_watch_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub drive_feed_error: Option<String>,
     pub active_generation_id: Option<GenerationId>,
     pub active_generation_fingerprint: Option<String>,
     pub last_run_id: Option<RunId>,
@@ -159,7 +161,7 @@ fn default_volume_kind() -> VolumeKind {
 }
 
 fn default_schedule_interval_secs() -> u64 {
-    300
+    sync_core::DEFAULT_ACTIVE_SCHEDULE_INTERVAL.as_secs()
 }
 
 /// Latest result for a requested Drive folder size.

@@ -61,6 +61,7 @@ impl FilterJob {
 }
 
 pub(super) struct ActiveFilterChange {
+    pub admission_cause: AdmissionCause,
     pub(super) mapping_id: MappingId,
     pub(super) control: ProcessControl,
     pub(super) phase: FilterMigrationPhase,
@@ -386,7 +387,11 @@ impl Migration<'_> {
                 "The verified mapping is no longer ready for catch-up.",
             ));
         }
-        prepare_run_locked(self.inner, &mut guard, mapping, id, purpose, None)
+        let cause = guard
+            .active_filter_change
+            .as_ref()
+            .map_or(AdmissionCause::Manual, |active| active.admission_cause);
+        prepare_run_locked(self.inner, &mut guard, mapping, id, purpose, None, cause)
     }
 
     fn bisync(

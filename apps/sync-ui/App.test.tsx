@@ -40,16 +40,17 @@ test("Sync all shows queued folders immediately on Overview", async () => {
   expect(app.texts()).toContain("Queued");
 });
 
-test("Detail explains the watched safety check and the configured fallback", async () => {
+test("Detail shows the safety check and latest Drive feed error", async () => {
   const app = await open(".", DESKTOP);
   await app.press("id:open-detail-documents");
-  expect(app.texts()).toContain("Watching for changes · safety check about every hour, at its own time");
-  expect(app.texts()).toContain("Used when live watching is unavailable.");
+  expect(app.texts()).toContain("Watching for changes");
+  expect(app.texts()).toContain("Detected changes can sync sooner.");
   expect(app.texts()).toContain("Last completed at 14:38");
 
   await app.press("id:nav-overview");
   await app.press("id:open-detail-family");
-  expect(app.texts()).toContain("Fallback check every 5 min");
+  expect(app.texts()).toContain("Latest Google Drive check error");
+  expect(app.texts()).toContain("Google Drive returned an error during the change check. (HTTP 503)");
   expect(app.texts()).toContain("Google Drive changes can't be watched for shared drives.");
 });
 
@@ -1033,13 +1034,14 @@ test("Low-space advisory names the synced mappings and omits off-volume recovery
 
 test("Overview and Detail show the next check and distinguish the wrong disk", async () => {
   const app = await open(".", DESKTOP);
-  expect(app.texts()).toContain("Next check in about 7 minutes");
+  expect(app.texts()).toContain("Next check in about 19 hours");
   expect(app.texts()).toContain("A different disk named PhotoSSD is connected");
   await app.press("id:open-detail-documents");
-  expect(app.texts()).toContain("In about 7 minutes");
-  expect(app.texts()).toContain("Watching for changes · safety check about every hour, at its own time");
+  expect(app.texts()).toContain("In about 19 hours");
+  expect(app.texts()).toContain("Watching for changes");
   expect(app.texts()).toContain("Last Google Drive check");
-  expect(app.texts()).toContain("Fallback schedule");
+  expect(app.texts()).toContain("Safety check");
+  expect(app.texts()).toContain("Every 24 hours");
   await app.press("id:nav-overview");
   await app.press("id:open-detail-photos-wrong-disk");
   expect(app.texts()).toContain("A different disk named PhotoSSD is connected");

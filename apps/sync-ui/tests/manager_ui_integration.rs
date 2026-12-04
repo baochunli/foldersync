@@ -1854,7 +1854,7 @@ fn manager_source_confirms_new_subfolders_before_reinitializing() {
     let id = ready.mappings[0].id.clone();
     let generation = ready.mappings[0].generation;
     assert!(ready.mappings[0].scheduling_enabled);
-    assert_eq!(ready.mappings[0].schedule_minutes, 5);
+    assert_eq!(ready.mappings[0].schedule_minutes, 24 * 60);
     assert!(ready.volumes[0].total_gb > 0);
 
     mgr.dispatch(UiCommand::SetSchedulingPaused(true));

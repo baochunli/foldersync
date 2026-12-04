@@ -736,6 +736,7 @@ pub(super) fn run(
             &generation.id,
             RunPurpose::Bisync(RunMode::Adopt),
             None,
+            AdmissionCause::Manual,
         )?
     };
     let run_id = prepared.run.id.clone();

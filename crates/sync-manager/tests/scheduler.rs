@@ -103,20 +103,18 @@ impl Fixture {
             fs::create_dir_all(base.join(part)).unwrap();
         }
         fs::write(base.join("local/note.txt"), b"fixture").unwrap();
-        self.manager
-            .add_mapping(
-                AddMappingCommand::local_fixture(
-                    id,
-                    "local",
-                    format!("Data/{id}"),
-                    base.join("local"),
-                    base.join("remote"),
-                    base.join("recovery"),
-                    base.join("remote-recovery"),
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        let mut mapping = AddMappingCommand::local_fixture(
+            id,
+            "local",
+            format!("Data/{id}"),
+            base.join("local"),
+            base.join("remote"),
+            base.join("recovery"),
+            base.join("remote-recovery"),
+        )
+        .unwrap();
+        mapping.schedule_interval = Duration::from_secs(300);
+        self.manager.add_mapping(mapping).unwrap();
     }
 
     fn initialize(&self, id: &str) {
@@ -628,7 +626,8 @@ fn upgrade_reclassifies_only_the_first_sync_hold_with_upload_limit_evidence() {
                 "ALTER TABLE runs DROP COLUMN first_sync_total_bytes;
                  ALTER TABLE runs DROP COLUMN first_sync_bytes_copied;
                  ALTER TABLE runs DROP COLUMN retry_not_before;
-                 DELETE FROM schema_migrations WHERE version = 12;",
+                 ALTER TABLE runs DROP COLUMN admission_cause;
+                 DELETE FROM schema_migrations WHERE version >= 12;",
             )
             .unwrap();
             if other_hold {

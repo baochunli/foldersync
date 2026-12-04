@@ -432,24 +432,30 @@ rename it by hand. The next sync can apply the change again.
 The manager schedules regular syncs when mappings are Ready and Enabled. A
 stopped or retryable first sync can also be scheduled through its checked
 resume path.
-When both the local APFS journal and the Drive account's change feed are
-healthy, each mapping uses its own hourly safety-check slot. The next check
-uses the first slot at least 30 minutes after the previous check, so it is
-due within 90 minutes. After a restart, a full sync can reestablish local
-watch coverage. A due Drive poll takes precedence over another interval job
-once the folder has local watch coverage. If sync work on that account delays
-a previously healthy poll, the hourly schedule stays in place while the poll
-waits. A failed poll or an unavailable or replaced local watch restores the
-configured fallback interval. Shared drives, network volumes, and non-Drive
-remotes use that interval. It defaults to five minutes and is configurable
-from one minute to 24 hours.
-The 24-hour full check still applies to eligible mappings.
+The default safety check is due 24 hours after the last completed check. A
+restart restores the most recent completed run or unchanged check for the
+active configuration. It checks already-overdue folders oldest first, up
+to two minutes apart within 30 minutes. Daily mappings have stable offsets
+of up to 30 minutes based on mapping order so checks due together can spread
+out. Shorter configured intervals apply whether or not live watching is
+available. An upgrade treats stored five-minute intervals as the previous
+default and changes them to 24 hours. Users can select five minutes again.
+A full check's evidence expires for skipping after 24 hours.
 
 Live local events and matching Drive changes can queue a run after 45 seconds
-of quiet, capped at five minutes. Non-Drive mappings still use local change
+of quiet, capped at five minutes. A local event can still prompt a sync while
+Drive change observations are failing. Non-Drive mappings use local change
 hints, with two quiet seconds and at least 30 seconds after the last run.
 The manager queues each mapping once. Changes received during a run can
 trigger one follow-up. Wake and network return prompt fresh change evidence.
+
+A failed Drive observation leaves the saved checkpoint and mapping change
+versions intact. The account poll backs off. A genuinely rejected checkpoint
+is replaced and affected mappings get one covering reconciliation. The
+latest error appears in Mapping Detail. The rotating private
+`diagnostics/drive-feed.log` keeps the last 64 errors using fixed messages
+and omits credentials and identifiers. New run rows record their admission
+cause as manual, local change, Drive change, scheduled, or retry.
 
 Transient engine outcomes classified as retryable enter backoff. The next
 attempt is due in 30 to 36 seconds at first, doubling the base delay up to a

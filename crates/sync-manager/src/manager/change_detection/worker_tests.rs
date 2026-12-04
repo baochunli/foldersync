@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    FakeBisyncLauncher, FakeLaunchScript, FixedClock,
+    FixedClock,
     drive_changes::tests::{fake_server, server},
     platform::{DiskSpaceInfo, FakeProcessInspector},
     secrets::{InMemorySecretStore, SecretStore, SecretString, scoped_credential_key},
@@ -76,6 +76,7 @@ impl VolumeProbe for TestVolume {
 struct TestJournal {
     tree: AtomicU64,
     revision: AtomicU64,
+    edited_root: Mutex<Option<PathBuf>>,
     available: AtomicBool,
     checkpoints: AtomicUsize,
     gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -91,7 +92,7 @@ impl TestJournal {
 }
 
 impl LocalJournal for Arc<TestJournal> {
-    fn checkpoint(&self, _: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint> {
+    fn checkpoint(&self, path: &Path, volume: &MountedVolume) -> Option<LocalCheckpoint> {
         self.checkpoints.fetch_add(1, Ordering::SeqCst);
         let pending = self.gate.lock().unwrap().take();
         if let Some((started, proceed)) = pending {
@@ -101,7 +102,17 @@ impl LocalJournal for Arc<TestJournal> {
         self.available.load(Ordering::SeqCst).then(|| {
             let mut point = LocalCheckpoint::fixture(
                 Uuid::from_u128(self.tree.load(Ordering::SeqCst).into()),
-                self.revision.load(Ordering::SeqCst),
+                if self
+                    .edited_root
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_none_or(|root| root == path)
+                {
+                    self.revision.load(Ordering::SeqCst)
+                } else {
+                    0
+                },
             );
             point.journal_id.clone_from(&volume.identity.stable_id);
             point
@@ -145,7 +156,7 @@ impl ProcessRunner for TestRunner {
                             directory("Recovery", "recovery-id"),
                         ]
                     }
-                    "household:Data" => (0..FIXTURE_DRIVE_FOLDERS)
+                    "household:Data" => (0..=FIXTURE_DRIVE_FOLDERS)
                         .map(|i| {
                             let suffix = if i == 0 { String::new() } else { i.to_string() };
                             directory(
@@ -154,7 +165,7 @@ impl ProcessRunner for TestRunner {
                             )
                         })
                         .collect(),
-                    "household:Recovery" => (0..FIXTURE_DRIVE_FOLDERS)
+                    "household:Recovery" => (0..=FIXTURE_DRIVE_FOLDERS)
                         .map(|i| {
                             let suffix = if i == 0 { String::new() } else { i.to_string() };
                             directory(
@@ -582,6 +593,10 @@ impl Fixture {
         self.manager()
             .set_schedule_interval(self.mapping.clone(), 3600)
             .unwrap();
+        self.seed_drive_cursor();
+    }
+
+    fn seed_drive_cursor(&self) {
         let mut guard = self.manager().inner.state.lock().unwrap();
         let account = guard.store.get_account(&self.account).unwrap().unwrap();
         assert!(
@@ -696,10 +711,10 @@ impl Fixture {
 }
 
 #[test]
-fn review1_hourly_check_survives_a_one_hour_bearer_renewal() {
+fn configured_check_survives_bearer_renewal() {
     let Some(mut fx) = Fixture::new() else { return };
     let issued = fx.clock.now_utc();
-    let expires = issued + TimeDelta::hours(1);
+    let expires = issued + TimeDelta::hours(1) + TimeDelta::seconds(61);
     let expiry = expires.to_rfc3339();
     fs::write(
         &fx.runner.config,
@@ -721,15 +736,15 @@ fn review1_hourly_check_survives_a_one_hour_bearer_renewal() {
     assert!(fx.poll_live());
     fx.automatic();
     assert_eq!(fx.runs(), 1);
-    let check_at = issued + TimeDelta::hours(1);
+    let check_at = expires;
     fx.manager()
-        .set_schedule_interval(fx.mapping.clone(), 300)
+        .set_schedule_interval(fx.mapping.clone(), 3600)
         .unwrap();
 
-    // The ordinary poll at 59:32 would land inside FolderSync's request
+    // The ordinary poll 28 seconds before expiry would land inside FolderSync's request
     // margin, before a pinned rclone listing can actually renew the bearer.
     fx.clock
-        .set(issued + TimeDelta::minutes(58) + TimeDelta::seconds(2));
+        .set(expires - TimeDelta::minutes(2) + TimeDelta::seconds(2));
     assert!(fx.poll_live());
     fx.clock.set(expires - TimeDelta::seconds(28));
     let inner = &fx.manager().inner;
@@ -792,7 +807,7 @@ fn review1_two_accounts_can_renew_across_tick_and_poll_delays() {
     fx.automatic();
     assert_eq!(fx.runs(), 1);
     fx.manager()
-        .set_schedule_interval(fx.mapping.clone(), 300)
+        .set_schedule_interval(fx.mapping.clone(), 3600)
         .unwrap();
     let other_account = AccountId::new("second-account");
     let other_mapping = MappingId::new("second-mapping");
@@ -900,7 +915,7 @@ fn review1_recovery_without_a_drive_watch_does_not_republish() {
 }
 
 #[test]
-fn safety_net_hourly_only_while_both_watches_are_healthy() {
+fn daily_safety_deadline_survives_changes_in_watch_health() {
     let Some(mut fx) = Fixture::new() else { return };
     let shared = r#"{"id":"test-root","mimeType":"application/vnd.google-apps.folder","trashed":false,"driveId":"workspace"}"#;
     let (feed, requests) = server(&[
@@ -919,7 +934,7 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
     fx.automatic();
     assert_eq!(fx.runs(), 1);
     fx.manager()
-        .set_schedule_interval(fx.mapping.clone(), 300)
+        .set_schedule_interval(fx.mapping.clone(), 86_400)
         .unwrap();
 
     let inner = &fx.manager().inner;
@@ -932,23 +947,22 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
             .remove(0)
     };
     let next = || snapshot().next_poll_at;
-    let configured = Some(finished + TimeDelta::minutes(5));
-    let hourly = Some("2026-01-01T01:00:00Z".parse().unwrap());
-    assert_eq!(next(), hourly);
+    let daily = Some(finished + TimeDelta::days(1));
+    assert_eq!(next(), daily);
     fx.journal.available.store(false, Ordering::SeqCst);
     fx.sample_local();
-    assert_eq!(next(), configured, "dropped journal");
+    assert_eq!(next(), daily, "dropped journal");
     fx.journal.available.store(true, Ordering::SeqCst);
     fx.journal.tree.store(1, Ordering::SeqCst);
     fx.sample_local();
-    assert_eq!(next(), configured, "new stream has an uncovered gap");
+    assert_eq!(next(), daily, "new stream has an uncovered gap");
     assert_eq!(
         snapshot().change_watch_unavailable_reason.as_deref(),
-        Some("A sync is needed to cover changes the local watch may have missed.")
+        Some("The next sync will cover changes the local watch may have missed.")
     );
     fx.journal.tree.store(0, Ordering::SeqCst);
     fx.sample_local();
-    assert_eq!(next(), hourly);
+    assert_eq!(next(), daily);
 
     {
         let mut guard = inner.state.lock().unwrap();
@@ -958,7 +972,7 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
             .replace(finished - TimeDelta::minutes(2));
         assert_eq!(
             build_snapshot(&guard, fx.clock.as_ref()).unwrap().mappings[0].next_poll_at,
-            configured,
+            daily,
             "expired bearer"
         );
         guard
@@ -968,15 +982,15 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
             .bearer_expires_at = old;
         guard.live_online = false;
     }
-    assert_eq!(next(), configured, "offline");
+    assert_eq!(next(), daily, "offline");
     inner.state.lock().unwrap().live_online = true;
     fx.advance(TimeDelta::seconds(30));
-    assert_eq!(next(), hourly, "the overdue poll can still renew");
+    assert_eq!(next(), daily, "the overdue poll can still renew");
     assert!(fx.poll_live());
-    assert_eq!(next(), configured, "failed poll with recent root proof");
+    assert_eq!(next(), daily, "failed poll with recent root proof");
     fx.advance(TimeDelta::seconds(180));
     assert!(fx.poll_live());
-    assert_eq!(next(), hourly);
+    assert_eq!(next(), daily);
 
     {
         let mut guard = inner.state.lock().unwrap();
@@ -990,7 +1004,7 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
             .insert(fx.mapping.clone(), BoundVolume::Present(network));
         assert_eq!(
             build_snapshot(&guard, fx.clock.as_ref()).unwrap().mappings[0].next_poll_at,
-            configured,
+            daily,
             "network volume"
         );
         guard
@@ -999,7 +1013,7 @@ fn safety_net_hourly_only_while_both_watches_are_healthy() {
     }
     fx.advance(ROOT_PROOF_INTERVAL);
     assert!(fx.poll_live());
-    assert_eq!(next(), configured, "shared drive");
+    assert_eq!(next(), daily, "shared drive");
     assert_eq!(
         snapshot().change_watch_unavailable_reason.as_deref(),
         Some("Google Drive changes can't be watched for shared drives.")
@@ -1027,7 +1041,7 @@ fn safety_net_clean_check_reuses_a_fresh_poll_without_drive_calls() {
     assert_eq!(fx.runs(), 1);
     let before = fx.manager().snapshot().mappings[0].clone();
     fx.manager()
-        .set_schedule_interval(fx.mapping.clone(), 300)
+        .set_schedule_interval(fx.mapping.clone(), 3600)
         .unwrap();
     fx.advance(TimeDelta::minutes(5));
     assert!(fx.poll_live());
@@ -1039,7 +1053,15 @@ fn safety_net_clean_check_reuses_a_fresh_poll_without_drive_calls() {
         "watched check still waits after five minutes"
     );
     assert_eq!(fx.runs(), 1);
-    fx.clock.set("2026-01-01T01:00:00Z".parse().unwrap());
+    fx.clock.set(
+        before
+            .last_run_completed_at
+            .as_deref()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            + TimeDelta::hours(1),
+    );
     assert!(fx.poll_live());
     let root_lists = fx.runner.root_lists.load(Ordering::SeqCst);
     let drive_calls = fx.runner.drive_calls.load(Ordering::SeqCst);
@@ -1069,18 +1091,28 @@ fn safety_net_clean_check_reuses_a_fresh_poll_without_drive_calls() {
         (0, 0),
         "(Drive commands, root listings)"
     );
+    let checked_at = fx.clock.now_utc();
+    fx.manager()
+        .set_schedule_interval(fx.mapping.clone(), 86_400)
+        .unwrap();
+    fx.close();
+    let (feed, requests) = server(&[]);
+    fx.open(feed);
+    assert_eq!(
+        fx.manager().snapshot().mappings[0].next_poll_at,
+        Some(checked_at + TimeDelta::days(1))
+    );
+    assert!(requests.join().unwrap().is_empty());
 }
 
 #[test]
-fn safety_net_dispatches_on_the_configured_interval_after_a_poll_failure() {
+fn failed_poll_keeps_configured_check_and_allows_fresh_unchanged_proof() {
     let Some(mut fx) = Fixture::new() else { return };
     let (feed, requests) = server(&[
         (200, ROOT),
         (200, CLEAN),
         (200, CLEAN),
         (429, ""),
-        (200, ROOT),
-        (200, CLEAN),
         (200, ROOT),
         (200, CLEAN),
     ]);
@@ -1110,9 +1142,13 @@ fn safety_net_dispatches_on_the_configured_interval_after_a_poll_failure() {
     assert!(fx.poll_live());
     fx.tick();
     fx.idle();
-    assert_eq!(fx.runs(), 2, "the failed poll made the fallback due now");
-    assert_eq!(fx.skips(), 0);
-    assert_eq!(requests.join().unwrap().len(), 8);
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(
+        fx.skips(),
+        1,
+        "the configured check acquired clean evidence after the failed poll"
+    );
+    assert_eq!(requests.join().unwrap().len(), 6);
 }
 
 #[test]
@@ -1264,7 +1300,7 @@ fn sync_t37_sync_all_queues_nine_before_drive_checks() {
 }
 
 #[test]
-fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
+fn sync_all_spreads_next_daily_checks() {
     let Some(mut fx) = Fixture::new() else { return };
     let mut ids = fx.add_mappings(14);
     ids.sort();
@@ -1278,7 +1314,9 @@ fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
     fx.open(feed);
     fx.seed_live();
     for id in &ids {
-        fx.manager().set_schedule_interval(id.clone(), 300).unwrap();
+        fx.manager()
+            .set_schedule_interval(id.clone(), 86_400)
+            .unwrap();
     }
     assert!(fx.poll_live());
 
@@ -1294,12 +1332,19 @@ fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
 
     let snapshot = || build_snapshot(&inner.state.lock().unwrap(), fx.clock.as_ref()).unwrap();
     let finished = fx.clock.now_utc();
-    for row in &snapshot().mappings {
+    for (rank, row) in snapshot().mappings.iter().enumerate() {
         assert_eq!(
             row.change_watch_unavailable_reason.as_deref(),
             Some("Waiting for the next Google Drive change check.")
         );
-        assert_eq!(row.next_poll_at, Some(finished + TimeDelta::minutes(5)));
+        assert_eq!(
+            row.next_poll_at,
+            Some(
+                finished
+                    + TimeDelta::days(1)
+                    + TimeDelta::seconds(rank as i64 * 1800 / ids.len() as i64)
+            )
+        );
     }
     assert!(inner.state.lock().unwrap().skip_baselines.is_empty());
 
@@ -1312,11 +1357,8 @@ fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
         assert_eq!(row.change_watch_unavailable_reason, None, "{}", row.id);
         let due = row.next_poll_at.unwrap();
         assert_eq!(
-            due.timestamp().rem_euclid(3600),
-            rank as i64 * 3600 / ids.len() as i64
-        );
-        assert!(
-            (finished + TimeDelta::minutes(30)..=finished + TimeDelta::minutes(90)).contains(&due)
+            due - finished,
+            TimeDelta::days(1) + TimeDelta::seconds(rank as i64 * 1800 / ids.len() as i64)
         );
         assert!(deadlines.insert(due, row.id.clone()).is_none());
     }
@@ -1350,175 +1392,342 @@ fn sync_all_recovers_watched_cadence_and_dispatches_at_distinct_slots() {
     let (feed, requests) = server(&[]);
     fx.open(feed);
     let guard = fx.manager().inner.state.lock().unwrap();
-    let slots = hourly_slots(&guard.store.list_mappings().unwrap());
+    let slots = check_offsets(&guard.store.list_mappings().unwrap());
     for (due, mapping) in deadlines {
-        assert_eq!(slots[&mapping], due.timestamp().rem_euclid(3600));
+        assert_eq!(
+            slots[&mapping],
+            (due - finished - TimeDelta::days(1)).num_seconds()
+        );
     }
     assert!(requests.join().unwrap().is_empty());
 }
 
+fn set_completed_checks(fx: &Fixture, ids: &[MappingId], age: TimeDelta) {
+    let store = SqliteStateStore::open(&fx.state.join("state.sqlite")).unwrap();
+    for (rank, id) in ids.iter().enumerate() {
+        let mut mapping = store.get_mapping(id).unwrap().unwrap();
+        store
+            .update_mapping_schedule_interval(id, 86_400, &mapping.updated_at)
+            .unwrap();
+        let finished = fx.clock.now_utc() - age - TimeDelta::seconds(rank as i64);
+        mapping.last_run_completed_at = Some(finished.to_rfc3339());
+        mapping.last_run_outcome = Some(RunOutcome::Success);
+        store.update_mapping_runtime(&mapping).unwrap();
+    }
+}
+
 #[test]
-fn busy_drive_account_reaches_hourly_cadence_after_restart() {
+fn failing_drive_feed_does_not_dirty_fifteen_folders() {
     let Some(mut fx) = Fixture::new() else { return };
-    const SIMULATION_SECS: i64 = 36 * 60;
-    Arc::get_mut(&mut fx.volume).unwrap().external = Some(MountedVolume {
-        identity: VolumeIdentity::new(VolumeKind::External, "fixture-usb-apfs"),
-        mount_path: fx.root.join("external"),
-        display_name: "Fixture external disk".into(),
-        ..fx.volume.volume.clone()
-    });
     let ids = fx.add_mappings(FIXTURE_DRIVE_FOLDERS);
+    set_completed_checks(&fx, &ids, TimeDelta::hours(25));
+    let (stop, stopped) = mpsc::channel::<()>();
+    let (feed, requests) = fake_server(
+        std::iter::repeat_with(|| (503, "private response fixture".into())),
+        move || matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+    );
+    fx.open(feed);
+    fx.seed_drive_cursor();
     let start = fx.clock.now_utc();
+    let added_id = MappingId::new("fixture-new-mapping");
+    let edited_root = fx.root.join("local");
+    *fx.journal.edited_root.lock().unwrap() = Some(edited_root.clone());
+    for second in (0..=2 * 60 * 60).step_by(15) {
+        fx.clock.set(start + TimeDelta::seconds(second));
+        fx.sample_local();
+        fx.poll_live();
+        fx.tick();
+        fx.idle();
+        assert!(fx.manager().snapshot().queue_order.is_empty());
+        if second == 30 * 60 {
+            assert_eq!(fx.runs(), ids.len());
+            let local = fx.root.join("local-new");
+            let recovery = fx.root.join("recovery-new");
+            fs::create_dir(&local).unwrap();
+            fs::create_dir(&recovery).unwrap();
+            fx.manager()
+                .add_mapping(AddMappingCommand {
+                    id: added_id.clone(),
+                    account_id: fx.account.clone(),
+                    collection: CloudCollection {
+                        display_path: "Data/Research15".into(),
+                        folder_id: "research-id15".into(),
+                        ancestor_ids: vec!["test-root".into(), "data-id".into()],
+                    },
+                    local_binding: LocalBinding {
+                        volume: fx.volume.volume.identity.clone(),
+                        mount_path: fx.root.clone(),
+                        relative_dir: "local-new".into(),
+                    },
+                    remote_endpoint: RemoteEndpoint::DriveRemote {
+                        remote: "household".into(),
+                        path: "Data/Research15".into(),
+                    },
+                    local_recovery_root: recovery,
+                    cloud_recovery_path: String::new(),
+                    archived_originals_root: None,
+                    extra_exclusions: BTreeSet::new(),
+                    max_delete_percent: DEFAULT_MAX_DELETE_PERCENT,
+                    schedule_interval: DEFAULT_ACTIVE_SCHEDULE_INTERVAL,
+                })
+                .unwrap();
+            fx.journal.revision.fetch_add(1, Ordering::SeqCst);
+        }
+        if second == 31 * 60 {
+            assert_eq!(
+                fx.runs(),
+                ids.len() + 1,
+                "local edit must sync during a feed outage"
+            );
+        }
+    }
+    let snapshot = fx.manager().snapshot();
+    assert!(
+        snapshot
+            .mappings
+            .iter()
+            .any(|row| row.id == added_id && row.schedule_interval_secs == 86_400)
+    );
+    assert!(snapshot.mappings.iter().any(|row| {
+        row.id == fx.mapping
+            && row
+                .drive_feed_error
+                .as_deref()
+                .is_some_and(|error| error.contains("HTTP 503"))
+    }));
+    let connection = rusqlite::Connection::open(fx.state.join("state.sqlite")).unwrap();
+    let mut starts = Vec::new();
+    for id in &ids {
+        let runs = fx.manager().list_runs(id).unwrap();
+        let mut reasons = Vec::new();
+        for run in &runs {
+            reasons.push(
+                connection
+                    .query_row(
+                        "SELECT admission_cause FROM runs WHERE id = ?1",
+                        [run.id.as_str()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap(),
+            );
+        }
+        reasons.sort_unstable();
+        assert_eq!(
+            reasons,
+            if id == &fx.mapping {
+                vec!["change-local", "scheduled"]
+            } else {
+                vec!["scheduled"]
+            }
+        );
+        starts.push(
+            runs.last()
+                .unwrap()
+                .started_at
+                .parse::<DateTime<Utc>>()
+                .unwrap(),
+        );
+    }
+    starts.sort_unstable();
+    assert_eq!(starts[0], start);
+    assert!(
+        starts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == TimeDelta::minutes(2))
+    );
+    let guard = fx.manager().inner.state.lock().unwrap();
+    for id in ids {
+        assert_eq!(guard.store.drive_change_version(&id).unwrap(), 0);
+    }
+    assert_eq!(
+        guard
+            .store
+            .drive_change_cursor(&fx.account)
+            .unwrap()
+            .as_deref(),
+        Some("frontier")
+    );
+    drop(guard);
+    let log = fs::read_to_string(fx.state.join("diagnostics/drive-feed.log")).unwrap();
+    assert!(log.contains("\thttp\t503\t"));
+    assert!(!log.contains("private response fixture"));
+    assert!(!log.contains("frontier"));
+    fx.close();
+    drop(stop);
+    let requests = requests.join().unwrap();
+    assert!(
+        (8..25).contains(&requests.len()),
+        "expected bounded repeated polls: {}",
+        requests.len()
+    );
+}
+
+#[test]
+fn restart_waits_for_the_persisted_daily_deadline_unless_a_folder_changes() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let ids = fx.add_mappings(FIXTURE_DRIVE_FOLDERS);
+    // All the mappings finished exactly two hours before opening.
+    set_completed_checks(&fx, &ids, TimeDelta::hours(2));
     {
         let store = SqliteStateStore::open(&fx.state.join("state.sqlite")).unwrap();
+        let completed_at = (fx.clock.now_utc() - TimeDelta::hours(2)).to_rfc3339();
         for id in &ids {
             let mut mapping = store.get_mapping(id).unwrap().unwrap();
-            store
-                .update_mapping_schedule_interval(id, 300, &mapping.updated_at)
-                .unwrap();
-            mapping.last_run_completed_at = Some((start - TimeDelta::minutes(5)).to_rfc3339());
-            mapping.last_run_outcome = Some(RunOutcome::Success);
+            mapping.last_run_completed_at = Some(completed_at.clone());
             store.update_mapping_runtime(&mapping).unwrap();
         }
     }
     let (stop, stopped) = mpsc::channel::<()>();
-    let reply = r#"{"id":"test-root","mimeType":"application/vnd.google-apps.folder","trashed":false,"startPageToken":"frontier","newStartPageToken":"frontier","changes":[]}"#;
     let (feed, requests) = fake_server(
-        std::iter::repeat_with(move || (200, reply.into())),
+        std::iter::repeat_with(|| (503, "unavailable".into())),
         move || matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
     );
-    let launcher = Arc::new(FakeBisyncLauncher::new());
-    let (started, running) = mpsc::channel();
-    let (release, proceed) = mpsc::channel();
-    let proceed = Mutex::new(proceed);
-    let script = FakeLaunchScript {
-        // Normal success without an unchanged-check workdir proof. The
-        // scheduler must converge even when full runs cannot be skipped.
-        on_wait: Some(Arc::new(move || {
-            let _ = started.send(());
-            let _ = proceed
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10));
-        })),
-        ..Default::default()
-    };
-    for _ in 0..=SIMULATION_SECS / 12 {
-        launcher.push_script(script.clone());
-    }
-    fx.open_with_launcher(feed, launcher);
-    let inner = &fx.manager().inner;
-    {
-        let guard = inner.state.lock().unwrap();
-        assert!(
-            guard
-                .schedules
-                .values()
-                .all(|s| s.last_finished == start - TimeDelta::minutes(5))
-        );
-        assert!(guard.drive_watches.is_empty());
-        assert!(guard.skip_baselines.is_empty());
-    }
-
-    let durations = [12, 14, 18, 20, 22, 23, 24, 25, 26, 26, 27, 27, 28, 28, 28];
-    let mut job = 0;
-    let mut finish_at = None;
-    let mut poll_times = Vec::new();
-    let mut fallback_at_ten_minutes = Vec::new();
-    for second in 0..=SIMULATION_SECS {
-        fx.clock.set(start + TimeDelta::seconds(second));
-        if finish_at == Some(second) {
-            release.send(()).unwrap();
-            finish_at = None;
-        }
-        if finish_at.is_none() {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let busy = {
-                    let guard = inner.state.lock().unwrap();
-                    guard.worker_busy || !guard.job_queue.is_empty()
-                };
-                if !busy {
-                    break;
-                }
-                if running.recv_timeout(Duration::from_millis(5)).is_ok() {
-                    finish_at = Some(second + durations[job % durations.len()]);
-                    job += 1;
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "worker stalled at second {second}"
-                );
-            }
-        }
-
-        // Keep the production order: local samples, mapping admission, then
-        // account poll selection. The real worker holds its account lock
-        // through each blocked fake bisync and until the run is committed.
-        fx.sample_local();
-        fx.tick();
-        if fx.poll_live() {
-            poll_times.push(second);
-        }
-        if second == 600 {
-            let guard = inner.state.lock().unwrap();
-            let slots = hourly_slots(&guard.store.list_mappings().unwrap());
-            for row in build_snapshot(&guard, fx.clock.as_ref()).unwrap().mappings {
-                if let Some(reason) = row.change_watch_unavailable_reason {
-                    fallback_at_ten_minutes.push((row.id, reason));
-                } else if row
-                    .next_poll_at
-                    .is_none_or(|due| due.timestamp().rem_euclid(3600) != slots[&row.id])
-                {
-                    fallback_at_ten_minutes
-                        .push((row.id, format!("{:?}, no hourly slot", row.execution)));
-                }
-            }
-        }
-    }
-    // A red run may still be in bisync. Release it before joining the worker.
-    drop(release);
-    fx.idle();
-    let histories: Vec<_> = ids
+    let start = fx.clock.now_utc();
+    fx.open(feed);
+    fx.sample_local();
+    let snapshot = fx.manager().snapshot();
+    let first = snapshot
+        .mappings
         .iter()
-        .map(|id| (id, fx.manager().list_recent_run_history(id, 30).unwrap()))
+        .min_by_key(|row| row.next_poll_at)
+        .unwrap()
+        .id
+        .clone();
+    let mut due: Vec<_> = snapshot
+        .mappings
+        .iter()
+        .map(|row| row.next_poll_at.unwrap())
         .collect();
+    due.sort_unstable();
+    assert_eq!(due[0], start + TimeDelta::hours(22));
+    assert!(
+        due.windows(2)
+            .all(|pair| pair[1] - pair[0] == TimeDelta::minutes(2))
+    );
+    fx.advance(TimeDelta::hours(21));
+    assert!(fx.poll_live());
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 0);
+    let edited = ids.iter().find(|id| **id != first).unwrap();
+    let root = fx
+        .manager()
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .store
+        .get_mapping(edited)
+        .unwrap()
+        .unwrap()
+        .local_binding
+        .resolved_path();
+    *fx.journal.edited_root.lock().unwrap() = Some(root);
+    fx.journal.revision.fetch_add(1, Ordering::SeqCst);
+    fx.sample_local();
+    fx.advance(TimeDelta::seconds(45));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(fx.manager().list_runs(edited).unwrap().len(), 1);
+    fx.clock
+        .set(start + TimeDelta::hours(22) - TimeDelta::seconds(1));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 1);
+    fx.advance(TimeDelta::seconds(1));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), 2);
+    assert_eq!(fx.manager().list_runs(&first).unwrap().len(), 1);
     fx.close();
     drop(stop);
-    let request_count = requests.join().unwrap().len();
-    let mut repeats = Vec::new();
-    for (id, history) in histories {
-        let mut chronological = history.iter().rev();
-        let Some(RunHistoryEntry::Engine(first)) = chronological.next() else {
-            panic!("{id} did not run a full sync: {history:?}");
-        };
-        assert_eq!(first.mode, "normal");
-        assert_eq!(first.outcome_kind.as_deref(), Some("success"));
-        let finished: DateTime<Utc> = first.finished_at.as_ref().unwrap().parse().unwrap();
-        assert!(start + TimeDelta::seconds(SIMULATION_SECS) >= finished + TimeDelta::minutes(30));
-        for entry in chronological {
-            let at: DateTime<Utc> = match entry {
-                RunHistoryEntry::Engine(run) => &run.started_at,
-                RunHistoryEntry::Skipped(check) => &check.checked_at,
-            }
-            .parse()
-            .unwrap();
-            if at < finished + TimeDelta::minutes(30) {
-                repeats.push((id, at - finished));
-            }
-        }
+    assert!(!requests.join().unwrap().is_empty());
+}
+
+#[test]
+fn drive_feed_log_retains_the_last_64_errors() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let (feed, requests) = server(&[]);
+    fx.open(feed);
+    let inner = &fx.manager().inner;
+    let start = fx.clock.now_utc();
+    for second in 0..66 {
+        fx.clock.set(start + TimeDelta::seconds(second));
+        record_feed_error(
+            inner,
+            &mut inner.state.lock().unwrap(),
+            &fx.account,
+            &FeedError::Http(503),
+        );
     }
-    let repeated_mappings = repeats
-        .iter()
-        .map(|(id, _)| *id)
-        .collect::<BTreeSet<_>>()
-        .len();
-    assert!(
-        fallback_at_ten_minutes.is_empty() && repeats.is_empty() && !poll_times.is_empty(),
-        "missing hourly slots at 10min: {fallback_at_ten_minutes:?}; {} early rechecks across {repeated_mappings} mappings; {job} bisyncs; Drive watch turns at {poll_times:?}, {request_count} total requests",
-        repeats.len()
+    let path = fx.state.join("diagnostics/drive-feed.log");
+    let log = fs::read_to_string(&path).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 64);
+    assert_eq!(
+        lines[0]
+            .split('\t')
+            .next()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap(),
+        start + TimeDelta::seconds(2)
     );
+    assert_eq!(
+        lines[63]
+            .split('\t')
+            .next()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap(),
+        start + TimeDelta::seconds(65)
+    );
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(requests.join().unwrap().is_empty());
+}
+
+#[test]
+fn rejected_cursor_schedules_one_reconciliation_after_reset() {
+    let Some(mut fx) = Fixture::new() else { return };
+    let ids = fx.add_mappings(3);
+    set_completed_checks(&fx, &ids, TimeDelta::hours(2));
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (410, "opaque error"),
+        (200, r#"{"startPageToken":"replacement"}"#),
+        (200, r#"{"newStartPageToken":"replacement","changes":[]}"#),
+    ]);
+    fx.open(feed);
+    fx.seed_drive_cursor();
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(45));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), ids.len());
+    fx.advance(TimeDelta::seconds(45));
+    assert!(fx.poll_live());
+    fx.advance(TimeDelta::seconds(45));
+    fx.tick();
+    fx.idle();
+    assert_eq!(fx.runs(), ids.len());
+    let inner = &fx.manager().inner;
+    let guard = inner.state.lock().unwrap();
+    assert_eq!(
+        guard
+            .store
+            .drive_change_cursor(&fx.account)
+            .unwrap()
+            .as_deref(),
+        Some("replacement")
+    );
+    for id in ids {
+        assert_eq!(guard.store.drive_change_version(&id).unwrap(), 1);
+    }
+    assert_eq!(requests.join().unwrap().len(), 4);
 }
 
 #[test]
@@ -2356,7 +2565,7 @@ fn observes_only_fresh_bearers_and_backs_off_once_per_account() {
             .as_deref(),
         Some("frontier")
     );
-    assert_eq!(guard.store.drive_change_version(&fx.mapping).unwrap(), 4);
+    assert_eq!(guard.store.drive_change_version(&fx.mapping).unwrap(), 1);
 
     let requests = requests.join().unwrap();
     for (req, bearer) in requests.iter().zip([

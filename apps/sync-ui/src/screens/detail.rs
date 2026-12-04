@@ -565,14 +565,19 @@ fn render_detail(
     let ctrl_sched = ctrl.clone();
     let id_sched = m.id.clone();
     let current_sched_val = m.schedule_minutes.to_string();
-    let sched_label = format!("Every {} minutes", m.schedule_minutes);
+    let sched_label = match m.schedule_minutes {
+        60 => "Every hour".to_owned(),
+        1440 => "Every 24 hours".to_owned(),
+        minutes => format!("Every {minutes} minutes"),
+    };
     let sched_select = select()
-        .accessibility_label("Fallback schedule")
+        .accessibility_label("Safety check")
         .items(vec![
             SelectItem::new("5", "Every 5 minutes"),
             SelectItem::new("15", "Every 15 minutes"),
             SelectItem::new("30", "Every 30 minutes"),
-            SelectItem::new("60", "Every 60 minutes"),
+            SelectItem::new("60", "Every hour"),
+            SelectItem::new("1440", "Every 24 hours"),
         ])
         .value(SelectValue::from(current_sched_val))
         .trigger(
@@ -661,83 +666,72 @@ fn render_detail(
     }
     let watch = m.change_watch.as_ref();
     let fallback_reason = m.change_watch_unavailable_reason.as_ref();
-    let watch_rows = if scheduling == "Automatic sync on"
-        && (watch.is_some() || fallback_reason.is_some())
-    {
-        let pending = watch
-            .and_then(|watch| watch.pending_at)
-            .map(|_| text(CHANGE_NOTICED_LABEL).text_color(p.fg).into_element());
-        let cadence = match fallback_reason {
-            Some(reason) => view()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text(format!("Fallback check every {} min", m.schedule_minutes))
-                        .text_color(p.fg),
-                )
-                .child(text(reason.clone()).text_color(p.muted))
-                .into_element(),
-            None => text("Watching for changes · safety check about every hour, at its own time")
-                .text_color(p.fg)
-                .into_element(),
-        };
-        let check_times = watch.map(|watch| {
-            let check_label = |at: Option<chrono::DateTime<chrono::Utc>>| {
-                at.map(|at| {
-                    at.with_timezone(&chrono::Local)
-                        .format("%b %-d, %-I:%M:%S %p")
-                        .to_string()
-                })
-                .unwrap_or_else(|| "Not yet checked".to_owned())
+    let watch_rows =
+        if scheduling == "Automatic sync on" && (watch.is_some() || fallback_reason.is_some()) {
+            let pending = watch
+                .and_then(|watch| watch.pending_at)
+                .map(|_| text(CHANGE_NOTICED_LABEL).text_color(p.fg).into_element());
+            let cadence = match fallback_reason {
+                Some(reason) => text(reason.clone()).text_color(p.muted).into_element(),
+                None => text("Watching for changes").text_color(p.fg).into_element(),
             };
-            view()
-                .flex_col()
-                .gap(px(KV_ROW_GAP))
-                .child(kv_row(
-                    "Last check on this Mac",
-                    text(check_label(watch.local_checked_at))
-                        .text_color(p.fg)
-                        .into_element(),
-                ))
-                .child(kv_row(
-                    "Last Google Drive check",
-                    text(check_label(watch.drive_checked_at))
-                        .text_color(p.fg)
-                        .into_element(),
-                ))
-                .into_element()
-        });
-        Some(
-            view()
-                .flex_col()
-                .gap(px(KV_ROW_GAP))
-                .child(kv_row(
-                    "Changes",
-                    view()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(pending)
-                        .child(cadence),
-                ))
-                .children(check_times)
-                .into_element(),
-        )
-    } else {
-        None
-    };
+            let check_times = watch.map(|watch| {
+                let check_label = |at: Option<chrono::DateTime<chrono::Utc>>| {
+                    at.map(|at| {
+                        at.with_timezone(&chrono::Local)
+                            .format("%b %-d, %-I:%M:%S %p")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "Not yet checked".to_owned())
+                };
+                view()
+                    .flex_col()
+                    .gap(px(KV_ROW_GAP))
+                    .child(kv_row(
+                        "Last check on this Mac",
+                        text(check_label(watch.local_checked_at))
+                            .text_color(p.fg)
+                            .into_element(),
+                    ))
+                    .child(kv_row(
+                        "Last Google Drive check",
+                        text(check_label(watch.drive_checked_at))
+                            .text_color(p.fg)
+                            .into_element(),
+                    ))
+                    .into_element()
+            });
+            Some(
+                view()
+                    .flex_col()
+                    .gap(px(KV_ROW_GAP))
+                    .child(kv_row(
+                        "Changes",
+                        view()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(pending)
+                            .child(cadence),
+                    ))
+                    .children(check_times)
+                    .into_element(),
+            )
+        } else {
+            None
+        };
     let schedule_card = card()
         .flex_1()
         .child(card_title("Schedule"))
         .child(view().flex_col().gap(px(KV_ROW_GAP))
         .child(kv_row(
-            "Fallback schedule",
+            "Safety check",
             view()
                 .flex_col()
                 .items_start()
                 .gap(px(4.0))
                 .child(sched_select)
                 .child(
-                    text("Used when live watching is unavailable.")
+                    text("Detected changes can sync sooner.")
                         .text_size(px(S_SMALL))
                         .text_color(p.muted),
                 ),
@@ -751,6 +745,12 @@ fn render_detail(
         .child(kv_row("Next check", next_check))
         .child(kv_row("Last run", last_run))
         )
+        .children(m.drive_feed_error.as_ref().map(|error| {
+            kv_row(
+                "Latest Google Drive check error",
+                text(error.clone()).text_color(p.muted).into_element(),
+            )
+        }))
         .children(watch_rows)
         .child(view().pt(px(6.0)).child(section_label("Protection")))
         .child(view().flex_col().gap(px(KV_ROW_GAP))

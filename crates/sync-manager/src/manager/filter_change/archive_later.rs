@@ -1454,7 +1454,7 @@ pub(super) fn run(migration: &Migration<'_>, restore: bool, lock: QueuedAccountL
                 mapping.last_run_completed_at = Some(now.clone());
                 if let Some(schedule) = guard.schedules.get_mut(id) {
                     schedule.finish(inner.clock.now_utc(), true, STOPPED_DETAIL);
-                    schedule.hint_at = None;
+                    schedule.hint = None;
                 }
                 guard.store.update_mapping_runtime(&mapping)?;
                 inner.event_bus.publish_event(ManagerEvent::ArchiveStopped {
