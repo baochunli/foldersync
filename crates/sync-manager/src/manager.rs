@@ -4966,6 +4966,9 @@ impl SyncManager {
         paused: bool,
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        // Prepare the fallible view before writing the setting, then publish only
+        // after the new intent is durable.
+        let snapshot = build_snapshot_with_scheduling(&guard, self.inner.clock.as_ref(), paused)?;
         guard
             .store
             .set_scheduling_paused(&guard.device.id, paused)?;
@@ -4977,7 +4980,7 @@ impl SyncManager {
             control.cancel();
         }
         self.inner.worker_cv.notify_all();
-        let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
+        let snapshot = publish_built_snapshot(&self.inner, &mut guard, snapshot, true);
         Ok(CommandAcceptance {
             outcome: CommandOutcome::SchedulingPauseUpdated { paused },
             snapshot,
@@ -8591,12 +8594,19 @@ fn recovery_change_blocker(
 }
 
 fn build_snapshot(guard: &SharedState, clock: &dyn Clock) -> Result<StatusSnapshot, ManagerError> {
+    build_snapshot_with_scheduling(guard, clock, guard.scheduling_paused)
+}
+
+fn build_snapshot_with_scheduling(
+    guard: &SharedState,
+    clock: &dyn Clock,
+    scheduling_paused: bool,
+) -> Result<StatusSnapshot, ManagerError> {
     let store = &guard.store;
     let state_dir = store
         .path()
         .parent()
         .expect("database is inside the state directory");
-    let scheduling_paused = guard.scheduling_paused;
     let mappings = store.list_mappings()?;
     let slots = check_offsets(&mappings);
     let now = clock.now_utc();
@@ -9029,9 +9039,20 @@ fn publish_snapshot(
     guard: &mut SharedState,
     update_finder: bool,
 ) -> Result<Arc<StatusSnapshot>, ManagerError> {
+    let snap = build_snapshot(guard, inner.clock.as_ref())?;
+    Ok(publish_built_snapshot(inner, guard, snap, update_finder))
+}
+
+fn publish_built_snapshot(
+    inner: &ManagerInner,
+    guard: &mut SharedState,
+    mut snap: StatusSnapshot,
+    update_finder: bool,
+) -> Arc<StatusSnapshot> {
     guard.snapshot_seq += 1;
+    snap.sequence = guard.snapshot_seq;
     guard.last_space_snapshot = inner.clock.now_utc();
-    let snap = Arc::new(build_snapshot(guard, inner.clock.as_ref())?);
+    let snap = Arc::new(snap);
     guard.latest_snapshot = Arc::clone(&snap);
     inner.event_bus.publish_snapshot(Arc::clone(&snap));
     inner
@@ -9043,7 +9064,7 @@ fn publish_snapshot(
     if update_finder && let Err(err) = inner.finder_writer.write_snapshot(&snap) {
         eprintln!("Warning: failed to publish Finder status.json: {err}");
     }
-    Ok(snap)
+    snap
 }
 
 fn drive_mapping_paths(
@@ -10670,31 +10691,55 @@ fn record_terminal_db_error_locked(
     guard.last_terminal_error = Some((db_err.cause(), db_err.next_step()));
 }
 
-fn abort_before_spawn_locked(inner: &ManagerInner, guard: &mut SharedState, mut run: RunRecord) {
+#[derive(Clone, Copy)]
+enum PreSpawnAbort {
+    Stop,
+    SchedulingPaused,
+}
+
+fn abort_before_spawn_locked(
+    inner: &ManagerInner,
+    guard: &mut SharedState,
+    mut run: RunRecord,
+    abort: PreSpawnAbort,
+) {
     let now = inner.clock.now_rfc3339();
-    guard.active_run = None;
-    run.status = "stopped".into();
+    let (status, outcome, detail) = match abort {
+        PreSpawnAbort::Stop => ("stopped", "stopped", STOPPED_DETAIL),
+        PreSpawnAbort::SchedulingPaused => (
+            "canceled",
+            "canceled_before_spawn",
+            "Scheduling was paused before sync started.",
+        ),
+    };
+    run.status = status.into();
     run.finished_at = Some(now.clone());
-    run.outcome_kind = Some("stopped".into());
-    run.outcome_detail = Some(STOPPED_DETAIL.into());
+    run.outcome_kind = Some(outcome.into());
+    run.outcome_detail = Some(detail.into());
     run.last_verified_phase = "aborted_pre_spawn".to_string();
 
     let updated_mapping = match guard.store.get_mapping(&run.mapping_id) {
         Ok(Some(mut mapping)) => {
-            mapping.state = apply_event(
-                mapping.state,
-                ObservedEvent::RunFinished(RunOutcome::Stopped),
-            )
-            .state;
-            mapping.last_run_id = Some(run.id.clone());
-            mapping.last_run_outcome = Some(RunOutcome::Stopped);
-            mapping.last_run_completed_at = Some(now.clone());
-            mapping.last_run_summary_text = Some(STOPPED_DETAIL.into());
+            match abort {
+                PreSpawnAbort::Stop => {
+                    mapping.state = apply_event(
+                        mapping.state,
+                        ObservedEvent::RunFinished(RunOutcome::Stopped),
+                    )
+                    .state;
+                    mapping.last_run_id = Some(run.id.clone());
+                    mapping.last_run_outcome = Some(RunOutcome::Stopped);
+                    mapping.last_run_completed_at = Some(now.clone());
+                    mapping.last_run_summary_text = Some(detail.into());
+                }
+                PreSpawnAbort::SchedulingPaused => mapping.state.execution = Execution::Idle,
+            }
             mapping.updated_at = now.clone();
             Some(mapping)
         }
         Ok(None) => None,
         Err(db_err) => {
+            guard.active_run = None;
             eprintln!("Error loading mapping for pre-spawn abort commit: {db_err}");
             record_terminal_db_error_locked(guard, &run.mapping_id, db_err);
             inner.idle_cv.notify_all();
@@ -10707,6 +10752,7 @@ fn abort_before_spawn_locked(inner: &ManagerInner, guard: &mut SharedState, mut 
         .store
         .commit_run_terminal(&run, updated_mapping.as_ref(), None)
     {
+        guard.active_run = None;
         eprintln!(
             "Error committing pre-spawn abort for `{}`: {db_err}",
             run.id
@@ -10716,7 +10762,10 @@ fn abort_before_spawn_locked(inner: &ManagerInner, guard: &mut SharedState, mut 
         return;
     }
 
-    if let Some(schedule) = guard.schedules.get_mut(&run.mapping_id) {
+    guard.active_run = None;
+    if matches!(abort, PreSpawnAbort::Stop)
+        && let Some(schedule) = guard.schedules.get_mut(&run.mapping_id)
+    {
         schedule.finish(inner.clock.now_utc(), false, run.id.as_str());
         schedule.quota_retry_at = run.retry_not_before;
         schedule.hint = None;
@@ -10725,7 +10774,7 @@ fn abort_before_spawn_locked(inner: &ManagerInner, guard: &mut SharedState, mut 
     inner.event_bus.publish_event(ManagerEvent::RunFinished {
         mapping_id: run.mapping_id,
         run_id: run.id,
-        outcome: "stopped".into(),
+        outcome: outcome.into(),
         timestamp: now,
     });
     inner.idle_cv.notify_all();
@@ -10935,6 +10984,14 @@ fn launch_cancelled(guard: &SharedState, run_id: &RunId) -> bool {
             .active_run
             .as_ref()
             .is_none_or(|active| &active.run_id != run_id || active.stop_requested)
+}
+
+fn pre_spawn_abort(guard: &SharedState, run_id: &RunId, automatic: bool) -> Option<PreSpawnAbort> {
+    if launch_cancelled(guard, run_id) {
+        Some(PreSpawnAbort::Stop)
+    } else {
+        (automatic && guard.scheduling_paused).then_some(PreSpawnAbort::SchedulingPaused)
+    }
 }
 
 fn inspect_resume_subset(
@@ -11307,6 +11364,14 @@ fn execute_prepared_job(
     automatic: bool,
     lock: QueuedAccountLock,
 ) {
+    let fail_before_spawn = |run: RunRecord, err| {
+        let mut guard = inner.state.lock().unwrap();
+        if let Some(abort) = pre_spawn_abort(&guard, &run.id, automatic) {
+            abort_before_spawn_locked(inner, &mut guard, run, abort);
+        } else {
+            finish_with_run_failure_locked(inner, &mut guard, run, err, "launch_error");
+        }
+    };
     let volume = observe_binding(inner.volume_probe.as_ref(), &prepared.mapping.local_binding);
     let control = inner
         .state
@@ -11332,8 +11397,8 @@ fn execute_prepared_job(
         Ok(drive) => drive,
         Err((event, err)) => {
             let mut guard = inner.state.lock().unwrap();
-            if launch_cancelled(&guard, &prepared.run.id) {
-                abort_before_spawn_locked(inner, &mut guard, prepared.run);
+            if let Some(abort) = pre_spawn_abort(&guard, &prepared.run.id, automatic) {
+                abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
             } else {
                 abort_endpoint_check_failed_locked(
                     inner,
@@ -11358,8 +11423,8 @@ fn execute_prepared_job(
         && !usable_bisync_workdir(&inner.state_dir, &prepared.run.workdir_path, true)
     {
         let mut guard = inner.state.lock().unwrap();
-        if launch_cancelled(&guard, &prepared.run.id) {
-            abort_before_spawn_locked(inner, &mut guard, prepared.run);
+        if let Some(abort) = pre_spawn_abort(&guard, &prepared.run.id, automatic) {
+            abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
         } else {
             finish_with_run_failure_locked(
                 inner,
@@ -11405,8 +11470,8 @@ fn execute_prepared_job(
             });
         if let Err((event, err)) = first_check {
             let mut guard = inner.state.lock().unwrap();
-            if launch_cancelled(&guard, &prepared.run.id) {
-                abort_before_spawn_locked(inner, &mut guard, prepared.run);
+            if let Some(abort) = pre_spawn_abort(&guard, &prepared.run.id, automatic) {
+                abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
             } else if automatic_resume
                 && event.is_none()
                 && !matches!(*err, ManagerError::AccountBusy { .. })
@@ -11436,15 +11501,14 @@ fn execute_prepared_job(
     let prepared_launch = match inner.launcher.prepare(&prepared.plan) {
         Ok(p) => p,
         Err(err) => {
-            finish_with_launch_error(inner, prepared.run, err);
+            fail_before_spawn(prepared.run, err);
             return;
         }
     };
     if prepared.plan.mode == RunMode::Normal
         && let Err(err) = seed_bisync_listing_backup(&inner.state_dir, &prepared.run.workdir_path)
     {
-        finish_with_launch_error(
-            inner,
+        fail_before_spawn(
             prepared.run,
             ManagerError::Io {
                 cause: format!("Could not save the sync listings before starting rclone: {err}"),
@@ -11567,8 +11631,8 @@ fn execute_prepared_job(
         Ok(None) => {}
         Err((event, err)) => {
             let mut guard = inner.state.lock().unwrap();
-            if launch_cancelled(&guard, &run.id) {
-                abort_before_spawn_locked(inner, &mut guard, run);
+            if let Some(abort) = pre_spawn_abort(&guard, &run.id, automatic) {
+                abort_before_spawn_locked(inner, &mut guard, run, abort);
             } else if automatic_resume
                 && event.is_none()
                 && !matches!(*err, ManagerError::AccountBusy { .. })
@@ -11652,10 +11716,10 @@ fn execute_prepared_job(
 
     let launched = {
         let mut guard = inner.state.lock().unwrap();
-        if launch_cancelled(&guard, &run.id) {
+        if let Some(abort) = pre_spawn_abort(&guard, &run.id, automatic) {
             drop(prepared_launch);
             drop(line_tx);
-            abort_before_spawn_locked(inner, &mut guard, run);
+            abort_before_spawn_locked(inner, &mut guard, run, abort);
             drop(guard);
             let _ = forwarder.join();
             return;

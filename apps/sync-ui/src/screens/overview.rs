@@ -161,7 +161,7 @@ fn render_overview(ctrl: AppController, snap: &UiSnapshot) -> View {
                     "Resume scheduling",
                     BtnKind::Default,
                     true,
-                    false,
+                    ctrl.scheduling_request.get().is_some() || ctrl.quitting.get(),
                     None,
                     None,
                     move || ctrl_resume_sched.send(UiCommand::SetSchedulingPaused(false)),

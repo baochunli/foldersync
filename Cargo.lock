@@ -2470,6 +2470,7 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-testing",
  "rclone-adapter",
+ "rusqlite",
  "sync-core",
  "sync-manager",
  "tempfile",

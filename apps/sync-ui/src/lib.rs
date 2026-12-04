@@ -41,8 +41,8 @@ use crate::manager_source::{ManagerSource, ManagerSourceConfig, UiControlEvent};
 use crate::screens::{
     AppController, accounts::accounts_view, activity::activity_view, activity::run_inspection_view,
     attention::attention_view, attention::recovery_view, detail::detail_view,
-    overview::overview_view, preferences::preferences_view, sidebar::sidebar_view,
-    wizard::wizard_view,
+    overview::overview_view, preferences::preferences_view, scheduling_toggle_label,
+    sidebar::sidebar_view, wizard::wizard_view,
 };
 use crate::system_actions::execute_system_action_on_main_thread;
 use crate::theme::{
@@ -243,10 +243,17 @@ pub fn App() -> impl IntoElement {
         let demo = Rc::new(DemoSource::default());
         (AppController::new_demo(demo), None)
     } else {
-        let mgr = Rc::new(ManagerSource::spawn_for_app(ManagerSourceConfig::default()));
-        (AppController::new_manager(Rc::clone(&mgr)), Some(mgr))
+        let mgr = Arc::new(ManagerSource::spawn_for_app(ManagerSourceConfig::default()));
+        (AppController::new_manager(Arc::clone(&mgr)), Some(mgr))
     };
+    app_view(ctrl, manager_for_updates, launched_at_login)
+}
 
+fn app_view(
+    ctrl: AppController,
+    manager_for_updates: Option<Arc<ManagerSource>>,
+    launched_at_login: bool,
+) -> impl IntoElement {
     // Keep-alive-on-close: closing the window hides it while the tray stays active (§3, §14).
     let win = main_window();
     win.on_close_press(move |_| {
@@ -275,7 +282,7 @@ pub fn App() -> impl IntoElement {
     // `blocking` and marshal every update onto the main thread via `run_on_main_thread` (HIGH #8, #14).
     if let Some(mgr) = manager_for_updates {
         mgr.check_notification_permission();
-        let mgr_for_notifications = Rc::clone(&mgr);
+        let mgr_for_notifications = Arc::clone(&mgr);
         let notification_listener = spawn(async move {
             loop {
                 let id = next_notification_press().await;
@@ -288,7 +295,7 @@ pub fn App() -> impl IntoElement {
         cleanup(move || notification_listener.cancel());
 
         let slot = mgr.ui_slot();
-        let mgr_for_sys = Rc::clone(&mgr);
+        let mgr_for_sys = Arc::clone(&mgr);
         let c_updates = ctrl.clone();
         let mut checked_initial_launch_visibility = false;
         let task = spawn(async move {
@@ -327,11 +334,17 @@ pub fn App() -> impl IntoElement {
                             request_id,
                             request,
                         } => {
-                            let mgr_reply = Rc::clone(&mgr_for_sys);
+                            let mgr_reply = Arc::clone(&mgr_for_sys);
                             spawn(async move {
                                 let outcome = execute_system_action_on_main_thread(request).await;
                                 mgr_reply.complete_system_action(request_id, outcome);
                             });
+                        }
+                        UiControlEvent::SchedulingPauseFinished { failed } => {
+                            c_updates.scheduling_request.set(None);
+                            if failed {
+                                bring_main_window_to_front();
+                            }
                         }
                         UiControlEvent::QuitDeferred => {
                             c_updates.quitting.set(false);
@@ -369,24 +382,35 @@ pub fn App() -> impl IntoElement {
     // No `on_click` handler so primary click opens the menu directly.
     {
         let c_tray = ctrl.clone();
+        let snapshot = ctrl.snapshot;
+        // NSH replaces the menu and its action IDs on each set_tray call.
+        let tray_content = computed(move || {
+            snapshot.with(|snap| {
+                (
+                    snap.attention_badge_count() > 0,
+                    snap.ready_mapping_count() == 0,
+                    snap.scheduling_paused,
+                    snap.tray_status_line(),
+                    snap.tray_tooltip(),
+                )
+            })
+        });
         effect(move || {
-            let snap = c_tray.snapshot.get();
+            let (needs_attention, sync_disabled, sched_paused, status_line, tip) =
+                tray_content.get();
             let quitting = c_tray.quitting.get();
-            let attn_count = snap.attention_badge_count();
-            let ready_count = snap.ready_mapping_count();
-            let sched_paused = snap.scheduling_paused;
+            let pending = c_tray.scheduling_request.get();
             let status_line = if quitting {
                 "Stopping…".to_owned()
             } else {
-                snap.tray_status_line()
+                status_line
             };
-            let tip = snap.tray_tooltip();
 
             let c_sync = c_tray.clone();
             let c_pause = c_tray.clone();
             let c_quit = c_tray.clone();
 
-            let tray_icon = if attn_count > 0 {
+            let tray_icon = if needs_attention {
                 TRAY_ATTENTION_ICON
             } else {
                 TRAY_ICON
@@ -398,16 +422,13 @@ pub fn App() -> impl IntoElement {
                     MenuItem::separator(),
                     MenuItem::new("Show window").on_select(bring_main_window_to_front),
                     MenuItem::new(SYNC_ALL_NOW_LABEL)
-                        .disabled(ready_count == 0 || quitting)
+                        .disabled(sync_disabled || quitting)
                         .on_select(move || {
                             c_sync.send(UiCommand::SyncReadyMappings);
                         }),
-                    MenuItem::new("Pause scheduling")
-                        .checked(sched_paused)
-                        .disabled(quitting)
-                        .on_select(move || {
-                            c_pause.send(UiCommand::SetSchedulingPaused(!sched_paused));
-                        }),
+                    MenuItem::new(scheduling_toggle_label(pending.unwrap_or(sched_paused)))
+                        .disabled(quitting || pending.is_some())
+                        .on_select(move || c_pause.toggle_scheduling()),
                     MenuItem::separator(),
                     MenuItem::new(if quitting {
                         "Stopping…"
@@ -714,6 +735,9 @@ pub fn App() -> impl IntoElement {
                 ),
         )
 }
+
+#[cfg(test)]
+mod scheduling_tests;
 
 #[cfg(test)]
 mod tests {

@@ -83,6 +83,9 @@ pub enum UiControlEvent {
         request_id: u64,
         request: SystemActionRequest,
     },
+    SchedulingPauseFinished {
+        failed: bool,
+    },
     QuitReady(ControlledShutdownOutcome),
     QuitDeferred,
 }
@@ -113,9 +116,10 @@ impl UiBridgeSlot {
         }
     }
 
-    fn publish_snapshot(&self, snap: UiSnapshot) {
+    fn publish_snapshot(&self, snap: UiSnapshot, control: Option<UiControlEvent>) {
         let mut g = self.inner.lock().unwrap();
         g.latest_snapshot = Some(Box::new(snap));
+        g.control_events.extend(control);
         self.cv.notify_all();
     }
 
@@ -743,6 +747,7 @@ struct WorkerState {
     raw_log: Vec<String>,
     status_notice: Option<String>,
     action_error: Option<String>,
+    scheduling_error: Option<String>,
     sign_in_error: Option<SignInFailure>,
     recovery_change_error: Option<(MappingId, String)>,
     device_id: String,
@@ -825,6 +830,7 @@ fn manager_worker_main(
         raw_log: Vec::new(),
         status_notice: None,
         action_error: None,
+        scheduling_error: None,
         sign_in_error: None,
         recovery_change_error: None,
         device_id: "this-mac".to_owned(),
@@ -897,12 +903,12 @@ fn manager_worker_main(
             {
                 refresh_real_catalog(&mut state);
             }
-            emit_snapshot(&mut state, None, &ui_slot, &latest_cached);
+            emit_snapshot(&mut state, None, &ui_slot, &latest_cached, None);
             start_wizard_check(&mut state);
         }
         Err(err) => {
             state.action_error = Some(format!("{} {}", err.cause(), err.next_step()));
-            emit_snapshot(&mut state, None, &ui_slot, &latest_cached);
+            emit_snapshot(&mut state, None, &ui_slot, &latest_cached, None);
         }
     }
 
@@ -916,7 +922,15 @@ fn manager_worker_main(
             match cmd {
                 WorkerCmd::Command(ui_cmd) => {
                     let check_local_path = matches!(&ui_cmd, UiCommand::WizardSetLocalPath(_));
+                    let changes_scheduling = matches!(&ui_cmd, UiCommand::SetSchedulingPaused(_));
                     let (nav, sys_req) = handle_ui_command(&mut state, ui_cmd);
+                    if changes_scheduling {
+                        let finished = UiControlEvent::SchedulingPauseFinished {
+                            failed: state.scheduling_error.is_some(),
+                        };
+                        emit_snapshot(&mut state, None, &ui_slot, &latest_cached, Some(finished));
+                        continue;
+                    }
                     if check_local_path {
                         if !state.wizard.local_path.is_empty() {
                             // Publish the path without waiting on any of the inventory probes.
@@ -925,7 +939,7 @@ fn manager_worker_main(
                                 cached.wizard = state.wizard.clone();
                                 cached.clone()
                             };
-                            ui_slot.publish_snapshot(pending);
+                            ui_slot.publish_snapshot(pending, None);
                         }
                         refresh_wizard_inventory(&mut state);
                     }
@@ -1136,7 +1150,7 @@ fn manager_worker_main(
                         Some(Ok(Some(run))) => {
                             let mapping_id = run.mapping_id;
                             load_inspected_run(&mut state, &mapping_id, &run_id);
-                            emit_snapshot(&mut state, None, &ui_slot, &latest_cached);
+                            emit_snapshot(&mut state, None, &ui_slot, &latest_cached, None);
                             ui_slot.push_control(UiControlEvent::ShowWindowAndNavigate(
                                 ScreenRoute::RunInspection { mapping_id, run_id },
                             ));
@@ -1213,7 +1227,7 @@ fn manager_worker_main(
                                     && let Some(run_id) = mgr.last_run_id(&mapping_id)
                                 {
                                     load_inspected_run(&mut state, &mapping_id, &run_id);
-                                    emit_snapshot(&mut state, None, &ui_slot, &latest_cached);
+                                    emit_snapshot(&mut state, None, &ui_slot, &latest_cached, None);
                                     ui_slot.push_control(UiControlEvent::ShowWindowAndNavigate(
                                         ScreenRoute::RunInspection { mapping_id, run_id },
                                     ));
@@ -1403,6 +1417,7 @@ fn manager_worker_main(
                 explicit_snap.as_deref(),
                 &ui_slot,
                 &latest_cached,
+                None,
             );
         }
         start_wizard_check(&mut state);
@@ -2057,6 +2072,7 @@ fn handle_ui_command(
     match cmd {
         UiCommand::DismissError => {
             state.action_error = None;
+            state.scheduling_error = None;
             (None, None)
         }
         UiCommand::PollFinderActions => (None, None),
@@ -2299,9 +2315,16 @@ fn handle_ui_command(
             (None, None)
         }
         UiCommand::SetSchedulingPaused(paused) => {
-            if let Some(mgr) = &state.mgr {
-                record_mgr_result(state, mgr.set_scheduling_paused(paused));
-            }
+            let action = if paused { "pause" } else { "resume" };
+            state.scheduling_error = match &state.mgr {
+                Some(mgr) => mgr.set_scheduling_paused(paused).err().map(|err| {
+                    eprintln!("Could not {action} scheduling: {err}");
+                    format!("Couldn't {action} scheduling. Try again.")
+                }),
+                None => Some(format!(
+                    "Couldn't {action} scheduling. Reopen FolderSync and try again."
+                )),
+            };
             (None, None)
         }
         UiCommand::MarkConflictsReviewed(id) => {
@@ -4033,6 +4056,9 @@ fn run_sign_in_failure(run: &RunRecord) -> Option<SignInFailure> {
 }
 
 fn run_outcome_sentence(run: &RunRecord) -> String {
+    if run.status == "canceled" {
+        return "Scheduling was paused before the sync started.".to_owned();
+    }
     let outcome = run.outcome_kind.as_deref().unwrap_or_default();
     if let Some(failure) = run_sign_in_failure(run) {
         return failure.cause().to_owned();
@@ -4065,6 +4091,9 @@ fn run_outcome_sentence(run: &RunRecord) -> String {
 }
 
 fn run_next_step(run: &RunRecord) -> String {
+    if run.status == "canceled" {
+        return "Resume scheduling when you're ready for automatic syncs to continue.".to_owned();
+    }
     if let Some(failure) = run_sign_in_failure(run) {
         return if failure.kind() == SignInFailureKind::Unknown {
             "1. Choose Reconnect and sign in to Google Drive again.".to_owned()
@@ -5867,10 +5896,11 @@ fn emit_snapshot(
     explicit_snap: Option<&StatusSnapshot>,
     ui_slot: &Arc<UiBridgeSlot>,
     latest_cached: &Arc<Mutex<UiSnapshot>>,
+    control: Option<UiControlEvent>,
 ) {
     let ui_snap = project_ui_snapshot(state, explicit_snap);
     *latest_cached.lock().unwrap() = ui_snap.clone();
-    ui_slot.publish_snapshot(ui_snap);
+    ui_slot.publish_snapshot(ui_snap, control);
 }
 
 fn project_ui_snapshot(
@@ -5879,7 +5909,11 @@ fn project_ui_snapshot(
 ) -> UiSnapshot {
     let Some(mgr) = &state.mgr else {
         let mut s = empty_loading_snapshot();
-        s.action_error = state.action_error.clone();
+        s.action_error = state
+            .action_error
+            .as_ref()
+            .or(state.scheduling_error.as_ref())
+            .cloned();
         s.sign_in_error = state.sign_in_error.clone();
         s.status_notice = state.status_notice.clone();
         return s;
@@ -6240,7 +6274,11 @@ fn project_ui_snapshot(
             && state.authorization_canceller.is_none(),
         can_reopen_authorization: state.authorization_url.is_some(),
         status_notice: state.status_notice.clone(),
-        action_error: state.action_error.clone(),
+        action_error: state
+            .action_error
+            .as_ref()
+            .or(state.scheduling_error.as_ref())
+            .cloned(),
         sign_in_error: state.sign_in_error.clone(),
     }
 }
@@ -6351,6 +6389,9 @@ fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Ton
         Some("drive_upload_limit") => ("Upload limit reached", Tone::Neutral, IconKind::Pause),
         Some("stopped") => ("Stopped", Tone::Neutral, IconKind::Stop),
         Some("first_sync_stopped") => ("First sync stopped", Tone::Neutral, IconKind::Stop),
+        Some("canceled_before_spawn") if status == "canceled" => {
+            ("Paused before starting", Tone::Neutral, IconKind::Pause)
+        }
         Some("interrupted" | "force_stopped" | "canceled_before_spawn") => {
             ("Interrupted", Tone::Err, IconKind::Octagon)
         }

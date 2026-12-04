@@ -986,6 +986,96 @@ fn interrupt_claimed_poll(fx: &Fixture, force_stop: bool) {
 }
 
 #[test]
+fn global_pause_holds_an_automatic_run_that_has_not_started() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    fx.initialize("notes");
+    let original = fx.manager.snapshot().mappings[0].last_run_id.clone();
+    let (preparing, preparing_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    fx.launcher.push_script(FakeLaunchScript {
+        on_prepare: Some(Arc::new(move |_| {
+            preparing.send(()).unwrap();
+            let _ = release_rx.lock().unwrap().recv_timeout(DEADLINE);
+        })),
+        ..Default::default()
+    });
+    fx.tick(300, &[]);
+    preparing_rx.recv_timeout(DEADLINE).unwrap();
+
+    let started = std::time::Instant::now();
+    let paused = fx.manager.set_scheduling_paused(true).unwrap();
+    let pause_elapsed = started.elapsed();
+    release.send(()).unwrap();
+    assert!(paused.snapshot.scheduling_paused);
+    assert!(pause_elapsed < Duration::from_secs(1), "{pause_elapsed:?}");
+    let snapshot = fx.idle();
+    assert_eq!(fx.launcher.launched_plans().len(), 1);
+    assert_eq!(snapshot.mappings[0].execution, Execution::Idle);
+    assert_eq!(snapshot.mappings[0].last_run_id, original);
+    assert_eq!(
+        snapshot.mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(snapshot.mappings[0].counters.open_recovery_cases, 0);
+    let runs = fx.manager.list_runs(&MappingId::new("notes")).unwrap();
+    assert_eq!(
+        runs[0].outcome_kind.as_deref(),
+        Some("canceled_before_spawn")
+    );
+    assert!(runs[0].child_pid.is_none());
+
+    fx.manager.set_scheduling_paused(false).unwrap();
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(301, &[]);
+    fx.idle();
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+}
+
+#[test]
+fn global_pause_keeps_previous_setting_when_snapshot_cannot_be_built() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    fx.initialize("notes");
+    let db = rusqlite::Connection::open(fx.temp.path().join("state/state.sqlite")).unwrap();
+    let state_json: String = db
+        .query_row(
+            "SELECT state_json FROM mappings WHERE id = 'notes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE mappings SET state_json = 'invalid' WHERE id = 'notes'",
+        [],
+    )
+    .unwrap();
+    let result = fx.manager.set_scheduling_paused(true);
+    let paused: bool = db
+        .query_row("SELECT scheduling_paused FROM devices", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    db.execute(
+        "UPDATE mappings SET state_json = ?1 WHERE id = 'notes'",
+        [state_json],
+    )
+    .unwrap();
+
+    assert!(result.is_err());
+    assert!(!paused);
+    assert!(!fx.manager.snapshot().scheduling_paused);
+    assert!(
+        fx.manager
+            .set_scheduling_paused(true)
+            .unwrap()
+            .snapshot
+            .scheduling_paused
+    );
+}
+
+#[test]
 fn sync_now_promotes_one_entry_and_global_pause_leaves_manual_jobs_alone() {
     let fx = Fixture::new();
     for id in ["alpha", "bravo", "charlie", "delta"] {

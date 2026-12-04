@@ -5,7 +5,7 @@ use nsh_base::{SelectValue, TreeEntry, TreeItem, tree};
 use nsh_core::prelude::*;
 
 use crate::contract::{DemoPreset, IconKind, ScreenRoute, UiCommand};
-use crate::screens::AppController;
+use crate::screens::{AppController, scheduling_toggle_label};
 use crate::theme::{
     BADGE_LINE_HEIGHT, BtnKind, NEUTRAL_HOVER, Palette, S_CAPTION, S_CARD_TITLE, S_TINY,
     SIDEBAR_WIDTH, W_BODY, W_STRONG, W_TITLE, app_button, brand_glyph, focus_ring, icon,
@@ -19,6 +19,11 @@ pub fn sidebar_view(ctrl: AppController) -> impl IntoElement {
     let ctrl_render = ctrl.clone();
     let ctrl_foot = ctrl.clone();
     let ctrl_demo = ctrl.clone();
+    let snapshot = ctrl.snapshot;
+    let paused = computed(move || snapshot.with(|snap| snap.scheduling_paused));
+    let running = computed(move || {
+        snapshot.with(|snap| snap.active_run.as_ref().map(|run| run.mapping_name.clone()))
+    });
 
     let items = vec![
         TreeItem::new("overview", "Overview"),
@@ -194,25 +199,8 @@ pub fn sidebar_view(ctrl: AppController) -> impl IntoElement {
             }
         }))
         // Sidebar footer: scheduling status & running mapping
-        .child(dynamic(move || {
-            let snap = ctrl_foot.snapshot.get();
-            let p = Palette::current();
-            let sched_text = if snap.scheduling_paused {
-                "Scheduling paused"
-            } else {
-                "Scheduling on"
-            };
-            let sched_icon = if snap.scheduling_paused {
-                IconKind::Pause
-            } else {
-                IconKind::Clock
-            };
-            let running_text = snap
-                .active_run
-                .as_ref()
-                .map(|r| format!("Running: {}", r.mapping_name));
-
-            let mut foot = view()
+        .child(
+            view()
                 .border_t_1()
                 .border_color(p.hair)
                 .pt(px(10.0))
@@ -221,48 +209,67 @@ pub fn sidebar_view(ctrl: AppController) -> impl IntoElement {
                 .mt(px(8.0))
                 .flex_col()
                 .gap(px(3.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(icon(sched_icon, 13.0, p.muted))
-                        .child(
-                            text(sched_text)
-                                .text_size(px(S_CAPTION))
-                                .text_color(p.muted),
-                        ),
-                );
-            let paused = snap.scheduling_paused;
-            let c_toggle = ctrl_foot.clone();
-            foot = foot.child(
-                app_button(
-                    if paused {
-                        "Resume scheduling"
+                .child(dynamic(move || {
+                    let confirmed = paused.get();
+                    let pending = ctrl_foot.scheduling_request.get();
+                    let sched_text = match pending {
+                        Some(true) => "Pausing scheduling…",
+                        Some(false) => "Resuming scheduling…",
+                        None if confirmed => "Scheduling paused",
+                        None => "Scheduling on",
+                    };
+                    let sched_icon = if confirmed {
+                        IconKind::Pause
                     } else {
-                        "Pause scheduling"
-                    },
-                    BtnKind::Ghost,
-                    true,
-                    false,
-                    None,
-                    None,
-                    move || c_toggle.send(UiCommand::SetSchedulingPaused(!paused)),
-                )
-                .test_id("toggle-scheduling"),
-            );
-            if let Some(rt) = running_text {
-                foot = foot.child(
+                        IconKind::Clock
+                    };
+                    let c_toggle = ctrl_foot.clone();
+                    view()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(sched_icon, 13.0, p.muted))
+                                .child(
+                                    text(sched_text)
+                                        .text_size(px(S_CAPTION))
+                                        .text_color(p.muted),
+                                ),
+                        )
+                        .child(
+                            app_button(
+                                scheduling_toggle_label(pending.unwrap_or(confirmed)),
+                                BtnKind::Ghost,
+                                true,
+                                pending.is_some() || ctrl_foot.quitting.get(),
+                                None,
+                                None,
+                                move || c_toggle.toggle_scheduling(),
+                            )
+                            .test_id("toggle-scheduling"),
+                        )
+                        .into_element()
+                }))
+                .child(dynamic(move || {
+                    let Some(name) = running.get() else {
+                        return view().into_element();
+                    };
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .child(icon(IconKind::Sync, 13.0, p.run))
-                        .child(text(rt).text_size(px(S_CAPTION)).text_color(p.muted)),
-                );
-            }
-            foot.into_element()
-        }))
+                        .child(
+                            text(format!("Running: {name}"))
+                                .text_size(px(S_CAPTION))
+                                .text_color(p.muted),
+                        )
+                        .into_element()
+                })),
+        )
 }
 
 fn demo_switcher_box(ctrl: AppController) -> impl IntoElement {

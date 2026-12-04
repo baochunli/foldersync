@@ -58,9 +58,10 @@ Keychain access again.
 With the same Developer ID signing identity and bundle ID, Keychain
 **Always Allow** and the **FolderSync Finder** setting normally carry over.
 
-Before replacing the app, choose **Pause scheduling**, let active runs
-finish, then choose **Quit FolderSync**. Moving the old bundle to the Trash
-keeps leftover files from invalidating the new app’s signature.
+Before replacing the app, choose **Quit FolderSync**. Quit stops scheduling
+automatically. If prompted, choose **Stop and quit** to request a clean stop.
+Wait for FolderSync to exit. Moving the old bundle to the Trash keeps
+leftover files from invalidating the new app’s signature.
 
 ```sh
 if [ -e /Applications/FolderSync.app ] || [ -L /Applications/FolderSync.app ]; then
