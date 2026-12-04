@@ -1198,7 +1198,7 @@ impl SqliteStateStore {
                     last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                     first_sync_total_files, files_already_present, first_sync_total_bytes,
                     first_sync_bytes_copied, retry_not_before
-             FROM runs WHERE generation_id = ?1 AND finished_at IS NOT NULL
+             FROM runs WHERE generation_id = ?1 AND finished_at IS NOT NULL AND status <> 'canceled'
                AND (child_pid IS NOT NULL OR last_verified_phase IN
                     ('pre_spawn_endpoint_check_failed', 'aborted_pre_spawn'))
              ORDER BY rowid DESC LIMIT 8",
@@ -1880,7 +1880,8 @@ impl SqliteStateStore {
             .map_err(|e| storage_err("Failed to collect recent runs for mapping", e))
     }
 
-    /// Returns only the single newest run for `mapping_id` (O(1) index probe via `LIMIT 1`).
+    /// Returns the newest run for `mapping_id` that can represent engine state.
+    /// Skipped checks and attempts held by a scheduling pause remain in history.
     pub fn get_latest_run_for_mapping(
         &self,
         mapping_id: &MappingId,
@@ -1895,7 +1896,7 @@ impl SqliteStateStore {
                         last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present, first_sync_total_bytes,
                         first_sync_bytes_copied, retry_not_before
-                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged'
+                 FROM runs WHERE mapping_id = ?1 AND status <> 'skipped_unchanged' AND status <> 'canceled'
                  ORDER BY started_at DESC, rowid DESC LIMIT 1",
                 params![mapping_id.as_str()],
                 Self::map_run_row,

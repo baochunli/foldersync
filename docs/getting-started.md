@@ -53,9 +53,10 @@ Start with one small folder.**
    can build and install it without an Apple account. Each rebuild changes
    the ad hoc signature, so expect macOS to ask for Keychain access again.
 
-3. Quit any running copy of FolderSync, then install the bundle in Applications
-   and open it. Moving the old bundle to the Trash first keeps leftover files
-   from invalidating the new app’s signature.
+3. If FolderSync is running, follow the Quit step under
+   [Update FolderSync](#update-foldersync). Then install the bundle in
+   Applications and open it. Moving the old bundle to the Trash first keeps
+   leftover files from invalidating the new app’s signature.
 
    ```sh
    if [ -e /Applications/FolderSync.app ] || [ -L /Applications/FolderSync.app ]; then
@@ -238,14 +239,16 @@ folder.
 
 ## Update FolderSync
 
-1. Choose **Pause scheduling** and wait for active runs to finish. Choose
-   **Quit FolderSync** from the menu bar.
+1. Choose **Quit FolderSync** from the menu bar. Quit stops scheduling
+   automatically. If prompted, choose **Stop and quit** to request a clean
+   stop. Wait for FolderSync to exit.
 2. Update your checkout. From the repository root, run
    `scripts/fetch-rclone.sh` and then `packaging/build-app.sh` again.
 3. After the build succeeds, repeat the install block above to move the old
    bundle to the Trash and open the rebuilt app.
 4. If macOS asks for Keychain access again, choose **Always Allow**. Check
-   your mappings, then choose **Resume scheduling** when you're ready.
+   your mappings. If scheduling was already paused, choose
+   **Resume scheduling** when you're ready.
 
 ## Uninstall FolderSync
 
