@@ -57,6 +57,12 @@ pub struct FirstSyncProgress {
     pub total_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveFeedErrorSnapshot {
+    pub at: DateTime<Utc>,
+    pub message: String,
+}
+
 /// Immutable per-mapping view published in [`StatusSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingStatusSnapshot {
@@ -106,7 +112,7 @@ pub struct MappingStatusSnapshot {
     #[serde(default)]
     pub change_watch_unavailable_reason: Option<String>,
     #[serde(default)]
-    pub drive_feed_error: Option<String>,
+    pub drive_feed_error: Option<DriveFeedErrorSnapshot>,
     pub active_generation_id: Option<GenerationId>,
     pub active_generation_fingerprint: Option<String>,
     pub last_run_id: Option<RunId>,

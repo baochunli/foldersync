@@ -4229,8 +4229,13 @@ fn make_mapping(
             local_checked_at: Some(chrono::Utc::now()),
             drive_checked_at: Some(chrono::Utc::now()),
         }),
-        drive_feed_error: (id == "family")
-            .then(|| "Google Drive returned an error during the change check. (HTTP 503)".into()),
+        drive_feed_error: (id == "family").then(|| {
+            sync_manager::snapshot::DriveFeedErrorSnapshot {
+                at: chrono::Utc::now() - chrono::TimeDelta::minutes(3),
+                message: "Google Drive returned an error during the change check. (HTTP 503)"
+                    .into(),
+            }
+        }),
         change_watch_unavailable_reason: (id == "family")
             .then(|| "Google Drive changes can't be watched for shared drives.".to_owned()),
         scheduling_enabled: state.readiness() == Readiness::Ready,

@@ -44,13 +44,15 @@ test("Detail shows the safety check and latest Drive feed error", async () => {
   const app = await open(".", DESKTOP);
   await app.press("id:open-detail-documents");
   expect(app.texts()).toContain("Watching for changes");
+  expect(app.texts().some((text) => text.startsWith("Last Google Drive check failed"))).toBe(false);
   expect(app.texts()).toContain("Detected changes can sync sooner.");
   expect(app.texts()).toContain("Last completed at 14:38");
 
   await app.press("id:nav-overview");
   await app.press("id:open-detail-family");
-  expect(app.texts()).toContain("Latest Google Drive check error");
-  expect(app.texts()).toContain("Google Drive returned an error during the change check. (HTTP 503)");
+  expect(app.texts().some((text) =>
+    /^Last Google Drive check failed at \d{1,2}:\d{2} [AP]M\..*\(HTTP 503\)$/.test(text)
+  )).toBe(true);
   expect(app.texts()).toContain("Google Drive changes can't be watched for shared drives.");
 });
 

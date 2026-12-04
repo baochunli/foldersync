@@ -1492,8 +1492,8 @@ fn failing_drive_feed_does_not_dirty_fifteen_folders() {
         row.id == fx.mapping
             && row
                 .drive_feed_error
-                .as_deref()
-                .is_some_and(|error| error.contains("HTTP 503"))
+                .as_ref()
+                .is_some_and(|error| error.message.contains("HTTP 503"))
     }));
     let connection = rusqlite::Connection::open(fx.state.join("state.sqlite")).unwrap();
     let mut starts = Vec::new();
@@ -2497,6 +2497,60 @@ fn removing_mapping_cancels_in_flight_unchanged_check_without_errors() {
     assert!(matches!(check, Err(ProcessError::Canceled)), "{check:?}");
     assert_eq!(fx.runs(), 1);
     assert_eq!(fx.artifacts(), artifacts);
+}
+
+#[test]
+fn successful_drive_checks_clear_the_displayed_error() {
+    let Some(mut fx) = Fixture::new() else {
+        return;
+    };
+    let (feed, requests) = server(&[
+        (200, ROOT),
+        (429, ""),
+        (200, CLEAN),
+        (200, ROOT),
+        (401, ""),
+        (200, ROOT),
+        (200, CLEAN),
+    ]);
+    fx.open(feed);
+    fx.seed_drive_cursor();
+    let inner = &fx.manager().inner;
+    let displayed_error = || {
+        build_snapshot(&inner.state.lock().unwrap(), fx.clock.as_ref())
+            .unwrap()
+            .mappings
+            .remove(0)
+            .drive_feed_error
+    };
+
+    assert!(fx.poll_live());
+    let error = displayed_error().unwrap();
+    assert_eq!(error.at, fx.clock.now_utc());
+    assert!(error.message.contains("HTTP 429"));
+    fx.advance(WATCH_POLL_INTERVAL * 2);
+    assert!(fx.poll_live());
+    assert!(
+        displayed_error().is_none(),
+        "a successful live poll clears its error"
+    );
+
+    let control = ProcessControl::default();
+    let drive = inner.accounts.locked_drive(&fx.account, &control).unwrap();
+    assert_eq!(observe_remote(inner, &drive, &fx.mapping), None);
+    let error = displayed_error().unwrap();
+    assert_eq!(error.at, fx.clock.now_utc());
+    assert!(error.message.contains("HTTP 401"));
+    assert_eq!(observe_remote(inner, &drive, &fx.mapping), Some(0));
+    assert!(
+        displayed_error().is_none(),
+        "a successful inline observation clears its error"
+    );
+
+    assert_eq!(requests.join().unwrap().len(), 7);
+    let log = fs::read_to_string(fx.state.join("diagnostics/drive-feed.log")).unwrap();
+    assert!(log.contains("\t429\t"));
+    assert!(log.contains("\t401\t"));
 }
 
 #[test]

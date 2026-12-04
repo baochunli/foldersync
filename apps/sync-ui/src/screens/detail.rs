@@ -746,10 +746,9 @@ fn render_detail(
         .child(kv_row("Last run", last_run))
         )
         .children(m.drive_feed_error.as_ref().map(|error| {
-            kv_row(
-                "Latest Google Drive check error",
-                text(error.clone()).text_color(p.muted).into_element(),
-            )
+            let time = error.at.with_timezone(&chrono::Local).format("%-I:%M %p");
+            text(format!("Last Google Drive check failed at {time}. {}", error.message))
+                .text_color(p.muted)
         }))
         .children(watch_rows)
         .child(view().pt(px(6.0)).child(section_label("Protection")))

@@ -528,7 +528,7 @@ pub struct MappingSnapshot {
     pub next_check: Option<ScheduledCheck>,
     pub change_watch: Option<sync_manager::snapshot::ChangeWatchSnapshot>,
     pub change_watch_unavailable_reason: Option<String>,
-    pub drive_feed_error: Option<String>,
+    pub drive_feed_error: Option<sync_manager::snapshot::DriveFeedErrorSnapshot>,
     pub included_subfolders: usize,
     pub total_subfolders: usize,
     pub included_size_label: String,

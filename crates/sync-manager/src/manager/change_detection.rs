@@ -30,11 +30,18 @@ fn record_feed_error(
         return;
     }
     let (kind, status, message) = error.diagnostic();
+    let at = inner.clock.now_utc();
     let detail = status.map_or_else(
         || message.to_owned(),
         |code| format!("{message} (HTTP {code})"),
     );
-    guard.drive_feed_errors.insert(account.clone(), detail);
+    guard.drive_feed_errors.insert(
+        account.clone(),
+        DriveFeedErrorSnapshot {
+            at,
+            message: detail,
+        },
+    );
     let root = &inner.state_dir;
     let path = root.join("diagnostics/drive-feed.log");
     let result = (|| {
@@ -64,7 +71,8 @@ fn record_feed_error(
             .skip(old_count.saturating_sub(RETAINED_ERRORS - 1))
             .collect();
         let status = status.map_or_else(|| "-".to_owned(), |code| code.to_string());
-        let line = format!("{}\t{kind}\t{status}\t{message}", inner.clock.now_rfc3339());
+        let timestamp = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let line = format!("{timestamp}\t{kind}\t{status}\t{message}");
         lines.push(&line);
         let output = lines.join("\n") + "\n";
         write_private_file_atomic_under("Drive feed diagnostics", root, &path, output.as_bytes())
@@ -412,6 +420,7 @@ pub(super) fn observe_remote(
             &dirty,
         )?;
         if committed {
+            guard.drive_feed_errors.remove(&drive.account.id);
             if rejected.is_some() {
                 notice_drive_changes(
                     &mut guard,
@@ -920,13 +929,17 @@ pub(super) fn watch_account(
     );
     if let Some(watch) = guard.drive_watches.get_mut(&account.id) {
         watch.proof = proof;
-        if !matches!(committed, Ok(true)) {
+        if matches!(committed, Ok(true)) {
+            watch.cursor = Some(next.clone());
+            watch.finish(now, &result);
+        } else {
             watch.finish(now, &Err(FeedError::Unavailable));
-            return committed.map(|_| true);
         }
-        watch.cursor = Some(next.clone());
-        watch.finish(now, &result);
     }
+    if !committed? {
+        return Ok(true);
+    }
+    guard.drive_feed_errors.remove(&account.id);
     if let Some(dirty) = dirty {
         notice_drive_changes(&mut guard, &account.id, dirty, None, now)?;
     }

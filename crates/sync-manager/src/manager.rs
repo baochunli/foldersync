@@ -85,9 +85,9 @@ use crate::{
     },
     snapshot::{
         ArchiveState, ArchiveStatus, ChangeCause, ChangeWatchSnapshot,
-        DEFAULT_EVENT_BUFFER_CAPACITY, EventBus, FirstSyncProgress, FolderSizeSnapshot,
-        FolderSizeStatus, ManagerEvent, MappingCounters, MappingStatusSnapshot, SnapshotReceiver,
-        StatusSnapshot, StoppedFirstSync,
+        DEFAULT_EVENT_BUFFER_CAPACITY, DriveFeedErrorSnapshot, EventBus, FirstSyncProgress,
+        FolderSizeSnapshot, FolderSizeStatus, ManagerEvent, MappingCounters, MappingStatusSnapshot,
+        SnapshotReceiver, StatusSnapshot, StoppedFirstSync,
     },
     store::{
         AccountRecord, AdmissionCause, DeviceRecord, GenerationRecord, MappingRecord,
@@ -1483,7 +1483,7 @@ struct SharedState {
     folder_sizes: BTreeMap<(AccountId, String), FolderSizeSnapshot>,
     drive_poll_backoff: BTreeMap<AccountId, Instant>,
     drive_watches: BTreeMap<AccountId, change_detection::DriveWatch>,
-    drive_feed_errors: BTreeMap<AccountId, String>,
+    drive_feed_errors: BTreeMap<AccountId, DriveFeedErrorSnapshot>,
     active_live_poll: Option<ProcessControl>,
     manual_sync_preflights: usize,
     live_online: bool,

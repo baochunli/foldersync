@@ -11,14 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::TimeDelta;
 use rclone_adapter::{
     ExitStatusInfo, FakeProcessRunner, FakeRunScript, ImportRemoteSpec, OutputLine,
     PasswordCommand, ProcessControl, ProcessError, ProcessRunner, ProcessSpec, RealProcessRunner,
     RunHandle, SpawnOptions, StreamKind, import_single_remote_into_encrypted_config,
     is_encrypted_config_content, pinned_binary_path, qualify_binary,
 };
-use sync_core::{AccountId, CloudCollection, MappingId, Readiness, RunOutcome};
+use sync_core::{
+    AccountId, CloudCollection, DEFAULT_ACTIVE_SCHEDULE_INTERVAL, MappingId, Readiness, RunOutcome,
+};
 use sync_manager::{
     AccountRecord, AccountServiceConfig, AddMappingCommand, AdoptionChoice, AdoptionGroup,
     CollectionSkipReason, DriveAuthorization, FilterChangePreview, FilterMigrationPhase,
@@ -930,7 +931,7 @@ fn scheduled_drive_run_retries_after_external_account_lock_contention() {
     assert_eq!(mapping.retry_at, None);
     assert_eq!(
         mapping.next_poll_at,
-        Some(retry_at + TimeDelta::seconds(300))
+        Some(retry_at + DEFAULT_ACTIVE_SCHEDULE_INTERVAL)
     );
 }
 
