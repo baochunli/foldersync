@@ -659,6 +659,7 @@ mod tests {
             upload_limit_resume_at: None,
             change_watch: None,
             change_watch_unavailable_reason: None,
+            drive_feed_error: None,
             active_generation_id: None,
             active_generation_fingerprint: None,
             last_run_id: None,

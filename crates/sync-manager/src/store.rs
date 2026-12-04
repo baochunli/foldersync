@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Current highest SQLite schema migration version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 13;
 
 struct Migration {
     version: i64,
@@ -257,6 +257,16 @@ ALTER TABLE runs ADD COLUMN first_sync_bytes_copied INTEGER;
 ALTER TABLE runs ADD COLUMN retry_not_before TEXT;
 "#,
     },
+    Migration {
+        version: 13,
+        name: "daily_safety_checks_and_run_admission_cause",
+        sql: r#"
+UPDATE mappings SET schedule_interval_secs = 86400 WHERE schedule_interval_secs = 300;
+ALTER TABLE runs ADD COLUMN admission_cause TEXT CHECK (admission_cause IN (
+    'manual', 'change-local', 'change-drive', 'scheduled', 'retry'
+));
+"#,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +350,27 @@ pub struct SkippedCheck {
 pub enum RunHistoryEntry {
     Engine(Box<RunRecord>),
     Skipped(SkippedCheck),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdmissionCause {
+    Manual,
+    ChangeLocal,
+    ChangeDrive,
+    Scheduled,
+    Retry,
+}
+
+impl AdmissionCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::ChangeLocal => "change-local",
+            Self::ChangeDrive => "change-drive",
+            Self::Scheduled => "scheduled",
+            Self::Retry => "retry",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,7 +851,6 @@ impl SqliteStateStore {
     }
 
     /// Advance a complete account feed together with its sticky mapping marks.
-    /// Keeping the same cursor with `All` records a failed observation.
     pub(crate) fn commit_drive_changes(
         &mut self,
         account: &AccountRecord,
@@ -1210,6 +1240,23 @@ impl SqliteStateStore {
             .map_err(|e| storage_err("Failed to collect scheduling history", e))
     }
 
+    pub(crate) fn last_skipped_check_at(
+        &self,
+        mapping: &MappingId,
+        generation: &GenerationId,
+    ) -> Result<Option<String>, ManagerError> {
+        self.conn
+            .query_row(
+                "SELECT finished_at FROM runs
+             WHERE mapping_id = ?1 AND generation_id = ?2 AND status = 'skipped_unchanged'
+             ORDER BY rowid DESC LIMIT 1",
+                params![mapping.as_str(), generation.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| storage_err("Failed to read last unchanged check", e))
+    }
+
     pub fn update_mapping_schedule_interval(
         &self,
         mapping_id: &MappingId,
@@ -1548,6 +1595,14 @@ impl SqliteStateStore {
     }
 
     pub fn insert_run_start(&self, run: &RunRecord) -> Result<(), ManagerError> {
+        self.insert_run_start_with_cause(run, None)
+    }
+
+    pub(crate) fn insert_run_start_with_cause(
+        &self,
+        run: &RunRecord,
+        cause: Option<AdmissionCause>,
+    ) -> Result<(), ManagerError> {
         let (st_kind, st_val) = start_time_to_cols(run.child_start_time);
         let conflict_json = serde_json::to_string(&run.conflict_paths)
             .map_err(|e| storage_err("Failed to serialize conflict_paths", e))?;
@@ -1561,11 +1616,11 @@ impl SqliteStateStore {
                     exit_code, exit_signal, outcome_kind, outcome_detail, conflict_paths_json,
                     last_verified_phase, files_checked, files_transferred, bytes_transferred, conflict_count,
                         first_sync_total_files, files_already_present, first_sync_total_bytes,
-                        first_sync_bytes_copied, retry_not_before
+                        first_sync_bytes_copied, retry_not_before, admission_cause
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34
+                    ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35
                 )",
                 params![
                     run.id.as_str(),
@@ -1604,6 +1659,7 @@ impl SqliteStateStore {
                     run.first_sync_total_bytes.map(|n| n as i64),
                     run.first_sync_bytes_copied.map(|n| n as i64),
                     run.retry_not_before.map(|time| time.to_rfc3339()),
+                    cause.map(AdmissionCause::as_str),
                 ],
             )
             .map_err(|e| storage_err("Failed to persist run-start row", e))?;
@@ -1910,6 +1966,7 @@ impl SqliteStateStore {
         mapping: &MappingRecord,
         generation: &GenerationId,
         check: &SkippedCheck,
+        cause: AdmissionCause,
     ) -> Result<(), ManagerError> {
         let mut state = mapping.state;
         state.execution = Execution::Idle;
@@ -1942,15 +1999,16 @@ impl SqliteStateStore {
             "INSERT INTO runs (
                 id, mapping_id, generation_id, mode, status, started_at, finished_at,
                 workdir_path, backup_dir1, backup_dir2, run_dir, log_path, outcome_kind,
-                conflict_paths_json, last_verified_phase, last_full_check_at
+                conflict_paths_json, last_verified_phase, last_full_check_at, admission_cause
             ) VALUES (?1, ?2, ?3, 'normal', 'skipped_unchanged', ?4, ?4,
-                '', '', '', '', '', 'skipped_unchanged', '[]', 'unchanged_check', ?5)",
+                '', '', '', '', '', 'skipped_unchanged', '[]', 'unchanged_check', ?5, ?6)",
             params![
                 check.id.as_str(),
                 mapping.id.as_str(),
                 generation.as_str(),
                 check.checked_at,
                 check.last_full_check_at,
+                cause.as_str(),
             ],
         )
         .map_err(failure)?;
@@ -2683,6 +2741,41 @@ mod tests {
     }
 
     #[test]
+    fn migration_updates_legacy_default_and_preserves_explicit_interval() {
+        let (tmp, store, mapping) = store_with_mapping();
+        let mut custom = mapping.clone();
+        custom.id = MappingId::new("custom-interval");
+        custom.schedule_interval_secs = 900;
+        store.insert_mapping(&custom).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE runs DROP COLUMN admission_cause;
+             DELETE FROM schema_migrations WHERE version = 13;",
+            )
+            .unwrap();
+        drop(store);
+        let store = SqliteStateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        assert_eq!(
+            store
+                .get_mapping(&mapping.id)
+                .unwrap()
+                .unwrap()
+                .schedule_interval_secs,
+            86_400
+        );
+        assert_eq!(
+            store
+                .get_mapping(&custom.id)
+                .unwrap()
+                .unwrap()
+                .schedule_interval_secs,
+            900
+        );
+        assert_eq!(store.applied_migrations().unwrap().last().unwrap().0, 13);
+    }
+
+    #[test]
     fn drive_checkpoint_and_dirty_marks_commit_together_and_reopen() {
         let (tmp, mut store, mapping) = store_with_mapping();
         let account = store.get_account(&mapping.account_id).unwrap().unwrap();
@@ -2788,11 +2881,26 @@ mod tests {
             last_full_check_at: "2026-11-20T00:00:00Z".into(),
         };
         store
-            .commit_skipped_check(&mapping, &generation.id, &check)
+            .commit_skipped_check(&mapping, &generation.id, &check, AdmissionCause::Scheduled)
             .unwrap();
         drop(store);
 
         let store = SqliteStateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        assert_eq!(
+            store
+                .last_skipped_check_at(&mapping.id, &generation.id)
+                .unwrap(),
+            Some(check.checked_at.clone())
+        );
+        let cause: String = store
+            .conn
+            .query_row(
+                "SELECT admission_cause FROM runs WHERE id = ?1",
+                [check.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cause, "scheduled");
         assert!(store.get_run(&check.id).unwrap().is_none());
         assert!(store.list_terminal_runs().unwrap().is_empty());
         assert!(

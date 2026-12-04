@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rclone_adapter::ProcessControl;
+use rclone_adapter::{ProcessControl, ProcessError};
 use serde::{Deserialize, de::DeserializeOwned};
 use sync_core::MappingId;
 use ureq::http::{HeaderValue, header};
@@ -28,10 +28,15 @@ const CHANGE_FIELDS: &str = concat!(
 // logging compiled out even if RUST_LOG enables it.
 const _: () = assert!((log::STATIC_MAX_LEVEL as usize) <= (log::LevelFilter::Info as usize));
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FeedError {
     Unavailable,
-    InvalidCursor,
+    InvalidCursor(u16),
+    Http(u16),
+    Transport,
+    Response,
+    TokenRead,
+    TokenRefresh,
     Unauthorized,
     Forbidden,
     NotFound,
@@ -39,6 +44,91 @@ pub(crate) enum FeedError {
     Unsupported,
     Budget,
     Cancelled,
+}
+
+impl FeedError {
+    pub(crate) fn diagnostic(&self) -> (&'static str, Option<u16>, &'static str) {
+        match *self {
+            Self::Unauthorized => (
+                "unauthorized",
+                Some(401),
+                "Google Drive authorization for change checks failed.",
+            ),
+            Self::Forbidden => (
+                "forbidden",
+                Some(403),
+                "Google Drive denied access to change checks.",
+            ),
+            Self::NotFound => (
+                "not_found",
+                Some(404),
+                "The watched Google Drive folder could not be found.",
+            ),
+            Self::RateLimited => (
+                "rate_limited",
+                Some(429),
+                "Google Drive is limiting change checks.",
+            ),
+            Self::Budget => (
+                "budget",
+                None,
+                "The Google Drive change check exceeded its limit.",
+            ),
+            Self::Cancelled => (
+                "cancelled",
+                None,
+                "The Google Drive change check was interrupted.",
+            ),
+            Self::InvalidCursor(status) => (
+                "invalid_cursor",
+                Some(status),
+                "Google Drive rejected the saved change checkpoint.",
+            ),
+            Self::Unsupported => (
+                "unsupported",
+                None,
+                "Google Drive changes can't be watched for shared drives.",
+            ),
+            Self::Unavailable => (
+                "unavailable",
+                None,
+                "The Google Drive change check could not be completed.",
+            ),
+            Self::Http(status) => (
+                "http",
+                Some(status),
+                "Google Drive returned an error during the change check.",
+            ),
+            Self::Transport => (
+                "transport",
+                None,
+                "FolderSync could not reach the Google Drive change feed.",
+            ),
+            Self::Response => (
+                "response",
+                Some(200),
+                "The Google Drive change response could not be read.",
+            ),
+            Self::TokenRead => (
+                "token_read",
+                None,
+                "FolderSync could not read the Google Drive access token.",
+            ),
+            Self::TokenRefresh => (
+                "token_refresh",
+                None,
+                "FolderSync could not refresh the Google Drive access token.",
+            ),
+        }
+    }
+}
+
+fn control_error(error: ProcessError) -> FeedError {
+    match error {
+        ProcessError::TimedOut => FeedError::Budget,
+        ProcessError::Canceled => FeedError::Cancelled,
+        _ => FeedError::Unavailable,
+    }
 }
 
 pub(crate) struct DriveFeed {
@@ -76,7 +166,7 @@ impl DriveFeed {
         is_changes_list: bool,
         control: &ProcessControl,
     ) -> Result<T, FeedError> {
-        let remaining = control.remaining().map_err(|_| FeedError::Cancelled)?;
+        let remaining = control.remaining().map_err(control_error)?;
         let timeout = remaining.unwrap_or(HTTP_TIMEOUT).min(HTTP_TIMEOUT);
         let header_text = Zeroizing::new(format!("Bearer {token}"));
         let mut bearer = HeaderValue::from_str(&header_text).map_err(|_| FeedError::Unavailable)?;
@@ -91,25 +181,48 @@ impl DriveFeed {
             .timeout_global(Some(timeout))
             .build()
             .call()
-            .map_err(|_| FeedError::Unavailable)?;
-        control.check().map_err(|_| FeedError::Cancelled)?;
+            .map_err(|_| FeedError::Transport)?;
+        control.check().map_err(control_error)?;
         match response.status().as_u16() {
             200 => (),
             401 => return Err(FeedError::Unauthorized),
             403 => return Err(FeedError::Forbidden),
             404 => return Err(FeedError::NotFound),
             429 => return Err(FeedError::RateLimited),
-            400 | 410 if is_changes_list => return Err(FeedError::InvalidCursor),
-            _ => return Err(FeedError::Unavailable),
+            410 if is_changes_list => return Err(FeedError::InvalidCursor(410)),
+            400 if is_changes_list => {
+                // A generic bad request can be caused by parameters unrelated to the cursor.
+                let invalid_cursor = response
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_PAGE_BYTES)
+                    .read_to_vec()
+                    .ok()
+                    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+                    .is_some_and(|body| {
+                        body["error"]["errors"].as_array().is_some_and(|errors| {
+                            errors.iter().any(|error| {
+                                error["reason"] == "invalidPageToken"
+                                    || error["location"] == "pageToken"
+                            })
+                        })
+                    });
+                return Err(if invalid_cursor {
+                    FeedError::InvalidCursor(400)
+                } else {
+                    FeedError::Http(400)
+                });
+            }
+            status => return Err(FeedError::Http(status)),
         }
         let body = response
             .body_mut()
             .with_config()
             .limit(MAX_PAGE_BYTES)
             .read_to_vec()
-            .map_err(|_| FeedError::Unavailable)?;
-        control.check().map_err(|_| FeedError::Cancelled)?;
-        serde_json::from_slice(&body).map_err(|_| FeedError::Unavailable)
+            .map_err(|_| FeedError::Response)?;
+        control.check().map_err(control_error)?;
+        serde_json::from_slice(&body).map_err(|_| FeedError::Response)
     }
 
     pub(crate) fn verify_user_root(
@@ -198,10 +311,11 @@ impl DriveFeed {
             changes.extend(page.changes);
             match (page.next_page_token, page.new_start_page_token) {
                 (None, Some(terminal)) => {
-                    return Ok(ChangeBatch {
-                        cursor: checked_cursor(terminal)?,
-                        changes,
-                    });
+                    let cursor = checked_cursor(terminal)?;
+                    if cursor == start && !changes.is_empty() {
+                        return Err(FeedError::Response);
+                    }
+                    return Ok(ChangeBatch { cursor, changes });
                 }
                 (Some(next), None) => {
                     cursor = checked_cursor(next)?;
@@ -405,14 +519,37 @@ pub(crate) mod tests {
             server(&[(200, r#"{"nextPageToken":"next"}"#), (503, "secret-canary")]);
         assert!(matches!(
             feed.changes("fake", "old", &ProcessControl::default()),
-            Err(FeedError::Unavailable)
+            Err(FeedError::Http(503))
         ));
         worker.join().unwrap();
         let (feed, worker) = server(&[(410, "secret-canary")]);
         assert!(matches!(
             feed.changes("fake", "old", &ProcessControl::default()),
-            Err(FeedError::InvalidCursor)
+            Err(FeedError::InvalidCursor(410))
         ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn bad_requests_only_reset_when_the_response_identifies_the_cursor() {
+        let (feed, worker) = server(&[
+            (
+                400,
+                r#"{"error":{"errors":[{"reason":"invalid","location":"fields"}]}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"errors":[{"reason":"invalid","location":"pageToken"}]}}"#,
+            ),
+            (
+                200,
+                r#"{"newStartPageToken":"old","changes":[{"fileId":"edit"}]}"#,
+            ),
+        ]);
+        let request = || feed.changes("fake", "old", &ProcessControl::default());
+        assert!(matches!(request(), Err(FeedError::Http(400))));
+        assert!(matches!(request(), Err(FeedError::InvalidCursor(400))));
+        assert!(matches!(request(), Err(FeedError::Response)));
         worker.join().unwrap();
     }
 
@@ -467,10 +604,16 @@ pub(crate) mod tests {
         let (feed, worker) = server(&[]);
         let cancelled = ProcessControl::default();
         cancelled.cancel();
-        for control in [cancelled, ProcessControl::with_timeout(Duration::ZERO)] {
+        for (control, expected) in [
+            (cancelled, FeedError::Cancelled),
+            (
+                ProcessControl::with_timeout(Duration::ZERO),
+                FeedError::Budget,
+            ),
+        ] {
             assert!(matches!(
                 feed.changes("fake", "old", &control),
-                Err(FeedError::Cancelled)
+                Err(error) if error == expected
             ));
         }
         assert!(worker.join().unwrap().is_empty());

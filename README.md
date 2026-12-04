@@ -124,14 +124,13 @@ them. **Sync all now** queues ready folders immediately. Overview shows when
 FolderSync is checking folders and which ones are waiting their turn. Watching
 pauses while your Mac sleeps or is offline.
 
-When FolderSync can watch both folders, it schedules safety checks about once
-an hour, at a different time for each mapping. After a restart, a folder can
-run one full sync while FolderSync reestablishes watching. A Drive check
-waiting for syncs on the same account keeps the hourly schedule in place.
-When watching is unavailable, the **Fallback schedule** in Mapping Detail
-applies. It defaults to five minutes and also applies to shared drives and
-network volumes. Detail shows the cadence, recent check times, and why
-watching is unavailable.
+Safety checks default to 24 hours after each folder's last completed check,
+even when live watching is unavailable. Restarting keeps that deadline.
+Overdue folders are checked oldest first, a few minutes apart. Daily checks
+that come due close together are also spread out. Choose a shorter interval
+under **Safety check** in Mapping Detail. Detected changes and manual syncs
+can run sooner. Detail shows the latest Google Drive check error when one
+occurs.
 Overview and Detail show **Change noticed — syncing shortly** when a detected
 change is waiting to sync, and the estimated next check or retry otherwise.
 Activity shows the queue and why a change-triggered sync started. Checks

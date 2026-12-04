@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -27,7 +27,9 @@ use crate::system_actions::RecordingSystemActions;
 
 const RESPONSE_LIMIT: Duration = Duration::from_secs(1);
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAPPING_COUNT: usize = 15;
+const FIRST_MAPPING: &str = "first-mapping";
+const NEXT_MAPPING: &str = "next-mapping";
+const SAFETY_INTERVAL_MINUTES: u32 = 1;
 const SNAPSHOT_NOTICE: &str = "Change notification permission in System Settings → Notifications.";
 const SIDEBAR_PAUSE: &str = "id:toggle-scheduling >> text:Pause scheduling";
 const SIDEBAR_RESUME: &str = "id:toggle-scheduling >> text:Resume scheduling";
@@ -81,7 +83,7 @@ fn open_source(state: PathBuf, launcher: Arc<FakeBisyncLauncher>) -> Arc<Manager
     ))
 }
 
-fn seed_overdue_mappings(root: &Path, launcher: &Arc<FakeBisyncLauncher>) -> PathBuf {
+fn seed_scheduled_mappings(root: &Path, launcher: &Arc<FakeBisyncLauncher>) -> PathBuf {
     let state = root.join("state");
     let mut config = ManagerConfig::with_state_dir(state.clone());
     config.launcher = launcher.clone();
@@ -93,9 +95,8 @@ fn seed_overdue_mappings(root: &Path, launcher: &Arc<FakeBisyncLauncher>) -> Pat
     manager
         .register_local_fixture_account("local", "Local fixture")
         .unwrap();
-    for index in 0..MAPPING_COUNT {
-        let id = format!("mapping-{index:02}");
-        let base = root.join(&id);
+    for id in [FIRST_MAPPING, NEXT_MAPPING] {
+        let base = root.join(id);
         for part in ["local", "remote", "recovery", "remote-recovery"] {
             fs::create_dir_all(base.join(part)).unwrap();
         }
@@ -103,7 +104,7 @@ fn seed_overdue_mappings(root: &Path, launcher: &Arc<FakeBisyncLauncher>) -> Pat
         manager
             .add_mapping(
                 AddMappingCommand::local_fixture(
-                    id.as_str(),
+                    id,
                     "local",
                     format!("Data/{id}"),
                     base.join("local"),
@@ -134,6 +135,13 @@ fn seed_overdue_mappings(root: &Path, launcher: &Arc<FakeBisyncLauncher>) -> Pat
             .unwrap();
         manager.wait_until_idle(FIXTURE_TIMEOUT).unwrap();
     }
+    // Only the first mapping is overdue when the UI manager opens the store.
+    manager
+        .set_schedule_interval(
+            MappingId::new(FIRST_MAPPING),
+            u64::from(SAFETY_INTERVAL_MINUTES) * 60,
+        )
+        .unwrap();
     manager.shutdown().unwrap();
     state
 }
@@ -218,39 +226,70 @@ fn scheduling_controls_pause_from_the_tray_during_automatic_runs() {
 fn assert_scheduling_pause_during_automatic_runs(use_tray: bool) {
     let temp = tempfile::tempdir().unwrap();
     let launcher = Arc::new(FakeBisyncLauncher::new());
-    let state = seed_overdue_mappings(&temp.path().canonicalize().unwrap(), &launcher);
-    for _ in 0..MAPPING_COUNT {
-        launcher.push_script(FakeLaunchScript {
-            on_wait: Some(Arc::new(|| thread::sleep(Duration::from_secs(2)))),
-            ..Default::default()
-        });
-    }
+    let state = seed_scheduled_mappings(&temp.path().canonicalize().unwrap(), &launcher);
+    let seed_launches = launcher.launched_plans().len();
+    let (finish_run, finish_rx) = mpsc::channel();
+    let finish_rx = Mutex::new(finish_rx);
+    launcher.push_script(FakeLaunchScript {
+        on_wait: Some(Arc::new(move || {
+            // Bound the wait so a failed assertion can still shut down the manager.
+            let _ = finish_rx.lock().unwrap().recv_timeout(3 * FIXTURE_TIMEOUT);
+        })),
+        ..Default::default()
+    });
+    launcher.push_script(FakeLaunchScript::default());
     let manager = open_source(state.clone(), launcher.clone());
     let (engine, batches) = start(config_for(manager.clone())).unwrap();
     let mut screen = Screen::default();
-    let pump =
-        |screen: &mut Screen, deadline: Instant, ready: &dyn Fn(&Screen) -> bool| {
-            while !ready(screen) {
-                let batch = batches.recv_deadline(deadline).unwrap_or_else(|_| panic!(
-                "expected UI update; manager pause={}, launches={}, sidebar={:?}, tray={:?}",
-                manager.snapshot().scheduling_paused, launcher.launched_plans().len(),
-                screen.id("id:toggle-scheduling"), tray_scheduling_item(screen),
-            ));
-                screen.apply(&batch);
-            }
-        };
-    pump(&mut screen, Instant::now() + FIXTURE_TIMEOUT, &|screen| {
-        let launches = launcher.launched_plans();
-        launches.len() >= MAPPING_COUNT + 2
-            && manager.snapshot().active_run.is_some_and(|active| {
-                active.run_id.as_str() == launches.last().unwrap().run_id
+    let pump = |screen: &mut Screen,
+                deadline: Instant,
+                expected: &str,
+                ready: &dyn Fn(&Screen) -> bool| {
+        while !ready(screen) {
+            let batch = batches.recv_deadline(deadline).unwrap_or_else(|_| {
+                    let snapshot = manager.snapshot();
+                    panic!(
+                        "timed out waiting for {expected}; paused={}, active={:?}, queue={:?}, launches={}, tray={:?}",
+                        snapshot.scheduling_paused, snapshot.active_run, snapshot.queue_order,
+                        launcher.launched_plans().len(), tray_scheduling_item(screen),
+                    );
+                });
+            screen.apply(&batch);
+        }
+    };
+    pump(
+        &mut screen,
+        Instant::now() + FIXTURE_TIMEOUT,
+        "the first automatic run",
+        &|screen| {
+            let launches = launcher.launched_plans();
+            manager.snapshot().active_run.is_some_and(|active| {
+                active.mapping_id.as_str() == FIRST_MAPPING
+                    && launches
+                        .get(seed_launches)
+                        .is_some_and(|launch| active.run_id.as_str() == launch.run_id)
                     && screen.shows(&format!("Running: {}", active.mapping_name))
-            })
-            && screen.matches(SIDEBAR_PAUSE).unwrap()
-            && tray_scheduling_item(screen).is_some()
-    });
+            }) && screen.matches(SIDEBAR_PAUSE).unwrap()
+                && tray_scheduling_item(screen).is_some()
+        },
+    );
+    let active = manager.snapshot().active_run.unwrap();
     let db = Connection::open(state.join("state.sqlite")).unwrap();
     assert!(!stored_pause(&db));
+
+    // Make another safety check due while the first run is held active.
+    let next_mapping = MappingId::new(NEXT_MAPPING);
+    manager.dispatch(UiCommand::SetScheduleInterval {
+        mapping_id: next_mapping.clone(),
+        minutes: SAFETY_INTERVAL_MINUTES,
+    });
+    pump(
+        &mut screen,
+        Instant::now() + FIXTURE_TIMEOUT,
+        "the next safety check to queue",
+        &|_| manager.snapshot().queue_order.contains(&next_mapping),
+    );
+
     let control = engine.control();
     let press_menu_item = |id| {
         control.dispatch_event(
@@ -270,13 +309,11 @@ fn assert_scheduling_pause_during_automatic_runs(use_tray: bool) {
 
     // Render an unrelated manager snapshot while the button or menu item is in use.
     manager.dispatch(UiCommand::SetNotifications(false));
-    pump(&mut screen, Instant::now() + FIXTURE_TIMEOUT, &|screen| {
-        screen.shows(SNAPSHOT_NOTICE)
-    });
-    eprintln!(
-        "sidebar target {button} -> {:?}; tray item {menu_item} -> {:?}",
-        screen.press_target("id:toggle-scheduling").unwrap(),
-        tray_scheduling_item(&screen)
+    pump(
+        &mut screen,
+        Instant::now() + FIXTURE_TIMEOUT,
+        "the unrelated notice",
+        &|screen| screen.shows(SNAPSHOT_NOTICE),
     );
     let click = Instant::now();
     if use_tray {
@@ -285,38 +322,45 @@ fn assert_scheduling_pause_during_automatic_runs(use_tray: bool) {
         control.dispatch_event(button, EventKind::PressUp, EventPayload::None);
         control.dispatch_event(button, EventKind::Press, EventPayload::None);
     }
-    pump(&mut screen, click + RESPONSE_LIMIT, &|screen| {
-        manager.snapshot().scheduling_paused
-            && stored_pause(&db)
-            && screen.matches(SIDEBAR_RESUME).unwrap()
-            && tray_scheduling_item(screen)
-                .is_some_and(|(_, label, enabled)| label == "Resume scheduling" && enabled)
-    });
-    assert!(click.elapsed() <= RESPONSE_LIMIT);
-    eprintln!("pause confirmed in {:?}", click.elapsed());
-    let launch_count = launcher.launched_plans().len();
-    let active = manager
-        .snapshot()
-        .active_run
-        .expect("pause must allow the current run to finish");
-    assert!(
-        launch_count < 2 * MAPPING_COUNT,
-        "automatic work must still be due"
+    pump(
+        &mut screen,
+        click + RESPONSE_LIMIT,
+        "Pause to take effect",
+        &|screen| {
+            manager.snapshot().scheduling_paused
+                && stored_pause(&db)
+                && screen.matches(SIDEBAR_RESUME).unwrap()
+                && tray_scheduling_item(screen)
+                    .is_some_and(|(_, label, enabled)| label == "Resume scheduling" && enabled)
+        },
     );
-    pump(&mut screen, Instant::now() + FIXTURE_TIMEOUT, &|_| {
-        manager.snapshot().active_run.is_none()
-    });
-    thread::sleep(Duration::from_secs(1));
+    assert!(click.elapsed() <= RESPONSE_LIMIT);
+    let launch_count = seed_launches + 1;
+    assert_eq!(launcher.launched_plans().len(), launch_count);
+    assert_eq!(
+        manager.snapshot().active_run.unwrap().run_id,
+        active.run_id,
+        "pause must leave the active run in place"
+    );
+    finish_run.send(()).unwrap();
+    pump(
+        &mut screen,
+        Instant::now() + FIXTURE_TIMEOUT,
+        "the active run to finish",
+        &|_| manager.snapshot().active_run.is_none(),
+    );
+    // Give the scheduler time to tick with due work and no active run.
+    thread::sleep(Duration::from_secs(2));
     assert_eq!(launcher.launched_plans().len(), launch_count);
     assert_eq!(launcher.stop_calls(), 0);
     assert_eq!(
         db.query_row(
-            "SELECT outcome_kind FROM runs WHERE id = ?1",
+            "SELECT outcome_kind, admission_cause FROM runs WHERE id = ?1",
             [active.run_id.as_str()],
-            |row| row.get::<_, String>(0)
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         )
         .unwrap(),
-        "success"
+        ("success".to_owned(), "scheduled".to_owned()),
     );
     let click = Instant::now();
     if use_tray {
@@ -328,14 +372,33 @@ fn assert_scheduling_pause_during_automatic_runs(use_tray: bool) {
             .unwrap();
         control.dispatch_event(button, EventKind::Press, EventPayload::None);
     }
-    pump(&mut screen, click + RESPONSE_LIMIT, &|screen| {
-        !manager.snapshot().scheduling_paused
-            && !stored_pause(&db)
-            && screen.matches(SIDEBAR_PAUSE).unwrap()
-    });
+    pump(
+        &mut screen,
+        click + RESPONSE_LIMIT,
+        "Resume to take effect",
+        &|screen| {
+            !manager.snapshot().scheduling_paused
+                && !stored_pause(&db)
+                && screen.matches(SIDEBAR_PAUSE).unwrap()
+                && tray_scheduling_item(screen)
+                    .is_some_and(|(_, label, enabled)| label == "Pause scheduling" && enabled)
+        },
+    );
     assert!(click.elapsed() <= RESPONSE_LIMIT);
-    pump(&mut screen, Instant::now() + FIXTURE_TIMEOUT, &|_| {
-        launcher.launched_plans().len() > launch_count
-    });
+    pump(
+        &mut screen,
+        Instant::now() + FIXTURE_TIMEOUT,
+        "the next automatic launch",
+        &|_| launcher.launched_plans().len() > launch_count,
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT mapping_id, admission_cause FROM runs WHERE id = ?1",
+            [&launcher.launched_plans()[launch_count].run_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        )
+        .unwrap(),
+        (NEXT_MAPPING.to_owned(), "scheduled".to_owned()),
+    );
     manager.shutdown();
 }

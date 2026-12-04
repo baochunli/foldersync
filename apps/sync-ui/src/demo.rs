@@ -3550,8 +3550,8 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             }),
             "Today 14:38",
             StatusModifier::None,
-            5,
-            "In about 7 minutes",
+            1440,
+            "In about 19 hours",
             5,
             5,
             "38 GB",
@@ -4221,13 +4221,20 @@ fn make_mapping(
         schedule_minutes,
         next_check_label: next_check_label.to_owned(),
         next_check: (id == "documents").then(|| ScheduledCheck {
-            at: chrono::Utc::now() + chrono::TimeDelta::minutes(7),
+            at: chrono::Utc::now() + chrono::TimeDelta::hours(19),
             retry: false,
         }),
         change_watch: (id == "documents").then(|| sync_manager::snapshot::ChangeWatchSnapshot {
             pending_at: None,
             local_checked_at: Some(chrono::Utc::now()),
             drive_checked_at: Some(chrono::Utc::now()),
+        }),
+        drive_feed_error: (id == "family").then(|| {
+            sync_manager::snapshot::DriveFeedErrorSnapshot {
+                at: chrono::Utc::now() - chrono::TimeDelta::minutes(3),
+                message: "Google Drive returned an error during the change check. (HTTP 503)"
+                    .into(),
+            }
         }),
         change_watch_unavailable_reason: (id == "family")
             .then(|| "Google Drive changes can't be watched for shared drives.".to_owned()),

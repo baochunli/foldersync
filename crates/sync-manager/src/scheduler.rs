@@ -9,13 +9,14 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use sync_core::{GenerationId, policy::WATCHED_SAFETY_CHECK_INTERVAL};
+use sync_core::GenerationId;
 
 use crate::{platform::LocalCheckpoint, snapshot::ChangeCause};
 
 pub(crate) const QUIET: TimeDelta = TimeDelta::seconds(2);
 pub(crate) const COOLDOWN: TimeDelta = TimeDelta::seconds(30);
 pub(crate) const MAX_RETRY_COUNT: u32 = 7;
+pub(crate) const CHECK_STAGGER_SECONDS: i64 = 30 * 60;
 
 #[derive(Debug)]
 pub(crate) struct PendingChange {
@@ -52,10 +53,11 @@ impl PendingChange {
 pub(crate) struct Schedule {
     pub generation: GenerationId,
     pub last_finished: DateTime<Utc>,
+    pub overdue_at_open: Option<DateTime<Utc>>,
     pub retry_at: Option<DateTime<Utc>>,
     pub quota_retry_at: Option<DateTime<Utc>>,
     pub retry_count: u32,
-    pub hint_at: Option<DateTime<Utc>>,
+    pub hint: Option<(DateTime<Utc>, Option<ChangeCause>)>,
     pub pending: Option<PendingChange>,
     pub local: Option<LocalCheckpoint>,
     pub local_checked_at: Option<DateTime<Utc>>,
@@ -68,10 +70,11 @@ impl Schedule {
         Self {
             generation,
             last_finished,
+            overdue_at_open: None,
             retry_at: None,
             quota_retry_at: None,
             retry_count: 0,
-            hint_at: None,
+            hint: None,
             pending: None,
             local: None,
             local_checked_at: None,
@@ -86,32 +89,22 @@ impl Schedule {
         }
     }
 
-    fn next_poll(&self, interval_secs: u64, hourly_slot: Option<i64>) -> DateTime<Utc> {
-        let Some(offset_secs) = hourly_slot else {
-            return self.last_finished + TimeDelta::seconds(interval_secs.clamp(60, 86_400) as i64);
-        };
-        let hour = WATCHED_SAFETY_CHECK_INTERVAL.as_secs() as i64;
-        let earliest = self.last_finished + TimeDelta::seconds(hour / 2);
-        let hour_start = earliest.timestamp().div_euclid(hour) * hour;
-        let slot = DateTime::from_timestamp(hour_start + offset_secs, 0)
-            .expect("hourly slot is within the scheduler's timestamp range");
-        if slot < earliest {
-            slot + TimeDelta::seconds(hour)
-        } else {
-            slot
-        }
-    }
-
-    pub fn next_check(&self, interval_secs: u64, hourly_slot: Option<i64>) -> DateTime<Utc> {
+    pub fn next_check(&self, interval_secs: u64, offset_secs: i64) -> DateTime<Utc> {
         // A network hint cannot distinguish a resolved outage from throttling,
         // which also uses retryable backoff.
         if let Some(retry_at) = self.retry_deadline() {
             return retry_at;
         }
-        let poll = self.next_poll(interval_secs, hourly_slot);
-        self.hint_at.map_or(poll, |hint| {
-            poll.min((self.last_finished + COOLDOWN).max(hint + QUIET))
-        })
+        let poll = self.overdue_at_open.unwrap_or_else(|| {
+            self.last_finished
+                + TimeDelta::seconds(interval_secs.clamp(60, 86_400) as i64 + offset_secs)
+        });
+        self.hint_deadline().map_or(poll, |(due, _)| poll.min(due))
+    }
+
+    pub fn hint_deadline(&self) -> Option<(DateTime<Utc>, Option<ChangeCause>)> {
+        self.hint
+            .map(|(hint, cause)| ((self.last_finished + COOLDOWN).max(hint + QUIET), cause))
     }
 
     pub fn retry_deadline(&self) -> Option<DateTime<Utc>> {
@@ -120,6 +113,7 @@ impl Schedule {
 
     pub fn finish(&mut self, now: DateTime<Utc>, retryable: bool, run_id: &str) {
         self.last_finished = now;
+        self.overdue_at_open = None;
         self.retry_count = if retryable {
             (self.retry_count + 1).min(MAX_RETRY_COUNT)
         } else {
@@ -292,16 +286,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hourly_slot_includes_the_exact_half_hour_boundary() {
-        let finished = "2026-01-01T00:30:00Z".parse::<DateTime<Utc>>().unwrap();
-        let mut schedule = Schedule::new(GenerationId::new("test-generation"), finished);
-        let first = "2026-01-01T01:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        assert_eq!(schedule.next_check(300, Some(0)), first);
-
-        schedule.last_finished += TimeDelta::nanoseconds(1);
-        let next = schedule.next_check(300, Some(0));
-        assert_eq!(next, first + TimeDelta::hours(1));
-        assert!(next - schedule.last_finished < TimeDelta::minutes(90));
+    fn safety_check_is_elapsed_time_across_utc_day_boundary() {
+        let expected = "2026-01-02T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for time in ["2026-01-01T07:00:00-05:00", "2026-01-01T21:00:00+09:00"] {
+            let finished = time
+                .parse::<DateTime<chrono::FixedOffset>>()
+                .unwrap()
+                .with_timezone(&Utc);
+            let schedule = Schedule::new(GenerationId::new("test-generation"), finished);
+            assert_eq!(schedule.next_check(86_400, 0), expected);
+        }
     }
 
     #[test]

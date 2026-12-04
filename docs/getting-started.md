@@ -210,13 +210,12 @@ start syncing in about two minutes once Drive reports them. Keep FolderSync
 running with the Mac awake and online. Transfer time depends on the files and
 the connection.
 
-Open Mapping Detail to see the watch status and recent check times. When
-FolderSync can watch both folders, it schedules a safety check about every
-hour. A restart can prompt one full sync per folder while FolderSync
-reestablishes watching. A Drive check delayed by syncs on its account keeps
-the hourly schedule in place. The **Fallback schedule** applies when either
-side can't be watched and defaults to five minutes. Shared drives and network
-volumes always use that schedule.
+Open Mapping Detail to see watch status, recent check times, and the latest
+Google Drive check error. The **Safety check** interval defaults to 24 hours
+after the last completed check and applies even when a folder can't be
+watched. Restarting keeps the deadline. FolderSync spreads out overdue
+checks and daily checks that come due close together. You can choose a
+shorter interval in Mapping Detail. Detected changes can sync sooner.
 
 After first sync finishes, open the mapping and choose **Change…** next to
 **On this Mac** under **Recovery locations** while the mapping is idle. The

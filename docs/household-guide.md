@@ -192,16 +192,14 @@ move or delete in Finder. Open a ZIP to retrieve an included file.
   Edits and deletions can sync in either direction. Watch status and last
   check times appear in Mapping Detail, and Activity shows what prompted a run.
   Watching pauses while the Mac sleeps or is offline.
-- When FolderSync can watch both folders, it schedules a safety check about
-  every hour. Each mapping has its own check time. A restart can prompt one
-  full sync per folder while FolderSync reestablishes watching. An overdue
-  Google Drive check waiting for syncs on that account keeps the hourly cadence.
-  If either side can't be watched, it uses the **Fallback schedule** in
-  Mapping Detail. The default is five minutes. Shared drives and network
-  volumes always use that schedule. Mapping Detail shows how often the
-  folder is checked and why watching is unavailable. A skipped check stays
-  in diagnostic history. Activity and **Last run** show sync runs. Choose
-  **Run details** to see the result for that run.
+- **Safety check** in Mapping Detail defaults to 24 hours after a folder's
+  last completed check. The same interval applies if changes can't be
+  watched. Restarting preserves the deadline, and overdue folders are checked
+  a few minutes apart. Daily checks that come due close together are also
+  spread out. You can set a shorter interval. Mapping Detail shows watch
+  status and the latest Google Drive check error. A skipped check stays in
+  diagnostic history. Activity and **Last run** show sync runs. Choose **Run
+  details** to see the result of a run.
 - Choose **Sync now** for one ready mapping or **Sync all now** in the menu
   bar or Overview to queue every ready mapping. Overview shows **Queued**
   for folders waiting their turn and tells you when FolderSync is checking them.

@@ -6192,6 +6192,7 @@ fn project_ui_snapshot(
             }),
             change_watch: m.change_watch.clone(),
             change_watch_unavailable_reason: m.change_watch_unavailable_reason.clone(),
+            drive_feed_error: m.drive_feed_error.clone(),
             included_subfolders: 0,
             total_subfolders: excluded_subfolders.len(),
             included_size_label: "measured on sync".to_owned(),

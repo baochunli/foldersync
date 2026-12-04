@@ -441,6 +441,26 @@ pub struct ScheduledCheck {
     pub retry: bool,
 }
 
+#[test]
+fn scheduled_check_formats_minutes_hours_and_days() {
+    let now = "2026-01-01T00:00:00Z".parse().unwrap();
+    for (seconds, expected) in [
+        (0, "Next check due now"),
+        (42, "Next check in under a minute"),
+        (60, "Next check in about 1 minute"),
+        (3600, "Next check in about 1 hour"),
+        (19 * 3600, "Next check in about 19 hours"),
+        (25 * 3600, "Next check in about 25 hours"),
+        (2 * 86_400, "Next check in about 2 days"),
+    ] {
+        let check = ScheduledCheck {
+            at: now + chrono::TimeDelta::seconds(seconds),
+            retry: false,
+        };
+        assert_eq!(check.label(now, true), expected);
+    }
+}
+
 impl ScheduledCheck {
     pub fn label(self, now: chrono::DateTime<chrono::Utc>, include_subject: bool) -> String {
         let seconds = (self.at - now).num_seconds();
@@ -449,10 +469,17 @@ impl ScheduledCheck {
         } else if seconds < 60 {
             "in under a minute".to_owned()
         } else {
-            let minutes = (seconds + 30) / 60;
+            let (unit, span) = if seconds >= 2 * 86_400 {
+                ("day", 86_400)
+            } else if seconds >= 3600 {
+                ("hour", 3600)
+            } else {
+                ("minute", 60)
+            };
+            let count = (seconds + span / 2) / span;
             format!(
-                "in about {minutes} minute{}",
-                if minutes == 1 { "" } else { "s" }
+                "in about {count} {unit}{}",
+                if count == 1 { "" } else { "s" }
             )
         };
         if self.retry {
@@ -501,6 +528,7 @@ pub struct MappingSnapshot {
     pub next_check: Option<ScheduledCheck>,
     pub change_watch: Option<sync_manager::snapshot::ChangeWatchSnapshot>,
     pub change_watch_unavailable_reason: Option<String>,
+    pub drive_feed_error: Option<sync_manager::snapshot::DriveFeedErrorSnapshot>,
     pub included_subfolders: usize,
     pub total_subfolders: usize,
     pub included_size_label: String,

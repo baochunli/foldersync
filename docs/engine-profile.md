@@ -106,16 +106,20 @@ again before launch.
   45-second quiet period capped at five minutes. The pre-run fence preserves
   ambiguous events during bisync, so a download can cause a coalesced
   follow-up.
-- **Periodic safety checks:** An eligible mapping uses its own hourly slot
-  while its local journal and Drive change watch are healthy. A due Drive poll
-  takes priority over another fallback interval job after the folder has
-  local watch coverage. The hourly slot survives a poll delayed by syncs on
-  its account. If the poll fails or journal coverage is lost, the configured
-  fallback interval (five minutes by default) applies. Shared
-  drives, network volumes, and non-Drive remotes always use the configured
-  interval. A watched check that skips bisync reuses the account poll.
-  The 24-hour full-check deadline and all endpoint and deletion guards for
-  actual syncs still apply.
+- **Periodic safety checks:** The default interval is 24 hours after the
+  last completed check, regardless of watch health. An explicit shorter
+  interval applies in either watch state. The manager restores the last
+  completed run or unchanged check on restart. Overdue checks and nearby
+  daily deadlines are spread by a small, stable delay. An unchanged check
+  can reuse a recent successful account poll. Evidence from a full check
+  expires for skipping after 24 hours. Endpoint and deletion guards still
+  apply to full runs.
+- **Drive observation failures:** Failed observations leave the saved cursor
+  and mapping change versions intact. Live polls back off on failure. A
+  rejected cursor uses a replacement checkpoint and requests a covering
+  reconciliation once. Mapping Detail shows the latest error. The private
+  `diagnostics/drive-feed.log` retains 64 entries with time, error kind,
+  HTTP status when available, and a fixed message.
 - **Bounded capture and observer delivery:** Stdout/stderr lines are bounded by
   line length, line count, and total bytes. Live observer delivery uses a
   bounded, nonblocking `SyncSender::try_send` with drop accounting. Capture

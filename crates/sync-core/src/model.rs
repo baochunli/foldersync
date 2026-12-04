@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::Intent;
 
-/// Default remote polling interval for small active mappings (5 minutes).
-pub const DEFAULT_ACTIVE_SCHEDULE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Default safety-check interval after a completed check.
+pub const DEFAULT_ACTIVE_SCHEDULE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Default remote polling interval for large archival mappings (15 minutes).
 pub const DEFAULT_ARCHIVE_SCHEDULE_INTERVAL: Duration = Duration::from_secs(15 * 60);
