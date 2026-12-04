@@ -243,7 +243,10 @@ Credentials, Apple IDs, app-specific passwords, and Team IDs are **never** store
 
 Upgrade the application and bundled `rclone` engine deliberately:
 
-1. **Stop scheduling and drain active jobs:** Pause scheduling and let any active run finish cleanly (or stop it explicitly), then quit FolderSync so the exclusive OS state lock (`manager.lock`) is released.
+1. **Stop scheduling and drain active jobs.** If you want an active run to
+   finish first, choose **Pause scheduling** and wait. Then choose
+   **Quit FolderSync**, confirm **Stop and quit** if prompted, and wait for
+   the app to exit so it releases the exclusive OS state lock (`manager.lock`).
 2. **Create a consistent local state checkpoint:** With all writers stopped, back up `~/Library/Application Support/FolderSync/` (`state.sqlite`, `accounts/`, `mappings/` including opaque `bisync/` workdirs, `runs/`, and `recovery-records/`) together as one unit. Never copy bisync state from another computer.
 3. **Verify compatibility:** Confirm SQLite schema migrations (`schema_migrations` is forward-only; opening a newer DB with an older binary fails explicitly rather than downgrading silently) and rclone bisync listing compatibility for the new pinned `rclone` version.
 4. **Re-run qualification:** Run `tests/qualification/run-local.sh` and CI. For engine or backend changes, complete the [owner Drive qualification checks](qualification.md#1-real-google-drive-qualification-testsqualificationrun-drivesh) before distribution.

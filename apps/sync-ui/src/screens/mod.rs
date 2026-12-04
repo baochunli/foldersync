@@ -12,7 +12,7 @@ pub mod sidebar;
 pub mod welcome;
 pub mod wizard;
 
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use nsh_base::alert_dialog;
 use nsh_core::{element::Owner, file_dialog::OpenDialog, prelude::*};
@@ -169,7 +169,7 @@ fn stopped_first_sync_actions(ctrl: &AppController, id: &MappingId, name: &str) 
 #[derive(Clone)]
 pub enum AppDataSource {
     /// Real `sync-manager` running on a dedicated worker thread (default).
-    Manager(Rc<ManagerSource>),
+    Manager(Arc<ManagerSource>),
     /// Pure in-memory demo source (`FOLDERSYNC_DEMO=1` or `--demo`).
     Demo(Rc<DemoSource>),
 }
@@ -186,6 +186,7 @@ pub struct AppController {
     pub schedule_clock: Signal<chrono::DateTime<chrono::Utc>>,
     /// True while controlled shutdown is waiting for an active run to finish stopping.
     pub quitting: Signal<bool>,
+    pub(crate) scheduling_request: Signal<Option<bool>>,
     pub source: AppDataSource,
     owner: Owner,
     picker_open: Signal<bool>,
@@ -196,7 +197,7 @@ pub struct AppController {
 
 impl AppController {
     /// Creates a controller backed by the real `ManagerSource`.
-    pub fn new_manager(manager: Rc<ManagerSource>) -> Self {
+    pub fn new_manager(manager: Arc<ManagerSource>) -> Self {
         let initial = manager.snapshot();
         Self {
             snapshot: signal(initial),
@@ -204,6 +205,7 @@ impl AppController {
             elapsed_offset: signal(0),
             schedule_clock: signal(chrono::Utc::now()),
             quitting: signal(false),
+            scheduling_request: signal(None),
             source: AppDataSource::Manager(manager),
             owner: Owner::current(),
             picker_open: signal(false),
@@ -221,6 +223,7 @@ impl AppController {
             elapsed_offset: signal(0),
             schedule_clock: signal(chrono::Utc::now()),
             quitting: signal(false),
+            scheduling_request: signal(None),
             source: AppDataSource::Demo(demo),
             owner: Owner::current(),
             picker_open: signal(false),
@@ -244,6 +247,11 @@ impl AppController {
         }
     }
 
+    pub(crate) fn toggle_scheduling(&self) {
+        let paused = self.snapshot.with_untracked(|snap| snap.scheduling_paused);
+        self.send(UiCommand::SetSchedulingPaused(!paused));
+    }
+
     /// Dispatches a `UiCommand` without blocking the NSH thread.
     pub fn send(&self, cmd: UiCommand) {
         let reset_elapsed = matches!(
@@ -259,6 +267,14 @@ impl AppController {
         }
         match &self.source {
             AppDataSource::Manager(mgr) => {
+                if let UiCommand::SetSchedulingPaused(paused) = &cmd {
+                    if self.quitting.get_untracked()
+                        || self.scheduling_request.get_untracked().is_some()
+                    {
+                        return;
+                    }
+                    self.scheduling_request.set(Some(*paused));
+                }
                 if matches!(&cmd, UiCommand::WizardCreateNewFolder(_)) {
                     self.snapshot.update(|snap| {
                         if snap.wizard.step == WizardStep::Folder
@@ -527,6 +543,14 @@ impl AppController {
                 nsh_core::element::desktop::quit();
             }
         }
+    }
+}
+
+pub(crate) fn scheduling_toggle_label(paused: bool) -> &'static str {
+    if paused {
+        "Resume scheduling"
+    } else {
+        "Pause scheduling"
     }
 }
 
