@@ -118,6 +118,36 @@ original log and case history are preserved. The mapping then uses the
 checked continuation path. Cases without enough saved evidence remain in
 Recovery for review.
 
+### Network loss, sign-in failures, and duplicate Drive paths
+
+For first sync and regular sync, FolderSync watches the engine's live output
+for a connection failure or rejected credentials. It asks the engine to stop
+immediately and escalates after 45 seconds if it has not exited. **Network
+lost** uses the existing retry backoff when the mapping has safe recovery
+state. **Sign-in failed** holds the mapping pending reconnect. A regular sync
+without a usable saved listing pair opens a recovery case.
+
+Drive allows different objects to have the same name under one parent. A
+connection drop during a first upload can leave two same-name folders if
+Drive accepted a folder creation request and its reply was lost before the
+request was retried. A first-sync check reports the affected relative path,
+count, and whether the duplicates are folders or files. It shows up to five
+paths and counts any additional findings. It stops before continuing an
+ambiguous transfer. First upload uses one attempt per low-level Drive request
+to reduce the chance of a repeated create.
+
+Choose **Open cloud folder** under **Locations** in **Mapping Detail**. If
+the button is unavailable, open Google Drive in a browser and go to the
+**Cloud folder** path shown there. Follow the parent path reported by
+FolderSync and review every copy. Consolidate folder contents while giving
+same-name files distinct names, and move any redundant empty folders out of
+the mapped tree. Resolve duplicate files by
+renaming or moving copies after reviewing their contents. For an upload,
+keep the Drive files that match the Mac source at their original paths and
+preserve any additional versions outside the mapped Drive folder. Then
+choose **Resume first sync**. The manager checks endpoints and the copied
+subset again before transferring files. [Household troubleshooting](household-guide.md#troubleshoot-a-stopped-sync)
+
 ## Durable state layout and exclusive locking (`sync-manager`)
 
 `sync-manager` resolves the state directory through platform APIs (macOS

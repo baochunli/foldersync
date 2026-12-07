@@ -120,6 +120,8 @@ impl SignInFailureKind {
             "token expired",
             "drive access expired or was revoked",
             "401 unauthorized",
+            "googleapi: error 401:",
+            "invalid credentials",
         ]) {
             Self::Expired
         } else if text.contains("53682")
@@ -600,6 +602,7 @@ pub(crate) fn run_drive_auth_with_manifest_locked(
         SpawnOptions {
             limits: OutputLimits::default(),
             line_observer: Some(tx),
+            ..SpawnOptions::default()
         },
     )?;
 

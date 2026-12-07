@@ -434,6 +434,7 @@ impl LaunchedRunBackend for FakeLaunchedBackend {
     fn wait(self: Box<Self>) -> Result<RunOutput, ManagerError> {
         let mut buf = BoundedLineBuffer::new(self.options.limits);
         for line in self.script.lines {
+            self.options.notify_connectivity_failure(&line);
             if let Some(tx) = &self.options.line_observer
                 && tx.try_send(line.clone()).is_err()
             {

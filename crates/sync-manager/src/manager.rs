@@ -18,11 +18,12 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rclone_adapter::{
-    AccountConfigLock, AuthUrlCallback, BackupDir2, BoundedLineBuffer, DRIVE_UPLOAD_LIMIT_MESSAGE,
-    ExitStatusInfo, InitPreference, LogEvent, LsJsonRequest, Outcome, OutputLimits, OutputLine,
-    Path2, ProcessControl, RealProcessRunner, RunMode, SignInFailure, SpawnOptions, StreamKind,
-    classify_initialization_outcome, classify_outcome, classify_run_outcome, parse_log_line,
-    redact_sign_in_values, request::MAX_BANDWIDTH_LIMIT_MIB_S, sanitize_sign_in_details,
+    AccountConfigLock, AuthUrlCallback, BackupDir2, BoundedLineBuffer, ConnectivityFailure,
+    DRIVE_UPLOAD_LIMIT_MESSAGE, ExitStatusInfo, InitPreference, LogEvent, LsJsonRequest, Outcome,
+    OutputLimits, OutputLine, Path2, ProcessControl, RealProcessRunner, RunMode, SignInFailure,
+    SpawnOptions, StreamKind, classify_initialization_outcome, classify_outcome,
+    classify_run_outcome, parse_log_line, redact_sign_in_values,
+    request::MAX_BANDWIDTH_LIMIT_MIB_S, sanitize_sign_in_details,
 };
 use serde::{Deserialize, Serialize};
 use sync_core::{
@@ -55,7 +56,7 @@ use crate::{
     },
     archive_writer::{estimated_zip_size, verify_zip, write_zip},
     clock::{Clock, SystemClock},
-    error::ManagerError,
+    error::{ManagerError, NETWORK_LOST_CAUSE},
     finder::{
         FinderActionFileOutcome, FinderNotifier, FinderStatusWriter, NoopFinderNotifier,
         ValidatedFinderAction, claim_finder_action_files,
@@ -1280,7 +1281,7 @@ impl QueuedJob {
         }
         let first_sync_retry = matches!(&self.kind,
             QueuedJobKind::Prepared { first_sync: Some(FirstSyncRequest::Resume(run)), .. }
-                if run.outcome_kind.as_deref() == Some("retryable") || run.retry_not_before.is_some());
+                if run.is_backoff_failure() || run.retry_not_before.is_some());
         if first_sync_retry
             || guard
                 .schedules
@@ -6213,7 +6214,7 @@ fn restore_schedules(
         schedule.quota_retry_at = recent.first().and_then(|run| run.retry_not_before);
         let streak = recent
             .iter()
-            .take_while(|run| run.outcome_kind.as_deref() == Some("retryable"))
+            .take_while(|run| run.is_backoff_failure())
             .count();
         if let Some(run) = recent.first().filter(|_| streak > 0) {
             schedule.retry_count = (streak as u32).min(MAX_RETRY_COUNT);
@@ -8489,7 +8490,7 @@ fn first_sync_retry_at(
     run: &RunRecord,
 ) -> Result<Option<DateTime<Utc>>, ManagerError> {
     let mut due = run.retry_not_before;
-    if run.outcome_kind.as_deref() == Some("retryable")
+    if run.is_backoff_failure()
         && let Some(finished) = run
             .finished_at
             .as_deref()
@@ -8498,7 +8499,7 @@ fn first_sync_retry_at(
         let streak = store
             .retry_runs(&run.generation_id)?
             .iter()
-            .take_while(|attempt| attempt.outcome_kind.as_deref() == Some("retryable"))
+            .take_while(|attempt| attempt.is_backoff_failure())
             .count() as u32;
         due = due.max(Some(
             finished + backoff(streak.clamp(1, MAX_RETRY_COUNT), run.id.as_str()),
@@ -8768,9 +8769,15 @@ fn build_snapshot_with_scheduling(
                 .files_transferred
                 .saturating_add(run.files_already_present),
             total_files: run.first_sync_total_files,
-            cause: (!first_sync_was_stopped(run))
-                .then(|| run.outcome_detail.clone())
-                .flatten(),
+            cause: match run.outcome_kind.as_deref() {
+                Some("auth_failure" | "authentication_failure") => Some(
+                    SignInFailure::from_stderr(run.outcome_detail.as_deref().unwrap_or_default())
+                        .cause()
+                        .into(),
+                ),
+                _ if first_sync_was_stopped(run) => None,
+                _ => run.outcome_detail.clone(),
+            },
         });
         let first_sync_progress = resume_run.map(|run| FirstSyncProgress {
             files_copied: run
@@ -10798,6 +10805,9 @@ fn abort_endpoint_check_failed_locked(
         None if matches!(err, ManagerError::AccountBusy { .. }) => {
             ("retryable", RunOutcome::RetryableFailure)
         }
+        None if matches!(err, ManagerError::NetworkLost) => {
+            ("network_lost", RunOutcome::RetryableFailure)
+        }
         None => ("preflight_failed", RunOutcome::RetryableFailure),
     };
     run.status = "failed".to_string();
@@ -10811,7 +10821,7 @@ fn abort_endpoint_check_failed_locked(
         _ => err.cause(),
     });
     run.last_verified_phase = "pre_spawn_endpoint_check_failed".to_string();
-    if outcome_kind != "retryable" {
+    if !run.is_backoff_failure() {
         run.retry_not_before = None;
     }
 
@@ -10858,7 +10868,7 @@ fn abort_endpoint_check_failed_locked(
     if let Some(schedule) = guard.schedules.get_mut(&run.mapping_id) {
         schedule.finish(
             inner.clock.now_utc(),
-            outcome_kind == "retryable",
+            run.is_backoff_failure(),
             run.id.as_str(),
         );
         schedule.quota_retry_at = run.retry_not_before;
@@ -11474,7 +11484,10 @@ fn execute_prepared_job(
                 abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
             } else if automatic_resume
                 && event.is_none()
-                && !matches!(*err, ManagerError::AccountBusy { .. })
+                && !matches!(
+                    *err,
+                    ManagerError::AccountBusy { .. } | ManagerError::NetworkLost
+                )
             {
                 finish_with_run_failure_locked(
                     inner,
@@ -11635,7 +11648,10 @@ fn execute_prepared_job(
                 abort_before_spawn_locked(inner, &mut guard, run, abort);
             } else if automatic_resume
                 && event.is_none()
-                && !matches!(*err, ManagerError::AccountBusy { .. })
+                && !matches!(
+                    *err,
+                    ManagerError::AccountBusy { .. } | ManagerError::NetworkLost
+                )
             {
                 finish_with_run_failure_locked(inner, &mut guard, run, *err, "continuation_failed");
             } else {
@@ -11647,6 +11663,7 @@ fn execute_prepared_job(
     let files_already_present = run.files_already_present;
     let first_sync_total_files = run.first_sync_total_files;
     let (line_tx, line_rx) = mpsc::sync_channel::<OutputLine>(1024);
+    let (connectivity_tx, connectivity_rx) = mpsc::sync_channel(1);
     let forwarder_inner = Arc::clone(inner);
     let fwd_mapping = run.mapping_id.clone();
     let fwd_run = run.id.clone();
@@ -11743,6 +11760,8 @@ fn execute_prepared_job(
         let launched = match prepared_launch.spawn(SpawnOptions {
             limits: OutputLimits::default(),
             line_observer: Some(line_tx),
+            connectivity_observer: (prepared.plan.mode != RunMode::Adopt)
+                .then_some(connectivity_tx),
         }) {
             Ok(l) => l,
             Err(err) => {
@@ -11846,7 +11865,29 @@ fn execute_prepared_job(
     }
 
     // 4. Wait for child completion without holding the manager state lock.
-    let wait_res = launched.wait();
+    let stopper = launched.stop_handle();
+    let (wait_res, connectivity_failure) = thread::scope(|scope| {
+        let (reaped_tx, reaped_rx) = mpsc::channel();
+        let run_id = &run.id;
+        let monitor = scope.spawn(move || {
+            let failure = connectivity_rx.recv().ok()?;
+            {
+                let guard = inner.state.lock().unwrap();
+                if guard.shutdown
+                    || guard.active_run.as_ref().is_none_or(|active| {
+                        active.stop_requested || active.volume_lost || &active.run_id != run_id
+                    })
+                {
+                    return None;
+                }
+            }
+            stop_after_connectivity_failure(stopper.as_ref(), &reaped_rx, Duration::from_secs(45));
+            Some(failure)
+        });
+        let waited = launched.wait();
+        let _ = reaped_tx.send(());
+        (waited, monitor.join().unwrap())
+    });
     let _ = forwarder.join();
 
     match wait_res {
@@ -11903,6 +11944,7 @@ fn execute_prepared_job(
                 run_out,
                 RunCompletionEvidence {
                     classified,
+                    connectivity_failure,
                     partial_inventory,
                     local_checkpoint,
                     remote_version,
@@ -11914,6 +11956,21 @@ fn execute_prepared_job(
         Err(err) => {
             finish_with_launch_error(inner, run, err);
         }
+    }
+}
+
+fn stop_after_connectivity_failure(
+    stopper: &dyn LaunchStopper,
+    reaped: &mpsc::Receiver<()>,
+    grace: Duration,
+) {
+    if let Err(err) = stopper.request_stop() {
+        eprintln!("Could not stop rclone after connectivity failure: {err}");
+    }
+    if reaped.recv_timeout(grace) == Err(mpsc::RecvTimeoutError::Timeout)
+        && let Err(err) = stopper.force_stop()
+    {
+        eprintln!("Could not force-stop rclone after connectivity failure: {err}");
     }
 }
 
@@ -12248,6 +12305,7 @@ fn read_interrupted_first_sync_progress(state_dir: &Path, run: &mut RunRecord) {
 
 struct RunCompletionEvidence {
     classified: Outcome,
+    connectivity_failure: Option<ConnectivityFailure>,
     partial_inventory: Option<ResumeInventory>,
     local_checkpoint: Option<LocalCheckpoint>,
     remote_version: Option<i64>,
@@ -12266,6 +12324,7 @@ fn finalize_completed_run(
 ) {
     let RunCompletionEvidence {
         classified,
+        connectivity_failure,
         partial_inventory,
         local_checkpoint,
         remote_version,
@@ -12332,7 +12391,7 @@ fn finalize_completed_run(
     let exact_exit = run.child_pid == Some(run_out.identity.pid)
         && run.child_start_time == run_out.identity.start_time
         && run.child_executable.as_ref() == Some(&run_out.identity.executable);
-    if owned_stop
+    if (owned_stop || connectivity_failure.is_some())
         && exact_exit
         && (is_init || run.mode == "normal")
         && let Err(err) =
@@ -12344,34 +12403,71 @@ fn finalize_completed_run(
         );
     }
     let safe_unrequested_stop = !owned_stop
+        && connectivity_failure.is_none()
         && (interrupted || volume_lost)
         && run.mode == "normal"
         && usable_bisync_workdir(&inner.state_dir, &run.workdir_path, false);
-    let (core_outcome, outcome_kind, outcome_detail, conflict_paths, recovery_seed) =
-        if owned_stop || safe_unrequested_stop {
-            (
-                RunOutcome::Stopped,
-                "stopped",
-                STOPPED_DETAIL.to_owned(),
-                Vec::new(),
-                None,
-            )
-        } else if volume_lost {
-            let cause = "The local disk disconnected while synchronization was active.".to_owned();
-            (
-                RunOutcome::Interrupted,
-                "interrupted",
-                cause.clone(),
-                Vec::new(),
-                Some(RecoverySeed {
-                    reason_kind: "volume_disconnected",
-                    cause,
-                    next_step: "Reconnect the disk, then open recovery details.".to_owned(),
-                }),
-            )
-        } else {
-            map_adapter_outcome(&classified)
-        };
+    let (core_outcome, outcome_kind, outcome_detail, conflict_paths, recovery_seed) = if owned_stop
+        || safe_unrequested_stop
+    {
+        (
+            RunOutcome::Stopped,
+            "stopped",
+            STOPPED_DETAIL.to_owned(),
+            Vec::new(),
+            None,
+        )
+    } else if volume_lost {
+        let cause = "The local disk disconnected while synchronization was active.".to_owned();
+        (
+            RunOutcome::Interrupted,
+            "interrupted",
+            cause.clone(),
+            Vec::new(),
+            Some(RecoverySeed {
+                reason_kind: "volume_disconnected",
+                cause,
+                next_step: "Reconnect the disk, then open recovery details.".to_owned(),
+            }),
+        )
+    } else if matches!(
+        classified,
+        Outcome::AccessCheckFailed { .. }
+            | Outcome::EndpointMismatch { .. }
+            | Outcome::DeletionGuardAborted { .. }
+            | Outcome::InvalidConfig { .. }
+            | Outcome::DriveUploadLimit { .. }
+    ) {
+        map_adapter_outcome(&classified)
+    } else {
+        match connectivity_failure {
+            Some(ConnectivityFailure::NetworkLost) => {
+                let recovery_seed = (run.mode == "normal"
+                        && !usable_bisync_workdir(&inner.state_dir, &run.workdir_path, true))
+                    .then(|| RecoverySeed {
+                        reason_kind: "corrupt_state",
+                        cause: "FolderSync could not verify the saved sync listings after the network was lost.".into(),
+                        next_step: "Open recovery details to check the saved sync state.".into(),
+                    });
+                let outcome = if recovery_seed.is_some() {
+                    RunOutcome::CorruptState
+                } else {
+                    RunOutcome::RetryableFailure
+                };
+                (
+                    outcome,
+                    "network_lost",
+                    NETWORK_LOST_CAUSE.into(),
+                    Vec::new(),
+                    recovery_seed,
+                )
+            }
+            Some(ConnectivityFailure::SignInFailed(reason)) => {
+                map_adapter_outcome(&Outcome::AuthFailure { reason })
+            }
+            None => map_adapter_outcome(&classified),
+        }
+    };
 
     if is_init
         && (core_outcome == RunOutcome::Stopped || outcome_kind == "drive_upload_limit")
@@ -12585,7 +12681,11 @@ fn finalize_completed_run(
             }
             schedule.pending = None;
         }
-        schedule.finish(now, outcome_kind == "retryable", run.id.as_str());
+        schedule.finish(
+            now,
+            core_outcome == RunOutcome::RetryableFailure && run.is_backoff_failure(),
+            run.id.as_str(),
+        );
         schedule.quota_retry_at = run.retry_not_before;
         if core_outcome == RunOutcome::Stopped {
             schedule.hint = None;
@@ -12614,6 +12714,34 @@ fn finalize_completed_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connectivity_stop_escalates_only_when_the_child_is_still_running() {
+        #[derive(Default)]
+        struct StopSignals(Mutex<Vec<&'static str>>);
+
+        impl LaunchStopper for StopSignals {
+            fn request_stop(&self) -> Result<(), ManagerError> {
+                self.0.lock().unwrap().push("graceful");
+                Ok(())
+            }
+
+            fn force_stop(&self) -> Result<(), ManagerError> {
+                self.0.lock().unwrap().push("force");
+                Ok(())
+            }
+        }
+
+        let (reaped, receipt) = mpsc::channel();
+        let hung = StopSignals::default();
+        stop_after_connectivity_failure(&hung, &receipt, Duration::ZERO);
+        assert_eq!(*hung.0.lock().unwrap(), ["graceful", "force"]);
+
+        reaped.send(()).unwrap();
+        let finished = StopSignals::default();
+        stop_after_connectivity_failure(&finished, &receipt, Duration::ZERO);
+        assert_eq!(*finished.0.lock().unwrap(), ["graceful"]);
+    }
 
     fn pause_fixture() -> (tempfile::TempDir, SyncManager, MappingId) {
         let scratch = tempfile::tempdir().unwrap();

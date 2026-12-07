@@ -174,6 +174,11 @@ Initialization uses the same validated base profile, except:
 - `--resync-mode path1` for a first upload or `--resync-mode path2` for a
   first download is emitted instead. A continuation uses the original
   direction after the manager verifies the partially copied destination.
+- A first upload to Drive uses `--low-level-retries 1`. Drive's folder create
+  is retried by the same pacer as other Drive requests. A lost response can
+  make that retry create another folder. One attempt prevents that replay
+  within the request and surfaces transient API failures earlier. Drive can
+  still contain duplicate names, so first-sync resume checks the listing.
 - Ordinary runs never carry `--resync` or `--resync-mode`.
 
 ### Adopt two populated folders

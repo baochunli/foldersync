@@ -1507,6 +1507,7 @@ fn run_failure_reason(outcome: &str) -> &'static str {
         "access_check_failed" | "endpoint_mismatch" => "the sync folders could not be verified",
         "preflight_failed" => "the folders did not pass the checks",
         "retryable" => "a temporary problem interrupted the sync",
+        "network_lost" => "the network connection was lost",
         "invalid_config" => "the sync settings need review",
         "corrupt_state" => "the sync history needs review",
         "continuation_failed" => "FolderSync could not resume the stopped sync",
@@ -1597,6 +1598,11 @@ fn activity_finish_messages_show_transfer_counts_and_plain_outcomes() {
             "stopped by the deletion limit",
         ),
         ("auth_failure", None, "failed: sign-in is required"),
+        (
+            "network_lost",
+            None,
+            "failed: the network connection was lost",
+        ),
         (
             "continuation_failed",
             None,
@@ -1775,6 +1781,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                         | "canceled_before_spawn"
                         | "drive_upload_limit"
                         | "retryable"
+                        | "network_lost"
                 ) {
                     state.wizard.first_sync_stopping = false;
                 } else if outcome != "preflight_failed" {
@@ -4077,9 +4084,11 @@ fn run_outcome_sentence(run: &RunRecord) -> String {
             "The sync was interrupted before it could finish.".to_owned()
         }
         "" if run.finished_at.is_none() => "The sync is in progress.".to_owned(),
-        "preflight_failed" | "launch_error" => run.outcome_detail.clone().unwrap_or_else(|| {
-            format!("The sync stopped because {}.", run_failure_reason(outcome))
-        }),
+        "preflight_failed" | "continuation_failed" | "launch_error" | "network_lost" => {
+            run.outcome_detail.clone().unwrap_or_else(|| {
+                format!("The sync stopped because {}.", run_failure_reason(outcome))
+            })
+        }
         "incomplete_diagnosis" => {
             "The sync stopped. The available log did not establish a cause.".to_owned()
         }
@@ -4104,6 +4113,7 @@ fn run_next_step(run: &RunRecord) -> String {
     match run.outcome_kind.as_deref() {
         Some("success") => "No action is required.".to_owned(),
         Some("success_with_conflicts") => "Review the conflicting files in Attention.".to_owned(),
+        Some("network_lost") => "Check your connection to Google Drive. Open the mapping for its current retry or recovery status.".to_owned(),
         Some("drive_upload_limit" | "retryable") => run
             .retry_not_before
             .map(|at| {
@@ -6387,6 +6397,10 @@ fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Ton
         Some("success") => ("Completed", Tone::Ok, IconKind::Check),
         Some("success_with_conflicts") => ("Completed with conflicts", Tone::Attn, IconKind::Bang),
         Some("drive_upload_limit") => ("Upload limit reached", Tone::Neutral, IconKind::Pause),
+        Some("network_lost") => ("Network lost", Tone::Attn, IconKind::Alert),
+        Some("auth_failure" | "authentication_failure") => {
+            ("Sign-in failed", Tone::Err, IconKind::Alert)
+        }
         Some("stopped") => ("Stopped", Tone::Neutral, IconKind::Stop),
         Some("first_sync_stopped") => ("First sync stopped", Tone::Neutral, IconKind::Stop),
         Some("canceled_before_spawn") if status == "canceled" => {

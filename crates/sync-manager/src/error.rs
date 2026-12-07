@@ -6,6 +6,8 @@ use rclone_adapter::{LaunchError, QualificationError, RequestError, SignInFailur
 use sync_core::{MappingId, ValidationError};
 use thiserror::Error;
 
+pub(crate) const NETWORK_LOST_CAUSE: &str = "Network lost. Check your connection to Google Drive.";
+
 /// Errors returned by [`crate::SyncManager`] and its storage/locking subsystems.
 #[derive(Debug, Error)]
 pub enum ManagerError {
@@ -49,9 +51,13 @@ pub enum ManagerError {
     /// Unsupported filesystem entry or filename compatibility findings blocked onboarding.
     #[error("{cause} Next step: {next_step}")]
     PreflightRejected { cause: String, next_step: String },
+    #[error("{cause}")]
+    DuplicateDrivePaths { cause: String },
     /// The process control deadline expired during an endpoint command.
     #[error("process error during the remote command: operation timed out")]
     DriveCommandTimedOut,
+    #[error("{NETWORK_LOST_CAUSE}")]
+    NetworkLost,
     #[error("{0}")]
     GoogleSignIn(SignInFailure),
     /// Another mutating job is currently active globally (§3).
@@ -130,13 +136,14 @@ impl ManagerError {
             | Self::BothSidesPopulated { cause, .. }
             | Self::AccessMarkerConflict { cause, .. }
             | Self::PreflightRejected { cause, .. }
+            | Self::DuplicateDrivePaths { cause }
             | Self::ActiveJobConflict { cause, .. }
             | Self::AccountBusy { cause, .. }
             | Self::Storage { cause, .. }
             | Self::UnsupportedSchemaVersion { cause, .. }
             | Self::Engine { cause, .. }
             | Self::Io { cause, .. } => cause.clone(),
-            Self::DriveCommandTimedOut => self.to_string(),
+            Self::DriveCommandTimedOut | Self::NetworkLost => self.to_string(),
             Self::GoogleSignIn(failure) => failure.cause().into(),
             Self::Validation(err) => err.cause.clone(),
             Self::ValidationList(errs) => errs
@@ -166,6 +173,10 @@ impl ManagerError {
             | Self::Io { next_step, .. } => next_step.clone(),
             Self::DriveCommandTimedOut => {
                 "Verify network access, account credentials, and the pinned rclone binary.".into()
+            }
+            Self::NetworkLost => "Restore the connection before continuing the sync.".into(),
+            Self::DuplicateDrivePaths { .. } => {
+                "Open the mapped folder in Google Drive and resolve the reported duplicates before resuming.".into()
             }
             Self::GoogleSignIn(failure) => failure.numbered_steps(),
             Self::Validation(err) => err.next_step.clone(),

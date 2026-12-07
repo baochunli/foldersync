@@ -70,6 +70,34 @@ Drive and shows the remaining bytes when the total is known.
 
 [Google Drive upload limits](https://developers.google.com/workspace/drive/api/guides/quotas#upload_and_storage_limits)
 
+### Troubleshoot a stopped sync
+
+- **Network lost** means the sync stopped after losing its connection to
+  Google Drive. Restore the connection and leave scheduling enabled for
+  FolderSync to check both folders and retry when it can safely continue.
+- **Sign-in failed** means Google Drive access needs attention. Reconnect the
+  account in **Accounts**, then choose **Resume first sync** for an unfinished
+  setup.
+- **Google Drive has 2 folders named `ssl` in `a/b`** means both folders have
+  the same path relative to the mapped folder. This can happen when a
+  connection drops during a first upload and Drive receives a repeated folder
+  creation request. FolderSync pauses at the ambiguous path.
+
+To fix duplicates, choose **Open cloud folder** under **Locations** in
+**Mapping Detail**. If the button is unavailable, open Google Drive in a
+browser and go to the **Cloud folder** path shown there. Go to the parent
+named in the message and inspect each same-name item. For duplicate folders,
+move the contents you want to keep into one folder.
+If file names overlap, give each copy a distinct name before moving it and
+verify that you've kept all the contents. Move the redundant folder out of
+the mapped tree once it's empty. For duplicate files, rename or move the
+copies you want to keep. If you were uploading from this Mac, keep only the
+files that match the Mac source at their original paths in the Drive mapping.
+Save additional versions in a separate Drive folder outside the mapping.
+Check that every reported path is unique, then choose **Resume first sync**.
+FolderSync checks what has already copied and reports any remaining duplicates
+before continuing.
+
 ## File and folder name changes
 
 FolderSync replaces each `:`, `\`, `<`, `>`, `"`, `|`, `?`, `*`, and control

@@ -34,6 +34,7 @@ struct FixtureRunner {
     mkdir_calls: AtomicUsize,
     fail_next_mkdir: AtomicBool,
     synthesize_drive_ids: bool,
+    duplicate_top_level_folder: Mutex<Option<String>>,
     pre_move_check_fault: Mutex<Option<CheckFault>>,
     post_move_check_fault: Mutex<Option<(usize, CheckFault)>>,
     stop_after_first_move: Mutex<Option<mpsc::Sender<()>>>,
@@ -165,6 +166,16 @@ impl ProcessRunner for FixtureRunner {
                     };
                     entry["ID"] = id.into();
                 }
+                if subpath == "Data/Research"
+                    && let Some(folder) = self.duplicate_top_level_folder.lock().unwrap().as_ref()
+                    && let Some(entry) = entries
+                        .iter()
+                        .find(|entry| entry["Path"] == folder.as_str() && entry["IsDir"] == true)
+                {
+                    let mut duplicate = entry.clone();
+                    duplicate["ID"] = "duplicate-folder-id".into();
+                    entries.push(duplicate);
+                }
                 lines.retain(|line| line.stream != StreamKind::Stdout);
                 lines.push(OutputLine {
                     stream: StreamKind::Stdout,
@@ -209,6 +220,7 @@ impl Fixture {
             mkdir_calls: AtomicUsize::new(0),
             fail_next_mkdir: AtomicBool::new(false),
             synthesize_drive_ids,
+            duplicate_top_level_folder: Mutex::new(None),
             pre_move_check_fault: Mutex::new(None),
             post_move_check_fault: Mutex::new(None),
             stop_after_first_move: Mutex::new(None),
@@ -1010,6 +1022,49 @@ fn first_sync_downloads_and_reuses_existing_marker_bytes() {
         fs::read(fx.root().join("Data/Research/RCLONE_TEST")).unwrap(),
         marker.as_bytes()
     );
+}
+
+#[test]
+fn regular_drive_sync_ignores_an_excluded_duplicate_top_level_folder() {
+    let Some(fx) = Fixture::new_with_drive_ids(true, true) else {
+        return;
+    };
+    let mut mapping = fx.mapping("local", "research-id", "Data/Research");
+    mapping.extra_exclusions.insert("/CloudOnly/**".into());
+    let local = fx.root().join("local");
+    let remote = fx.root().join("Data/Research");
+    fs::write(local.join("note"), b"first sync").unwrap();
+    fx.manager.add_mapping(mapping).unwrap();
+    fx.manager
+        .initialize(InitializeCommand {
+            mapping_id: MappingId::new("local"),
+            expected_direction: Some(rclone_adapter::InitPreference::Path1),
+        })
+        .unwrap();
+    let snapshot = fx
+        .manager
+        .wait_until_idle(Duration::from_secs(120))
+        .unwrap();
+    assert_eq!(
+        snapshot.mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+
+    fs::create_dir(remote.join("CloudOnly")).unwrap();
+    fs::write(remote.join("CloudOnly/notes"), b"excluded").unwrap();
+    *fx.runner.duplicate_top_level_folder.lock().unwrap() = Some("CloudOnly".into());
+    fs::write(local.join("new-note"), b"regular sync").unwrap();
+    fx.manager.run_now("local").unwrap();
+    let snapshot = fx
+        .manager
+        .wait_until_idle(Duration::from_secs(120))
+        .unwrap();
+    assert_eq!(
+        snapshot.mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(fs::read(remote.join("new-note")).unwrap(), b"regular sync");
+    assert!(!local.join("CloudOnly").exists());
 }
 
 #[test]

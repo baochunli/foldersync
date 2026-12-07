@@ -899,7 +899,11 @@ impl MappingSnapshot {
                 status_line: if upload_limited {
                     DRIVE_UPLOAD_LIMIT_PAUSE.to_owned()
                 } else {
-                    "First sync paused by a temporary problem".to_owned()
+                    match &self.modifier {
+                        StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| "First sync paused by a temporary problem".to_owned())
                 },
                 why_line: self.retry_label(scheduling_paused),
                 secondary_link: None,
@@ -952,13 +956,18 @@ impl MappingSnapshot {
         }
 
         if let StatusModifier::StoppedFirstSync(stopped) = &self.modifier {
+            let needs_sign_in = readiness == Readiness::AuthenticationRequired;
             return PresentedStatus {
-                pill_label: None,
-                pill_tone: Tone::Neutral,
+                pill_label: needs_sign_in.then(|| "Sign-in failed".to_owned()),
+                pill_tone: if needs_sign_in {
+                    Tone::Attn
+                } else {
+                    Tone::Neutral
+                },
                 icon: IconKind::Stop,
                 status_line: stopped.status_text(),
                 why_line: stopped.cause.clone(),
-                secondary_link: None,
+                secondary_link: needs_sign_in.then_some(StatusLink::Reconnect),
                 sync_now_enabled: false,
                 show_stop: false,
                 show_force_stop: false,
