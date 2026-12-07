@@ -131,14 +131,17 @@ Drive allows different objects to have the same name under one parent. A
 connection drop during a first upload can leave two same-name folders if
 Drive accepted a folder creation request and its reply was lost before the
 request was retried. A first-sync check reports the affected relative path,
-count, and whether the duplicates are folders or files. It stops before
-continuing an ambiguous transfer. First upload uses one attempt per low-level
-Drive request to reduce the chance of a repeated create.
+count, and whether the duplicates are folders or files. It shows up to five
+paths and counts any additional findings. It stops before continuing an
+ambiguous transfer. First upload uses one attempt per low-level Drive request
+to reduce the chance of a repeated create.
 
-Open the mapped cloud folder from **Mapping Detail** and follow the parent
-path reported by FolderSync. Review every copy in Google Drive. Consolidate
-folder contents while giving same-name files distinct names, and move any
-redundant empty folders out of the mapped tree. Resolve duplicate files by
+Choose **Open cloud folder** under **Locations** in **Mapping Detail**. If
+the button is unavailable, open Google Drive in a browser and go to the
+**Cloud folder** path shown there. Follow the parent path reported by
+FolderSync and review every copy. Consolidate folder contents while giving
+same-name files distinct names, and move any redundant empty folders out of
+the mapped tree. Resolve duplicate files by
 renaming or moving copies after reviewing their contents. For an upload,
 keep the Drive files that match the Mac source at their original paths and
 preserve any additional versions outside the mapped Drive folder. Then

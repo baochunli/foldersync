@@ -899,7 +899,11 @@ impl MappingSnapshot {
                 status_line: if upload_limited {
                     DRIVE_UPLOAD_LIMIT_PAUSE.to_owned()
                 } else {
-                    "First sync paused by a temporary problem".to_owned()
+                    match &self.modifier {
+                        StatusModifier::StoppedFirstSync(stopped) => stopped.cause.clone(),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| "First sync paused by a temporary problem".to_owned())
                 },
                 why_line: self.retry_label(scheduling_paused),
                 secondary_link: None,

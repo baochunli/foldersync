@@ -159,8 +159,27 @@ fn render_detail(
         )
     };
 
-    let cloud_more = m.cloud_path.clone();
-    let has_cloud_url = cloud_more.starts_with("https://");
+    let folder_id = &m.cloud_folder_id;
+    let cloud_url = if snap
+        .accounts
+        .iter()
+        .any(|account| account.id == m.account_id && account.is_drive)
+        && !folder_id.is_empty()
+        && folder_id.len() <= 255
+        && folder_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Some(format!(
+            "https://drive.google.com/drive/folders/{folder_id}"
+        ))
+    } else {
+        m.cloud_path
+            .starts_with("https://")
+            .then(|| m.cloud_path.clone())
+    };
+    let cloud_more = cloud_url.clone();
+    let has_cloud_url = cloud_url.is_some();
     let more_btn = app_button(
         "More ▾",
         BtnKind::Default,
@@ -183,8 +202,8 @@ fn render_detail(
                 MenuItem::new("Open cloud folder")
                     .disabled(!has_cloud_url)
                     .on_select(move || {
-                        if cp.starts_with("https://") {
-                            c_open.send(UiCommand::OpenCloudUrl(cp.clone()));
+                        if let Some(url) = &cp {
+                            c_open.send(UiCommand::OpenCloudUrl(url.clone()));
                         }
                     }),
                 MenuItem::separator(),
@@ -198,7 +217,6 @@ fn render_detail(
 
     // Locations card — derive cloud ID and volume identity status from snapshot (never hardcoded).
     let lp_reveal = m.local_path.clone();
-    let cp_open = m.cloud_path.clone();
     let c_loc_rev = ctrl.clone();
     let c_loc_open = ctrl.clone();
 
@@ -355,13 +373,12 @@ fn render_detail(
                 "Open cloud folder",
                 BtnKind::Default,
                 true,
-                !cp_open.starts_with("https://"),
+                !has_cloud_url,
                 None,
-                (!cp_open.starts_with("https://"))
-                    .then_some("Cloud web link is not available for this account"),
+                (!has_cloud_url).then_some("Cloud web link is not available for this account"),
                 move || {
-                    if cp_open.starts_with("https://") {
-                        c_loc_open.send(UiCommand::OpenCloudUrl(cp_open.clone()));
+                    if let Some(url) = &cloud_url {
+                        c_loc_open.send(UiCommand::OpenCloudUrl(url.clone()));
                     }
                 },
             )),
@@ -1542,6 +1559,65 @@ mod tests {
     use nsh_core::element::Root;
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
+
+    #[component]
+    fn RetryPendingDriveFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let id = MappingId::new("notes-stopped");
+        ctrl.snapshot.update(|snap| {
+            let mapping = snap.mappings.iter_mut().find(|m| m.id == id).unwrap();
+            mapping.cloud_folder_id = "1Fixture_Drive-Folder".to_owned();
+            let StatusModifier::StoppedFirstSync(stopped) = &mut mapping.modifier else {
+                panic!("expected a stopped first sync");
+            };
+            stopped.cause = Some("Network lost. Check your connection to Google Drive.".to_owned());
+            mapping.first_sync_progress = Some(sync_manager::snapshot::FirstSyncProgress {
+                files_copied: 3,
+                total_files: Some(8),
+                bytes_copied: None,
+                total_bytes: None,
+            });
+            mapping.next_check = Some(crate::contract::ScheduledCheck {
+                at: "2026-01-01T14:15:00Z".parse().unwrap(),
+                retry: true,
+            });
+        });
+        let snapshot = ctrl.snapshot;
+        view()
+            .child(dynamic(move || {
+                text(snapshot.get().status_notice.unwrap_or_default())
+            }))
+            .child(detail_view(ctrl, id))
+    }
+
+    #[test]
+    fn detail_opens_drive_folder_id_for_account_path() {
+        let mut config = EngineConfig::new(Root::of::<RetryPendingDriveFixture>());
+        config.viewport = size(px(1120.0), px(1600.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.screen().enabled("text:Open cloud folder").unwrap());
+        assert!(app.screen().texts().contains(&"household:Data/Recipes"));
+        app.press("text:Open cloud folder").unwrap();
+        assert!(app.screen().texts().contains(
+            &"Simulated Open cloud folder for https://drive.google.com/drive/folders/1Fixture_Drive-Folder (demo mode)"
+        ));
+    }
+
+    #[test]
+    fn detail_shows_network_loss_and_retry_time_for_first_sync() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<RetryPendingDriveFixture>())).unwrap();
+        app.first_render().unwrap();
+        let texts = app.screen().texts();
+        assert!(texts.contains(&"Network lost. Check your connection to Google Drive."));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with("Expected to continue after "))
+        );
+        assert!(texts.contains(&"3 of 8 files copied"));
+    }
 
     #[component]
     fn BusyRecoveryFixture() -> impl IntoElement {

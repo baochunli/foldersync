@@ -1370,19 +1370,11 @@ pub(crate) fn verify_drive_marker_with_runner(
     collection: &CloudCollection,
     runner: &dyn ProcessRunner,
 ) -> Result<Vec<u8>, AccountError> {
+    // Inspect the marker independently of mapping filters so a second marker
+    // cannot be hidden. Data path checks belong to the sync inventory.
     let entries = drive
         .request
         .list_entries(&collection.display_path, false, runner)?;
-    let duplicates = duplicate_path_findings(
-        entries
-            .iter()
-            .filter(|entry| !entry.path.eq_ignore_ascii_case(ACCESS_MARKER_FILENAME))
-            .map(|entry| (entry.path.as_str(), entry.is_dir)),
-        "Google Drive",
-    );
-    if !duplicates.is_empty() {
-        return Err(duplicate_drive_paths_error(duplicates).into());
-    }
     read_drive_marker(drive, collection, &entries, runner)?.ok_or_else(|| {
         drive_marker_error(
             &collection.display_path,
@@ -1693,13 +1685,19 @@ fn index_resume_entries<'a>(
 }
 
 fn duplicate_drive_paths_error(findings: Vec<NameFinding>) -> ManagerError {
-    ManagerError::DuplicateDrivePaths {
-        cause: findings
-            .into_iter()
-            .map(|finding| finding.cause)
-            .collect::<Vec<_>>()
-            .join(" "),
+    const MAX_REPORTED_PATHS: usize = 5;
+    let remaining = findings.len().saturating_sub(MAX_REPORTED_PATHS);
+    let mut cause = findings
+        .into_iter()
+        .take(MAX_REPORTED_PATHS)
+        .map(|finding| finding.cause)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if remaining > 0 {
+        let paths = if remaining == 1 { "path" } else { "paths" };
+        cause.push_str(&format!(" {remaining} more duplicate {paths}."));
     }
+    ManagerError::DuplicateDrivePaths { cause }
 }
 
 fn duplicate_path_findings<'a>(
@@ -1850,6 +1848,28 @@ mod tests {
                 .next_step()
                 .contains("Open the mapped folder in Google Drive")
         );
+    }
+
+    #[test]
+    fn resume_limits_duplicate_drive_paths_to_five_findings_and_a_count() {
+        let records: Vec<_> = (1..=7)
+            .flat_map(|n| {
+                let name = format!("folder-{n}");
+                let entry = serde_json::json!({"Path": name, "Name": name, "IsDir": true});
+                [entry.clone(), entry]
+            })
+            .collect();
+        let entries =
+            rclone_adapter::parse_lsjson_entries(&serde_json::to_string(&records).unwrap())
+                .unwrap();
+        let error = index_resume_entries(&entries, true, "local").unwrap_err();
+        let cause = error.cause();
+        for n in 1..=5 {
+            assert!(cause.contains(&format!("`folder-{n}`")), "{cause}");
+        }
+        assert!(!cause.contains("`folder-6`"), "{cause}");
+        assert!(!cause.contains("`folder-7`"), "{cause}");
+        assert!(cause.ends_with("2 more duplicate paths."), "{cause}");
     }
 
     #[test]

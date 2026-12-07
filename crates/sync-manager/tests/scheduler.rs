@@ -425,6 +425,58 @@ fn retryable_first_sync_resumes_with_backoff_in_the_original_direction() {
 }
 
 #[test]
+fn regular_bisync_retries_after_network_loss_with_intact_workdir() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    fx.initialize("notes");
+    fx.launcher.push_script(FakeLaunchScript {
+        wait_for_stop: true,
+        lines: vec![OutputLine {
+            stream: StreamKind::Stderr,
+            text: serde_json::json!({
+                "level": "error",
+                "msg": "Failed to copy: dial tcp: lookup www.googleapis.com: no such host"
+            })
+            .to_string(),
+            truncated: false,
+        }],
+        ..Default::default()
+    });
+    fx.manager.run_now("notes").unwrap();
+
+    let stopped = fx.manager.wait_until_idle(Duration::from_secs(5)).unwrap();
+    let mapping = &stopped.mappings[0];
+    assert_eq!(fx.launcher.stop_calls(), 1);
+    assert_eq!(mapping.readiness, Readiness::Ready);
+    assert_eq!(mapping.last_run_outcome, Some(RunOutcome::RetryableFailure));
+    let run = fx
+        .manager
+        .get_run(mapping.last_run_id.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.outcome_kind.as_deref(), Some("network_lost"));
+    let retry_at = mapping.retry_at.expect("regular bisync retry deadline");
+    assert!((30..=36).contains(&(retry_at - fx.epoch).num_seconds()));
+
+    fx.tick(29, &[]);
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(37, &[]);
+    let retried = fx.idle();
+    assert_eq!(
+        retried.mappings[0].last_run_outcome,
+        Some(RunOutcome::Success)
+    );
+    assert_eq!(retried.mappings[0].retry_at, None);
+    let plans = fx.launcher.launched_plans();
+    assert_eq!(plans.len(), 3);
+    assert_eq!(plans[1].mode, RunMode::Normal);
+    assert_eq!(plans[2].mode, RunMode::Normal);
+    assert_eq!(plans[0].workdir, plans[1].workdir);
+    assert_eq!(plans[1].workdir, plans[2].workdir);
+}
+
+#[test]
 fn drive_401_stops_bisync_and_requires_sign_in() {
     for first_sync in [true, false] {
         let fx = Fixture::new();
