@@ -66,11 +66,22 @@ fn render_detail(
     let name_more = m.display_name.clone();
     let local_more = m.local_path.clone();
 
-    let mut status_row = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
+    let mut status_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_wrap();
     if let Some(pill_label) = &pres.pill_label {
         status_row = status_row.child(status_pill(pres.icon, pill_label.clone(), pres.pill_tone));
     }
-    status_row = status_row.child(text(pres.status_line.clone()).text_color(p.fg));
+    status_row = status_row.child(
+        text(pres.status_line.clone())
+            .max_w(relative(1.0))
+            .flex_shrink(1.0)
+            .text_color(p.fg),
+    );
     if let Some(link) = pres.secondary_link {
         let ctrl_l = ctrl.clone();
         let id_rec = m.id.clone();
@@ -86,7 +97,12 @@ fn render_detail(
     if (manual_first_sync_resume || pres.icon == IconKind::Stop || m.pending_retry().is_some())
         && let Some(cause) = pres.why_line.as_ref()
     {
-        status_row = status_row.child(text(cause.clone()).text_color(p.muted));
+        status_row = status_row.child(
+            text(cause.clone())
+                .max_w(relative(1.0))
+                .flex_shrink(1.0)
+                .text_color(p.muted),
+        );
     }
     if m.awaiting_first_sync_retry()
         && let Some(label) = m.first_sync_progress_label()
@@ -997,12 +1013,15 @@ fn render_detail(
                                 .flex_col()
                                 .gap(px(6.0))
                                 .flex_1()
+                                .min_w(px(0.0))
                                 .child(page_title(m.display_name.clone()))
                                 .child(status_row),
                         )
                         .child({
                             let mut bar = view()
                                 .flex_row()
+                                .flex_wrap()
+                                .max_w(relative(1.0))
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(if m.awaiting_first_sync_retry() {
