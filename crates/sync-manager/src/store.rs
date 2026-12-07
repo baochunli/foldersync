@@ -417,6 +417,15 @@ pub struct RunRecord {
     pub conflict_count: u64,
 }
 
+impl RunRecord {
+    pub(crate) fn is_backoff_failure(&self) -> bool {
+        matches!(
+            self.outcome_kind.as_deref(),
+            Some("retryable" | "network_lost")
+        )
+    }
+}
+
 mod opt_process_start_time_serde {
     use rclone_adapter::ProcessStartTime;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};

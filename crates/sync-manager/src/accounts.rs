@@ -295,6 +295,12 @@ impl From<LsJsonError> for AccountError {
             LsJsonError::Process(ProcessError::TimedOut) => {
                 ManagerError::DriveCommandTimedOut.into()
             }
+            LsJsonError::AuthenticationRequired { reason: detail }
+            | LsJsonError::CommandFailed { detail, .. }
+                if rclone_adapter::is_network_failure(&detail) =>
+            {
+                ManagerError::NetworkLost.into()
+            }
             LsJsonError::AuthenticationRequired { reason } => {
                 SignInFailure::from_stderr(&reason).into()
             }

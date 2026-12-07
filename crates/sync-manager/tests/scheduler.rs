@@ -375,31 +375,16 @@ fn retryable_first_sync_resumes_with_backoff_in_the_original_direction() {
     )
     .unwrap();
     fx.launcher.push_script(FakeLaunchScript {
-        exit_status: ExitStatusInfo {
-            code: Some(7),
-            signal: None,
-        },
-        lines: [
-            serde_json::json!({
-                "level": "error",
-                "msg": "Bisync critical error: connection reset by peer"
-            }),
-            serde_json::json!({
-                "level": "error",
-                "msg": "Bisync aborted. Must run --resync to recover."
-            }),
-            serde_json::json!({
-                "level": "info",
-                "msg": "Transferred",
-                "stats": {"retryError": true, "lastError": "connection reset by peer"}
-            }),
-        ]
-        .map(|event| OutputLine {
+        wait_for_stop: true,
+        lines: vec![OutputLine {
             stream: StreamKind::Stderr,
-            text: event.to_string(),
+            text: serde_json::json!({
+                "level": "error",
+                "msg": "Failed to copy: dial tcp: lookup www.googleapis.com: no such host"
+            })
+            .to_string(),
             truncated: false,
-        })
-        .to_vec(),
+        }],
         ..Default::default()
     });
     fx.manager
@@ -408,7 +393,20 @@ fn retryable_first_sync_resumes_with_backoff_in_the_original_direction() {
             expected_direction: Some(InitPreference::Path2),
         })
         .unwrap();
-    let paused = fx.idle();
+    let paused = fx.manager.wait_until_idle(Duration::from_secs(5)).unwrap();
+    assert_eq!(fx.launcher.stop_calls(), 1);
+    let run_id = paused.mappings[0].last_run_id.as_ref().unwrap();
+    let run = fx.manager.get_run(run_id).unwrap().unwrap();
+    assert_eq!(run.outcome_kind.as_deref(), Some("network_lost"));
+    assert_eq!(
+        paused.mappings[0]
+            .stopped_first_sync
+            .as_ref()
+            .unwrap()
+            .cause
+            .as_deref(),
+        Some("Network lost. Check your connection to Google Drive.")
+    );
     let retry_at = paused.mappings[0]
         .retry_at
         .expect("first sync retry deadline");
@@ -424,6 +422,50 @@ fn retryable_first_sync_resumes_with_backoff_in_the_original_direction() {
     assert_eq!(plans[0].mode, RunMode::Initialize(InitPreference::Path2));
     assert_eq!(plans[0].mode, plans[1].mode);
     assert_eq!(plans[0].workdir, plans[1].workdir);
+}
+
+#[test]
+fn drive_401_stops_bisync_and_requires_sign_in() {
+    for first_sync in [true, false] {
+        let fx = Fixture::new();
+        fx.add("notes");
+        if !first_sync {
+            fx.initialize("notes");
+        }
+        fx.launcher.push_script(FakeLaunchScript {
+            wait_for_stop: true,
+            lines: vec![OutputLine {
+                stream: StreamKind::Stderr,
+                text: serde_json::json!({
+                    "level": "error",
+                    "msg": "Failed to copy: googleapi: Error 401: Invalid Credentials"
+                })
+                .to_string(),
+                truncated: false,
+            }],
+            ..Default::default()
+        });
+        if first_sync {
+            fx.manager
+                .initialize(InitializeCommand {
+                    mapping_id: MappingId::new("notes"),
+                    expected_direction: None,
+                })
+                .unwrap();
+        } else {
+            fx.manager.run_now("notes").unwrap();
+        }
+        let held = fx.manager.wait_until_idle(Duration::from_secs(5)).unwrap();
+        assert_eq!(fx.launcher.stop_calls(), 1);
+        assert_eq!(
+            held.mappings[0].readiness,
+            Readiness::AuthenticationRequired
+        );
+        assert!(held.mappings[0].retry_at.is_none());
+        let run_id = held.mappings[0].last_run_id.as_ref().unwrap();
+        let run = fx.manager.get_run(run_id).unwrap().unwrap();
+        assert_eq!(run.outcome_kind.as_deref(), Some("auth_failure"));
+    }
 }
 
 #[test]

@@ -146,6 +146,9 @@ to stop its active run and hold that mapping until you resume it. Use
 **Pause scheduling** in the sidebar or menu bar to hold automatic runs.
 **Sync now** still works for eligible mappings.
 
+For **Network lost**, **Sign-in failed**, or same-name items in a stopped first
+sync, see [Troubleshoot a stopped sync](docs/household-guide.md#troubleshoot-a-stopped-sync).
+
 FolderSync runs a full check at least every 24 hours while the mapping is
 eligible, including the first automatic check after a restart and any check
 with uncertain evidence. **Sync now** requests a full run.

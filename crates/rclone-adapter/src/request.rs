@@ -503,6 +503,10 @@ impl BisyncRequest {
             args.push(OsString::from("--drive-skip-gdocs"));
             args.push(OsString::from("--drive-skip-shortcuts"));
             args.push(OsString::from("--drive-stop-on-upload-limit"));
+            if self.mode == RunMode::Initialize(InitPreference::Path1) {
+                // A Drive folder create may have succeeded even if its response was lost.
+                args.extend(["--low-level-retries", "1"].map(OsString::from));
+            }
         }
 
         args
@@ -1187,6 +1191,11 @@ mod tests {
             assert!(!args.contains(&"--resilient".to_string()));
             assert!(!args.contains(&"--recover".to_string()));
             assert!(args.iter().any(|arg| arg == "--fast-list"));
+            assert_eq!(
+                args.windows(2)
+                    .any(|args| args == ["--low-level-retries", "1"]),
+                pref == InitPreference::Path1
+            );
         }
     }
 

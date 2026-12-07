@@ -35,8 +35,8 @@ pub use config::{
     is_global_default_rclone_config, list_encrypted_config_remotes, verify_encrypted_config,
 };
 pub use log_parser::{
-    BisyncMarker, ConflictSide, LogEvent, LogLevel, StructuredLogEvent, TransferStats,
-    parse_log_line, parse_log_stream, strip_ansi_codes,
+    BisyncMarker, ConflictSide, ConnectivityFailure, LogEvent, LogLevel, StructuredLogEvent,
+    TransferStats, is_network_failure, parse_log_line, parse_log_stream, strip_ansi_codes,
 };
 pub use lsjson::{
     DuplicateDirFinding, LsJsonEntry, LsJsonError, LsJsonRequest, RemoteSize, ResolvedComponent,

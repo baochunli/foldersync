@@ -374,6 +374,18 @@ impl EndpointListing {
         }
         let mut name_findings = validate_names(&paths);
         if !archives {
+            let duplicates = duplicate_path_findings(
+                entries
+                    .iter()
+                    .filter(|entry| matches!(entry.kind, EntryKind::File | EntryKind::Directory))
+                    .map(|entry| (entry.path.as_str(), entry.kind == EntryKind::Directory)),
+                "Google Drive",
+            );
+            name_findings.retain(|finding| {
+                !matches!(finding.kind, NameFindingKind::ExactDuplicateName { .. })
+                    || !finding.paths.iter().all(|path| path == &finding.paths[0])
+            });
+            name_findings.splice(..0, duplicates);
             name_findings = name_findings.into_iter().map(drive_name_finding).collect();
         }
         let base = DetailedEndpointInventory {
@@ -1224,6 +1236,16 @@ fn read_drive_marker(
     runner: &dyn ProcessRunner,
 ) -> Result<Option<Vec<u8>>, AccountError> {
     let marker_path = format!("{}/{ACCESS_MARKER_FILENAME}", collection.display_path);
+    let exact = duplicate_path_findings(
+        entries
+            .iter()
+            .filter(|entry| entry.path == ACCESS_MARKER_FILENAME)
+            .map(|entry| (entry.path.as_str(), entry.is_dir)),
+        "Google Drive",
+    );
+    if let Some(finding) = exact.first() {
+        return Err(drive_marker_error(&marker_path, &finding.cause).into());
+    }
     let mut matching = entries
         .iter()
         .filter(|entry| entry.path.eq_ignore_ascii_case(ACCESS_MARKER_FILENAME));
@@ -1351,6 +1373,16 @@ pub(crate) fn verify_drive_marker_with_runner(
     let entries = drive
         .request
         .list_entries(&collection.display_path, false, runner)?;
+    let duplicates = duplicate_path_findings(
+        entries
+            .iter()
+            .filter(|entry| !entry.path.eq_ignore_ascii_case(ACCESS_MARKER_FILENAME))
+            .map(|entry| (entry.path.as_str(), entry.is_dir)),
+        "Google Drive",
+    );
+    if !duplicates.is_empty() {
+        return Err(duplicate_drive_paths_error(duplicates).into());
+    }
     read_drive_marker(drive, collection, &entries, runner)?.ok_or_else(|| {
         drive_marker_error(
             &collection.display_path,
@@ -1451,8 +1483,16 @@ pub(crate) fn verify_first_sync_subset(
     destination_is_local: bool,
     drive: bool,
 ) -> Result<ResumeInventory, ManagerError> {
-    let source = index_resume_entries(source)?;
-    let destination = index_resume_entries(destination)?;
+    let source = index_resume_entries(
+        source,
+        drive && destination_is_local,
+        "The first-sync source",
+    )?;
+    let destination = index_resume_entries(
+        destination,
+        drive && !destination_is_local,
+        "The first-sync destination",
+    )?;
     let unique_paths: BTreeSet<_> = source.keys().chain(destination.keys()).copied().collect();
     if let Some(finding) = validate_names(&unique_paths.iter().copied().collect::<Vec<_>>()).first()
     {
@@ -1593,29 +1633,124 @@ pub(crate) fn verify_first_sync_subset(
     Ok(inventory)
 }
 
-fn index_resume_entries(
-    entries: &[LsJsonEntry],
-) -> Result<BTreeMap<&str, &LsJsonEntry>, ManagerError> {
+fn index_resume_entries<'a>(
+    entries: &'a [LsJsonEntry],
+    is_drive: bool,
+    local_endpoint: &str,
+) -> Result<BTreeMap<&'a str, &'a LsJsonEntry>, ManagerError> {
     let mut index = BTreeMap::new();
+    let mut has_duplicate = false;
     for entry in entries {
         let path = entry.path.as_str();
-        if path
+        let invalid_reason = if path
             .split('/')
             .any(|part| part.is_empty() || matches!(part, "." | ".."))
-            || Path::new(path)
-                .file_name()
-                .is_none_or(|name| name != entry.name.as_str())
-            || (!entry.is_dir && entry.size < 0)
-            || index.insert(path, entry).is_some()
         {
+            Some("contains an empty or reserved path component")
+        } else if Path::new(path)
+            .file_name()
+            .is_none_or(|name| name != entry.name.as_str())
+        {
+            Some("does not match the item name reported in the listing")
+        } else if !entry.is_dir && entry.size < 0 {
+            Some("reports a negative file size")
+        } else {
+            None
+        };
+        if let Some(reason) = invalid_reason {
             return Err(ManagerError::PreflightRejected {
-                cause: format!("Could not safely identify the first-sync path `{path}`."),
-                next_step: "Review unsupported or duplicate files and folders before resuming."
-                    .into(),
+                cause: format!("The first-sync path `{}` {reason}.", path.escape_debug()),
+                next_step: "Review the reported item before resuming first sync.".into(),
             });
         }
+        has_duplicate |= index.insert(path, entry).is_some();
+    }
+    if has_duplicate {
+        let findings = duplicate_path_findings(
+            entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.is_dir)),
+            if is_drive {
+                "Google Drive"
+            } else {
+                local_endpoint
+            },
+        );
+        if is_drive {
+            return Err(duplicate_drive_paths_error(findings));
+        }
+        return Err(ManagerError::PreflightRejected {
+            cause: findings
+                .into_iter()
+                .map(|finding| finding.cause)
+                .collect::<Vec<_>>()
+                .join(" "),
+            next_step: "Resolve the reported duplicates in the local folder before resuming."
+                .into(),
+        });
     }
     Ok(index)
+}
+
+fn duplicate_drive_paths_error(findings: Vec<NameFinding>) -> ManagerError {
+    ManagerError::DuplicateDrivePaths {
+        cause: findings
+            .into_iter()
+            .map(|finding| finding.cause)
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn duplicate_path_findings<'a>(
+    entries: impl Iterator<Item = (&'a str, bool)>,
+    endpoint: &str,
+) -> Vec<NameFinding> {
+    let mut counts = BTreeMap::<&str, (usize, usize)>::new();
+    for (path, is_dir) in entries {
+        let (folders, files) = counts.entry(path).or_default();
+        if is_dir {
+            *folders += 1;
+        } else {
+            *files += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(path, (folders, files))| {
+            let occurrences = folders + files;
+            if occurrences < 2 {
+                return None;
+            }
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let location = if parent.is_empty() {
+                "the mapped folder".to_owned()
+            } else {
+                format!("`{}`", parent.escape_debug())
+            };
+            let items = match (folders, files) {
+                (0, files) => format!("{files} files"),
+                (folders, 0) => format!("{folders} folders"),
+                (folders, files) => format!(
+                    "{folders} {} and {files} {}",
+                    if folders == 1 { "folder" } else { "folders" },
+                    if files == 1 { "file" } else { "files" }
+                ),
+            };
+            Some(NameFinding {
+                kind: NameFindingKind::ExactDuplicateName {
+                    normalized_path: path.to_owned(),
+                    occurrences,
+                },
+                paths: vec![path.to_owned()],
+                cause: format!(
+                    "{endpoint} has {items} named `{}` in {location}.",
+                    name.escape_debug()
+                ),
+                next_step: format!("Resolve the reported duplicates in {endpoint} before syncing."),
+            })
+        })
+        .collect()
 }
 
 fn files_match(source: &LsJsonEntry, destination: &LsJsonEntry, drive: bool) -> bool {
@@ -1675,6 +1810,66 @@ fn rclone_partial_path(entry: &LsJsonEntry, drive_source: bool) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_lists_duplicate_drive_paths_with_item_types() {
+        let entries = rclone_adapter::parse_lsjson_entries(
+            r#"[
+            {"Path":"a/b/ssl","Name":"ssl","IsDir":true},
+            {"Path":"a/b/ssl","Name":"ssl","IsDir":true},
+            {"Path":"a/b/notes.txt","Name":"notes.txt"},
+            {"Path":"a/b/notes.txt","Name":"notes.txt"}
+        ]"#,
+        )
+        .unwrap();
+        let error = verify_first_sync_subset(
+            &[],
+            &entries,
+            Path::new("local"),
+            Path::new("remote"),
+            false,
+            true,
+        )
+        .err()
+        .expect("duplicated paths must block resume");
+        assert!(
+            error
+                .cause()
+                .contains("Google Drive has 2 folders named `ssl` in `a/b`."),
+            "{error}"
+        );
+        assert!(
+            error
+                .cause()
+                .contains("Google Drive has 2 files named `notes.txt` in `a/b`."),
+            "{error}"
+        );
+        assert!(matches!(error, ManagerError::DuplicateDrivePaths { .. }));
+        assert!(
+            error
+                .next_step()
+                .contains("Open the mapped folder in Google Drive")
+        );
+    }
+
+    #[test]
+    fn resume_explains_each_invalid_listing_entry() {
+        for (path, name, size, reason) in [
+            ("a/../b", "b", 0, "reserved path component"),
+            ("a/b", "different", 0, "does not match the item name"),
+            ("a/b", "b", -1, "negative file size"),
+        ] {
+            let entries = rclone_adapter::parse_lsjson_entries(
+                &serde_json::json!([
+                    {"Path": path, "Name": name, "Size": size}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            let err = index_resume_entries(&entries, true, "").unwrap_err();
+            assert!(err.cause().contains(reason), "{err}");
+        }
+    }
 
     #[test]
     fn resume_rejects_a_symlinked_destination_ancestor() {

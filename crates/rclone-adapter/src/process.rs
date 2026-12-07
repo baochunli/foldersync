@@ -21,8 +21,8 @@ use std::{
 use thiserror::Error;
 
 use crate::log_parser::{
-    BisyncMarker, LogEvent, LogLevel, is_plaintext_token_refresh_failure, is_raw_usage_error,
-    parse_log_line, strip_ansi_codes,
+    BisyncMarker, ConnectivityFailure, LogEvent, LogLevel, connectivity_failure,
+    is_plaintext_token_refresh_failure, is_raw_usage_error, parse_log_line, strip_ansi_codes,
 };
 
 const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -119,13 +119,26 @@ impl OutputLimits {
 
 /// Spawn options combining memory bounds with an optional bounded, nonblocking
 /// live line observer (`SyncSender`).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     pub limits: OutputLimits,
     /// Bounded, nonblocking observer channel. Lines that cannot be sent
     /// immediately via `try_send` are dropped without blocking and counted in
     /// [`CapturedOutput::observer_dropped_lines`].
     pub line_observer: Option<mpsc::SyncSender<OutputLine>>,
+    /// Dedicated bounded alert channel, independent of ordinary log traffic.
+    pub connectivity_observer: Option<mpsc::SyncSender<ConnectivityFailure>>,
+}
+
+impl SpawnOptions {
+    pub fn notify_connectivity_failure(&self, line: &OutputLine) {
+        if let Some(observer) = &self.connectivity_observer
+            && !line.truncated
+            && let Some(failure) = connectivity_failure(&line.text)
+        {
+            let _ = observer.try_send(failure);
+        }
+    }
 }
 
 /// Redacts credential-helper stderr payloads emitted by rclone's
@@ -834,11 +847,11 @@ impl StopBackend for RealChildControl {
 fn spawn_stream_reader<R: Read + Send + 'static>(
     reader: R,
     stream: StreamKind,
-    max_line_bytes: usize,
     buffer: Arc<Mutex<BoundedLineBuffer>>,
-    observer: Option<mpsc::SyncSender<OutputLine>>,
+    options: SpawnOptions,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let max_line_bytes = options.limits.max_line_bytes;
         let mut buf_reader = BufReader::new(reader);
         let mut current = Vec::new();
         let mut truncated = false;
@@ -847,7 +860,7 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
             let chunk = match buf_reader.fill_buf() {
                 Ok([]) => {
                     if !current.is_empty() || truncated {
-                        emit_line(&mut current, &mut truncated, stream, &buffer, &observer);
+                        emit_line(&mut current, &mut truncated, stream, &buffer, &options);
                     }
                     break;
                 }
@@ -855,7 +868,7 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     if !current.is_empty() || truncated {
-                        emit_line(&mut current, &mut truncated, stream, &buffer, &observer);
+                        emit_line(&mut current, &mut truncated, stream, &buffer, &options);
                     }
                     break;
                 }
@@ -871,7 +884,7 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
                         max_line_bytes,
                         &mut truncated,
                     );
-                    emit_line(&mut current, &mut truncated, stream, &buffer, &observer);
+                    emit_line(&mut current, &mut truncated, stream, &buffer, &options);
                     consumed += pos + 1;
                 } else {
                     append_bounded(&mut current, remaining, max_line_bytes, &mut truncated);
@@ -901,7 +914,7 @@ fn emit_line(
     truncated: &mut bool,
     stream: StreamKind,
     buffer: &Arc<Mutex<BoundedLineBuffer>>,
-    observer: &Option<mpsc::SyncSender<OutputLine>>,
+    options: &SpawnOptions,
 ) {
     if raw.last() == Some(&b'\r') {
         raw.pop();
@@ -915,8 +928,9 @@ fn emit_line(
     raw.clear();
     *truncated = false;
 
+    options.notify_connectivity_failure(&line);
     let mut observer_dropped = false;
-    if let Some(tx) = observer
+    if let Some(tx) = &options.line_observer
         && tx.try_send(line.clone()).is_err()
     {
         observer_dropped = true;
@@ -1025,20 +1039,14 @@ impl ProcessRunner for RealProcessRunner {
             spawn_stream_reader(
                 out,
                 StreamKind::Stdout,
-                options.limits.max_line_bytes,
                 Arc::clone(&buffer),
-                options.line_observer.clone(),
+                options.clone(),
             )
         });
-        let stderr_thread = child.stderr.take().map(|err| {
-            spawn_stream_reader(
-                err,
-                StreamKind::Stderr,
-                options.limits.max_line_bytes,
-                Arc::clone(&buffer),
-                options.line_observer,
-            )
-        });
+        let stderr_thread = child
+            .stderr
+            .take()
+            .map(|err| spawn_stream_reader(err, StreamKind::Stderr, Arc::clone(&buffer), options));
 
         let control = Arc::new(RealChildControl {
             pid,
@@ -1266,8 +1274,7 @@ impl StopBackend for FakeChildControl {
 
 struct FakeRunHandleBackend {
     script: FakeRunScript,
-    limits: OutputLimits,
-    line_observer: Option<mpsc::SyncSender<OutputLine>>,
+    options: SpawnOptions,
     control: Arc<FakeChildControl>,
 }
 
@@ -1283,10 +1290,11 @@ impl RunHandleBackend for FakeRunHandleBackend {
     }
 
     fn wait(self: Box<Self>) -> Result<RunOutput, ProcessError> {
-        let mut buf = BoundedLineBuffer::new(self.limits);
+        let mut buf = BoundedLineBuffer::new(self.options.limits);
         for mut line in self.script.lines {
             line.text = sanitize_captured_line(&line.text);
-            if let Some(tx) = &self.line_observer
+            self.options.notify_connectivity_failure(&line);
+            if let Some(tx) = &self.options.line_observer
                 && tx.try_send(line.clone()).is_err()
             {
                 buf.record_observer_drop();
@@ -1370,8 +1378,7 @@ impl ProcessRunner for FakeProcessRunner {
             identity,
             backend: Box::new(FakeRunHandleBackend {
                 script,
-                limits: options.limits,
-                line_observer: options.line_observer,
+                options,
                 control,
             }),
         })
@@ -1643,18 +1650,24 @@ mod tests {
     #[test]
     fn bounded_nonblocking_observer_drops_without_blocking_and_counts_drops() {
         let runner = FakeProcessRunner::new();
-        let lines: Vec<OutputLine> = (0..10)
+        let mut lines: Vec<OutputLine> = (0..9)
             .map(|i| OutputLine {
                 stream: StreamKind::Stderr,
                 text: format!(r#"{{"level":"info","msg":"line {i}"}}"#),
                 truncated: false,
             })
             .collect();
+        lines.push(OutputLine {
+            stream: StreamKind::Stderr,
+            text: r#"{"level":"error","msg":"dial tcp: lookup example.com: no such host"}"#.into(),
+            truncated: false,
+        });
         runner.push_run(FakeRunScript {
             lines,
             ..Default::default()
         });
         let (tx, rx) = mpsc::sync_channel(1);
+        let (connectivity_tx, connectivity_rx) = mpsc::sync_channel(1);
         let spec = ProcessSpec {
             program: PathBuf::from("/fake/rclone"),
             args: vec![OsString::from("bisync")],
@@ -1669,6 +1682,7 @@ mod tests {
                 SpawnOptions {
                     limits: OutputLimits::default(),
                     line_observer: Some(tx),
+                    connectivity_observer: Some(connectivity_tx),
                 },
             )
             .unwrap()
@@ -1680,6 +1694,10 @@ mod tests {
             r#"{"level":"info","msg":"line 0"}"#
         );
         assert!(rx.try_recv().is_err());
+        assert_eq!(
+            connectivity_rx.try_recv(),
+            Ok(ConnectivityFailure::NetworkLost)
+        );
     }
 
     #[test]
@@ -1763,6 +1781,7 @@ mod tests {
                         max_diagnostic_events: 16,
                     },
                     line_observer: None,
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap();
@@ -1789,7 +1808,7 @@ mod tests {
                 &helper_spec("stubborn_sigint"),
                 SpawnOptions {
                     line_observer: Some(tx),
-                    ..Default::default()
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap();
@@ -1820,6 +1839,7 @@ mod tests {
                 SpawnOptions {
                     limits: OutputLimits::default(),
                     line_observer: Some(tx),
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap();
@@ -1845,6 +1865,7 @@ mod tests {
                 SpawnOptions {
                     limits: OutputLimits::default(),
                     line_observer: Some(tx2),
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap();
@@ -1898,6 +1919,7 @@ mod tests {
                 SpawnOptions {
                     limits: OutputLimits::default(),
                     line_observer: Some(tx),
+                    ..SpawnOptions::default()
                 },
             )
             .unwrap()

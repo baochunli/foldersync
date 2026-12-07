@@ -129,6 +129,50 @@ pub enum LogEvent {
     Raw(String),
 }
 
+/// A diagnostic that warrants stopping an active sync.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConnectivityFailure {
+    NetworkLost,
+    SignInFailed(String),
+}
+
+pub fn is_network_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    (message.contains("lookup ") && message.contains("no such host"))
+        || [
+            "temporary failure in name resolution",
+            "server misbehaving",
+            "dial tcp ",
+            "dial tcp:",
+            "connection refused",
+            "connection reset by peer",
+            "connection timed out",
+            "network is unreachable",
+            "no route to host",
+            "i/o timeout",
+            "tls handshake timeout",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+}
+
+pub(crate) fn connectivity_failure(line: &str) -> Option<ConnectivityFailure> {
+    let LogEvent::Structured(event) = parse_log_line(line) else {
+        return None;
+    };
+    if !is_error_or_critical(&event.level) {
+        return None;
+    }
+    // An OAuth refresh can fail because DNS or the connection failed.
+    if is_network_failure(&event.plain_msg) {
+        Some(ConnectivityFailure::NetworkLost)
+    } else if matches!(event.marker, Some(BisyncMarker::AuthFailure { .. })) {
+        Some(ConnectivityFailure::SignInFailed(event.plain_msg))
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawJsonLog {
@@ -333,6 +377,7 @@ fn detect_marker(plain_msg: &str, object: Option<&str>, level: &LogLevel) -> Opt
             || lower.contains("token has been expired or revoked")
             || lower.contains("token expired")
             || lower.contains("invalid_grant")
+            || lower.contains("googleapi: error 401:")
             || lower.contains("401 unauthorized")
             || lower.contains("invalid credentials");
         let is_error_context = is_error_or_critical(level)
@@ -600,5 +645,28 @@ mod tests {
                 path: "/tmp/p1/notes/draft - final.txt.conflict1".to_string()
             })
         );
+    }
+
+    #[test]
+    fn connectivity_alerts_require_error_evidence_and_distinguish_oauth_dns_from_401() {
+        for (level, msg, expected) in [
+            ("info", "Copied invalid credentials.txt", None),
+            (
+                "error",
+                "oauth2: cannot fetch token: lookup www.googleapis.com: no such host",
+                Some(ConnectivityFailure::NetworkLost),
+            ),
+            (
+                "error",
+                "googleapi: Error 401: Unauthorized",
+                Some(ConnectivityFailure::SignInFailed(
+                    "googleapi: Error 401: Unauthorized".into(),
+                )),
+            ),
+            ("error", "googleapi: Error 429: Rate limit", None),
+        ] {
+            let line = serde_json::json!({"level": level, "msg": msg}).to_string();
+            assert_eq!(connectivity_failure(&line), expected, "{msg}");
+        }
     }
 }
