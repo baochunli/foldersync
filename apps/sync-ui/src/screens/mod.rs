@@ -114,7 +114,11 @@ fn continue_folder_setup(ctrl: &AppController, id: &MappingId, test_id: &str) ->
     .test_id(test_id)
 }
 
-fn stopped_first_sync_actions(ctrl: &AppController, id: &MappingId, name: &str) -> View {
+fn stopped_first_sync_buttons(
+    ctrl: &AppController,
+    id: &MappingId,
+    name: &str,
+) -> [nsh_base::ButtonElement; 2] {
     use crate::theme::{BtnKind, app_button};
 
     let resume = ctrl.clone();
@@ -122,47 +126,52 @@ fn stopped_first_sync_actions(ctrl: &AppController, id: &MappingId, name: &str) 
     let resume_id = id.clone();
     let remove_id = id.clone();
     let name = name.to_owned();
+    [
+        app_button(
+            "Resume first sync",
+            BtnKind::Primary,
+            true,
+            false,
+            None,
+            None,
+            move || {
+                resume.send(UiCommand::ResumeFirstSync(resume_id.clone()));
+                if let AppDataSource::Demo(_) = &resume.source
+                    && resume.snapshot.with_untracked(|snap| {
+                        snap.wizard.first_sync_mapping_id.as_ref() == Some(&resume_id)
+                            && snap.wizard.step == crate::contract::WizardStep::FirstSync
+                            && snap.action_error.is_none()
+                    })
+                {
+                    resume.navigate(ScreenRoute::AddMapping);
+                }
+            },
+        )
+        .test_id(&format!("resume-first-sync-{id}")),
+        app_button(
+            "Remove mapping…",
+            BtnKind::Default,
+            true,
+            false,
+            None,
+            None,
+            move || {
+                remove.confirm_remove_mapping(remove_id.clone(), name.clone());
+            },
+        )
+        .test_id(&format!("remove-stopped-first-sync-{id}")),
+    ]
+}
+
+fn stopped_first_sync_actions(ctrl: &AppController, id: &MappingId, name: &str) -> View {
+    let [resume_btn, remove_btn] = stopped_first_sync_buttons(ctrl, id, name);
     view()
         .flex_row()
         .flex_wrap()
+        .max_w(relative(1.0))
         .gap(px(6.0))
-        .child(
-            app_button(
-                "Resume first sync",
-                BtnKind::Primary,
-                true,
-                false,
-                None,
-                None,
-                move || {
-                    resume.send(UiCommand::ResumeFirstSync(resume_id.clone()));
-                    if let AppDataSource::Demo(_) = &resume.source
-                        && resume.snapshot.with_untracked(|snap| {
-                            snap.wizard.first_sync_mapping_id.as_ref() == Some(&resume_id)
-                                && snap.wizard.step == crate::contract::WizardStep::FirstSync
-                                && snap.action_error.is_none()
-                        })
-                    {
-                        resume.navigate(ScreenRoute::AddMapping);
-                    }
-                },
-            )
-            .test_id(&format!("resume-first-sync-{id}")),
-        )
-        .child(
-            app_button(
-                "Remove mapping…",
-                BtnKind::Default,
-                true,
-                false,
-                None,
-                None,
-                move || {
-                    remove.confirm_remove_mapping(remove_id.clone(), name.clone());
-                },
-            )
-            .test_id(&format!("remove-stopped-first-sync-{id}")),
-        )
+        .child(resume_btn)
+        .child(remove_btn)
 }
 
 /// Active backend backing the FolderSync desktop UI.
