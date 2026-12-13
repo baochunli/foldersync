@@ -475,9 +475,17 @@ A full check's evidence expires for skipping after 24 hours.
 Live local events and matching Drive changes can queue a run after 45 seconds
 of quiet, capped at five minutes. A local event can still prompt a sync while
 Drive change observations are failing. Non-Drive mappings use local change
-hints, with two quiet seconds and at least 30 seconds after the last run.
-The manager queues each mapping once. Changes received during a run can
-trigger one follow-up. Wake and network return prompt fresh change evidence.
+hints, with 20 quiet seconds, a five-minute cap, and at least 30 seconds after
+the last run. **Sync now** queues a ready mapping immediately. The manager
+queues each mapping once. On a watched APFS mapping, a successful normal sync
+that saw local changes can queue one prompt follow-up. Wake and network return
+prompt fresh change evidence.
+
+A file edited during a sync can reach Drive with newer contents than the
+engine recorded for that transfer. If another save lands before the follow-up
+checks both copies, the engine may see changes on both sides and preserve
+numbered conflict copies. The same window exists if the local watch is
+unavailable or the follow-up is delayed or paused.
 
 A failed Drive observation leaves the saved checkpoint and mapping change
 versions intact. The account poll backs off. A genuinely rejected checkpoint

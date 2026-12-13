@@ -142,6 +142,7 @@ impl SyncManager {
         guard.job_queue.push_back(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            is_follow_up: false,
             change_cause: None,
             mapping_id: mapping_id.clone(),
             kind: QueuedJobKind::FilterChange(FilterJob::Adopt { reviewed }),

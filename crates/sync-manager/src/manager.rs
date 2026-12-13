@@ -1264,6 +1264,7 @@ enum FirstSyncRequest {
 struct QueuedJob {
     ticket: Uuid,
     automatic: bool,
+    is_follow_up: bool,
     change_cause: Option<ChangeCause>,
     mapping_id: MappingId,
     kind: QueuedJobKind,
@@ -2544,6 +2545,7 @@ impl SyncManager {
         guard.job_queue.push_front(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            is_follow_up: false,
             change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::InitializePreflight {
@@ -4405,6 +4407,7 @@ impl SyncManager {
         guard.job_queue.push_back(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            is_follow_up: false,
             change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: match resume_attempt {
@@ -4625,6 +4628,7 @@ impl SyncManager {
         guard.job_queue.push_front(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            is_follow_up: false,
             change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::Prepared {
@@ -4809,6 +4813,7 @@ impl SyncManager {
         guard.job_queue.push_front(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: false,
+            is_follow_up: false,
             change_cause: None,
             mapping_id: mapping.id.clone(),
             kind: QueuedJobKind::Prepared {
@@ -4878,6 +4883,7 @@ impl SyncManager {
             guard.job_queue.push_back(QueuedJob {
                 ticket: Uuid::new_v4(),
                 automatic: false,
+                is_follow_up: false,
                 change_cause: None,
                 mapping_id: mapping.id.clone(),
                 kind,
@@ -5178,6 +5184,7 @@ impl SyncManager {
             guard.job_queue.push_back(QueuedJob {
                 ticket: Uuid::new_v4(),
                 automatic: false,
+                is_follow_up: false,
                 change_cause: None,
                 mapping_id: mapping.id.clone(),
                 kind: QueuedJobKind::Prepared {
@@ -5651,7 +5658,7 @@ impl SyncManager {
         // Persist BEFORE acknowledging!
         guard.store.update_mapping_runtime(&mapping)?;
         if let Some(schedule) = guard.schedules.get_mut(&mapping.id) {
-            schedule.hint = Some((self.inner.clock.now_utc(), None));
+            schedule.hint = Some(self.inner.clock.now_utc());
         }
         let snapshot = publish_updated_snapshot(&self.inner, &mut guard)?;
 
@@ -6176,7 +6183,7 @@ fn apply_checked_volume(
             || mapping.schedule_interval_secs < DEFAULT_ACTIVE_SCHEDULE_INTERVAL.as_secs())
         && let Some(schedule) = guard.schedules.get_mut(&mapping.id)
     {
-        schedule.hint = Some((inner.clock.now_utc(), None));
+        schedule.hint = Some(inner.clock.now_utc());
     }
     Ok(changed || next != old_state)
 }
@@ -6261,7 +6268,7 @@ fn mark_environment_changed(inner: &ManagerInner, guard: &mut SharedState) {
                     && mapping.schedule_interval_secs < DEFAULT_ACTIVE_SCHEDULE_INTERVAL.as_secs()
                     && let Some(schedule) = guard.schedules.get_mut(&mapping.id)
                 {
-                    schedule.hint = Some((now, None));
+                    schedule.hint = Some(now);
                 }
             }
         }
@@ -6367,7 +6374,7 @@ fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher
                     schedule.last_finished += shift;
                     schedule.overdue_at_open = schedule.overdue_at_open.map(|at| at + shift);
                     schedule.retry_at = schedule.retry_at.map(|at| at + shift);
-                    schedule.hint = schedule.hint.map(|(at, cause)| (at + shift, cause));
+                    schedule.hint = schedule.hint.map(|at| at + shift);
                     if let Some(pending) = schedule.pending.as_mut() {
                         pending.suspend_for(shift);
                     }
@@ -6544,6 +6551,9 @@ fn prioritize_overdue_checks(
     now: DateTime<Utc>,
 ) -> bool {
     let overdue = |job: &QueuedJob| {
+        if job.is_follow_up {
+            return true;
+        }
         if let QueuedJobKind::Prepared {
             generation_id,
             mode: RunMode::Normal,
@@ -6620,6 +6630,20 @@ fn next_scheduled_check(
     };
     let offset = if stopped { 0 } else { offset_secs };
     let next = schedule.next_check(mapping.schedule_interval_secs, offset);
+    let next = if mapping.remote_endpoint_kind != "drive_remote"
+        && !stopped
+        && !has_recovery
+        && schedule.retry_deadline().is_none()
+        && let Some(pending) = &schedule.pending
+    {
+        schedule
+            .hint_deadline()
+            .map_or(schedule.local_hint_deadline(pending), |hint| {
+                hint.min(schedule.local_hint_deadline(pending))
+            })
+    } else {
+        next
+    };
     let due = if !stopped
         && schedule.retry_deadline().is_none()
         && mapping.schedule_interval_secs < DEFAULT_ACTIVE_SCHEDULE_INTERVAL.as_secs()
@@ -6683,7 +6707,7 @@ fn schedule_tick(
                 *schedule = Schedule::new(generation.clone(), now);
             }
             if hint && !stopped {
-                schedule.hint = Some((now, Some(ChangeCause::Local)));
+                schedule.notice(now, ChangeCause::Local);
             }
             let schedule = &guard.schedules[&mapping.id];
             let (check_at, fallback_reason) = next_scheduled_check(
@@ -6711,7 +6735,10 @@ fn schedule_tick(
                     && schedule.retry_deadline().is_none()
                     && (pending.cause == ChangeCause::Local || live_supported)
             });
-            let interval_due = debounce.is_none() && now >= check_at;
+            let explicit_hint_due = schedule.retry_deadline().is_none()
+                && schedule.hint_deadline().is_some_and(|due| now >= due);
+            let interval_due =
+                (debounce.is_none() || (!drive_mapping && explicit_hint_due)) && now >= check_at;
             // Stop refilling the queue while an account check is due so the
             // poll can run as soon as the current work drains. A folder can
             // still run a due safety check while local watch coverage is missing.
@@ -6732,18 +6759,15 @@ fn schedule_tick(
                     .is_some_and(|baseline| baseline.full_due(now));
             let fallback_due = interval_due && !account_poll_first && !fallback_waits_for_poll;
             let cause = debounce
-                .filter(|pending| now >= pending.due_at())
-                .map(|pending| pending.cause)
-                .or_else(|| {
-                    if interval_due && schedule.retry_deadline().is_none() {
-                        schedule
-                            .hint_deadline()
-                            .filter(|(due, _)| now >= *due)
-                            .and_then(|(_, cause)| cause)
+                .filter(|pending| {
+                    let due = if drive_mapping {
+                        pending.due_at()
                     } else {
-                        None
-                    }
-                });
+                        schedule.local_hint_deadline(pending)
+                    };
+                    now >= due
+                })
+                .map(|pending| pending.cause);
             if !(full_check_due || cause.is_some() || fallback_due) {
                 continue;
             }
@@ -6819,6 +6843,7 @@ fn schedule_tick(
         guard.job_queue.push_back(QueuedJob {
             ticket: Uuid::new_v4(),
             automatic: true,
+            is_follow_up: false,
             change_cause: cause,
             mapping_id: mapping.id,
             kind,
@@ -9912,6 +9937,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                 DequeueOutcome::Shutdown
             } else if let Some(job) = guard.job_queue.front()
                 && job.automatic
+                && !job.is_follow_up
                 && !guard.scheduling_paused
                 && guard.offline_since.is_none()
                 && last_check_ticket != Some(job.ticket)
@@ -10003,6 +10029,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                         ) {
                             Ok(Some(mut prepared)) => {
                                 prepared.change_cause = job.change_cause;
+                                prepared.is_follow_up = job.is_follow_up;
                                 guard.worker_busy = true;
                                 if prepared.mapping.remote_endpoint_kind == "drive_remote"
                                     && let Err(err) = publish_updated_snapshot(&inner, &mut guard)
@@ -10298,6 +10325,7 @@ fn record_init_preflight_failure_locked(
 
 struct PreparedRun {
     change_cause: Option<ChangeCause>,
+    is_follow_up: bool,
     run: RunRecord,
     mapping: MappingRecord,
     generation: GenerationRecord,
@@ -10604,6 +10632,9 @@ fn prepare_run_locked(
 
     if let Some(schedule) = guard.schedules.get_mut(&mapping.id) {
         schedule.hint = None;
+        if mapping.remote_endpoint_kind != "drive_remote" {
+            schedule.pending = None;
+        }
     }
     guard.active_run = Some(ActiveRunControl {
         mapping_id: mapping.id.clone(),
@@ -10633,6 +10664,7 @@ fn prepare_run_locked(
 
     Ok(PreparedRun {
         change_cause: None,
+        is_follow_up: false,
         run,
         mapping,
         generation,
@@ -11614,7 +11646,7 @@ fn execute_prepared_job(
         && !prepared.is_init
         && let Some(drive) = drive
     {
-        let remote = automatic
+        let remote = (automatic && !prepared.is_follow_up)
             .then(|| change_detection::full_run_remote_version(inner, drive, &prepared.mapping.id))
             .flatten();
         let local = volume.mounted().and_then(|mounted| {
@@ -11935,6 +11967,23 @@ fn execute_prepared_job(
             } else {
                 None
             };
+            // Use the same flushed APFS watch on either side of the child.
+            // The checkpoint covers edits from before listings are built, and
+            // may also include the engine's own writes to the local tree.
+            let local_changed_during_run = if !prepared.is_follow_up
+                && prepared.plan.mode == RunMode::Normal
+                && matches!(classified, Outcome::Success)
+                && prepared.mapping.scheduling_enabled
+                && let Some(before) = &local_checkpoint
+                && let Some(mounted) = volume.mounted()
+            {
+                inner
+                    .local_journal
+                    .checkpoint(&prepared.generation.config.path1, mounted)
+                    .is_some_and(|after| before.same_watch(&after) && !before.same_tree(&after))
+            } else {
+                false
+            };
             finalize_completed_run(
                 inner,
                 run,
@@ -11947,6 +11996,7 @@ fn execute_prepared_job(
                     connectivity_failure,
                     partial_inventory,
                     local_checkpoint,
+                    local_changed_during_run,
                     remote_version,
                     change_environment,
                     workdir,
@@ -12308,6 +12358,7 @@ struct RunCompletionEvidence {
     connectivity_failure: Option<ConnectivityFailure>,
     partial_inventory: Option<ResumeInventory>,
     local_checkpoint: Option<LocalCheckpoint>,
+    local_changed_during_run: bool,
     remote_version: Option<i64>,
     change_environment: u64,
     workdir: Option<change_detection::WorkdirProof>,
@@ -12327,6 +12378,7 @@ fn finalize_completed_run(
         connectivity_failure,
         partial_inventory,
         local_checkpoint,
+        local_changed_during_run,
         remote_version,
         change_environment,
         workdir,
@@ -12532,6 +12584,12 @@ fn finalize_completed_run(
         _ => outcome_detail.clone(),
     };
 
+    let verified_fence = matches!(outcome_kind, "success" | "success_with_conflicts")
+        && !is_init
+        && !stop_requested
+        && !volume_lost
+        && change_environment == guard.change_environment;
+    let mut follow_up = None;
     let updated_mapping = match guard.store.get_mapping(&run.mapping_id) {
         Ok(Some(mut mapping)) => {
             if !matches!(volume, BoundVolume::Present(_)) {
@@ -12573,6 +12631,33 @@ fn finalize_completed_run(
                 && matches!(core_outcome, RunOutcome::Success)
             {
                 mapping.state.execution = Execution::Running;
+            }
+            if verified_fence
+                && local_changed_during_run
+                && outcome_kind == "success"
+                && !guard.shutdown
+                && !guard.scheduling_paused
+                && guard.live_online
+                && !guard.storage_blocked_mappings.contains(&mapping.id)
+                && mapping.scheduling_enabled
+                && mapping.active_generation_id.as_ref() == Some(&run.generation_id)
+                && mapping.state.intent == Intent::Enabled
+                && mapping.state.readiness() == Readiness::Ready
+                && mapping.state.execution == Execution::Idle
+            {
+                mapping.state.execution = Execution::Queued;
+                follow_up = Some(QueuedJob {
+                    ticket: Uuid::new_v4(),
+                    automatic: true,
+                    is_follow_up: true,
+                    change_cause: Some(ChangeCause::Local),
+                    mapping_id: mapping.id.clone(),
+                    kind: QueuedJobKind::Prepared {
+                        generation_id: run.generation_id.clone(),
+                        mode: RunMode::Normal,
+                        first_sync: None,
+                    },
+                });
             }
             mapping.last_run_id = Some(run.id.clone());
             mapping.last_run_outcome = Some(core_outcome);
@@ -12628,11 +12713,14 @@ fn finalize_completed_run(
         return;
     }
 
-    let verified_fence = matches!(outcome_kind, "success" | "success_with_conflicts")
-        && !is_init
-        && !stop_requested
-        && !volume_lost
-        && change_environment == guard.change_environment;
+    if let Some(job) = follow_up {
+        let index = guard
+            .job_queue
+            .iter()
+            .position(|queued| queued.automatic)
+            .unwrap_or(guard.job_queue.len());
+        guard.job_queue.insert(index, job);
+    }
     if outcome_kind == "success"
         && !is_init
         && !stop_requested
@@ -12679,7 +12767,9 @@ fn finalize_completed_run(
                 schedule.local = local_checkpoint;
                 schedule.local_checked_at = Some(now);
             }
-            schedule.pending = None;
+            if mapping.remote_endpoint_kind == "drive_remote" {
+                schedule.pending = None;
+            }
         }
         schedule.finish(
             now,
@@ -12689,6 +12779,9 @@ fn finalize_completed_run(
         schedule.quota_retry_at = run.retry_not_before;
         if core_outcome == RunOutcome::Stopped {
             schedule.hint = None;
+            if mapping.remote_endpoint_kind != "drive_remote" {
+                schedule.pending = None;
+            }
         }
     }
     guard.volumes.insert(run.mapping_id.clone(), volume);
@@ -12788,6 +12881,7 @@ mod tests {
             guard.job_queue.push_back(QueuedJob {
                 ticket: Uuid::new_v4(),
                 automatic: false,
+                is_follow_up: false,
                 change_cause: None,
                 mapping_id: id.clone(),
                 kind: QueuedJobKind::InitializePreflight {

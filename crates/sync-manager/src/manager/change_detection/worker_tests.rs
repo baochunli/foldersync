@@ -2043,7 +2043,7 @@ fn live_poll_rechecks_root_for_http_statuses_expiry_and_account_maintenance() {
 }
 
 #[test]
-fn live_local_burst_and_post_fence_edits_each_queue_one_run() {
+fn live_local_burst_settles_and_an_edit_during_bisync_gets_a_prompt_follow_up() {
     let Some(mut fx) = Fixture::new() else { return };
     let (feed, requests) = server(&[(200, ROOT), (200, CLEAN)]);
     fx.open(feed);
@@ -2073,17 +2073,11 @@ fn live_local_burst_and_post_fence_edits_each_queue_one_run() {
     fx.journal.revision.fetch_add(1, Ordering::SeqCst);
     release.send(()).unwrap();
     fx.idle();
-    assert_eq!(fx.runs(), 1);
-
-    fx.sample_local();
-    fx.advance(TimeDelta::seconds(44));
-    fx.tick();
-    fx.idle();
-    assert_eq!(fx.runs(), 1);
-    fx.advance(TimeDelta::seconds(1));
-    fx.tick();
-    fx.idle();
-    assert_eq!(fx.runs(), 2);
+    assert_eq!(
+        fx.runs(),
+        2,
+        "the edit gets a follow-up without another tick"
+    );
     fx.sample_local();
     fx.advance(TimeDelta::seconds(46));
     fx.tick();
@@ -2658,6 +2652,7 @@ fn overdue_jobs_take_regular_automatic_slots_in_order() {
         ticket: Uuid::new_v4(),
         mapping_id: MappingId::new(mapping),
         automatic,
+        is_follow_up: false,
         change_cause: None,
         kind: QueuedJobKind::Prepared {
             generation_id: baseline.generation_id.clone(),

@@ -163,6 +163,7 @@ pub(super) fn queue(
     guard.job_queue.push_front(QueuedJob {
         ticket: Uuid::new_v4(),
         automatic: false,
+        is_follow_up: false,
         change_cause: None,
         mapping_id: mapping.id.clone(),
         kind: QueuedJobKind::FilterChange(job),

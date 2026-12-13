@@ -13,8 +13,8 @@ use sync_core::GenerationId;
 
 use crate::{platform::LocalCheckpoint, snapshot::ChangeCause};
 
-pub(crate) const QUIET: TimeDelta = TimeDelta::seconds(2);
-pub(crate) const COOLDOWN: TimeDelta = TimeDelta::seconds(30);
+const EXPLICIT_HINT_DELAY: TimeDelta = TimeDelta::seconds(2);
+const COOLDOWN: TimeDelta = TimeDelta::seconds(30);
 pub(crate) const MAX_RETRY_COUNT: u32 = 7;
 pub(crate) const CHECK_STAGGER_SECONDS: i64 = 30 * 60;
 
@@ -40,7 +40,11 @@ impl PendingChange {
     }
 
     pub fn due_at(&self) -> DateTime<Utc> {
-        (self.last + TimeDelta::seconds(45)).min(self.first + TimeDelta::minutes(5))
+        self.due_after(TimeDelta::seconds(45))
+    }
+
+    fn due_after(&self, quiet: TimeDelta) -> DateTime<Utc> {
+        (self.last + quiet).min(self.first + TimeDelta::minutes(5))
     }
 
     pub fn suspend_for(&mut self, duration: TimeDelta) {
@@ -57,7 +61,7 @@ pub(crate) struct Schedule {
     pub retry_at: Option<DateTime<Utc>>,
     pub quota_retry_at: Option<DateTime<Utc>>,
     pub retry_count: u32,
-    pub hint: Option<(DateTime<Utc>, Option<ChangeCause>)>,
+    pub hint: Option<DateTime<Utc>>,
     pub pending: Option<PendingChange>,
     pub local: Option<LocalCheckpoint>,
     pub local_checked_at: Option<DateTime<Utc>>,
@@ -99,12 +103,16 @@ impl Schedule {
             self.last_finished
                 + TimeDelta::seconds(interval_secs.clamp(60, 86_400) as i64 + offset_secs)
         });
-        self.hint_deadline().map_or(poll, |(due, _)| poll.min(due))
+        self.hint_deadline().map_or(poll, |due| poll.min(due))
     }
 
-    pub fn hint_deadline(&self) -> Option<(DateTime<Utc>, Option<ChangeCause>)> {
+    pub fn hint_deadline(&self) -> Option<DateTime<Utc>> {
         self.hint
-            .map(|(hint, cause)| ((self.last_finished + COOLDOWN).max(hint + QUIET), cause))
+            .map(|hint| (self.last_finished + COOLDOWN).max(hint + EXPLICIT_HINT_DELAY))
+    }
+
+    pub fn local_hint_deadline(&self, pending: &PendingChange) -> DateTime<Utc> {
+        (self.last_finished + COOLDOWN).max(pending.due_after(TimeDelta::seconds(20)))
     }
 
     pub fn retry_deadline(&self) -> Option<DateTime<Utc>> {

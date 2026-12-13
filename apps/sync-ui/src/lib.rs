@@ -830,7 +830,7 @@ mod tests {
             after
                 .texts()
                 .iter()
-                .filter(|text| **text == "Change noticed — syncing shortly")
+                .filter(|text| **text == "Change noticed — waiting to sync")
                 .count(),
             2
         );

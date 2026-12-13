@@ -189,6 +189,10 @@ impl DiagnosticSummary {
                             BisyncMarker::ConflictDetected { path } => {
                                 push_unique(&mut s.conflict_detected_paths, path.clone());
                             }
+                            BisyncMarker::ConflictComparedEqual { path } => {
+                                s.conflict_detected_paths
+                                    .retain(|candidate| candidate != path);
+                            }
                             BisyncMarker::MaxDeleteAborted { detail } => {
                                 s.max_delete.get_or_insert_with(|| detail.clone());
                             }
@@ -836,6 +840,34 @@ mod tests {
                     "/tmp/p2/a.txt.conflict2".to_string(),
                 ]
             }
+        );
+    }
+
+    #[test]
+    fn equal_candidates_clear_only_their_own_conflict_warnings() {
+        let events = parse_log_stream([
+            r#"{"level":"notice","msg":"- WARNING  New or changed in both paths - same.txt"}"#,
+            r#"{"level":"info","msg":"Files are equal! Skipping: same.txt"}"#,
+            r#"{"level":"notice","msg":"- WARNING  New or changed in both paths - changed.txt"}"#,
+            r#"{"level":"info","msg":"Files are equal but changed after the listing was made, so will check again next run: changed.txt"}"#,
+            r#"{"level":"notice","msg":"- WARNING  New or changed in both paths - update.txt"}"#,
+            r#"{"level":"info","msg":"Files are equal but will copy anyway to update modtime (will not rename)","object":"update.txt"}"#,
+            r#"{"level":"notice","msg":"- WARNING  New or changed in both paths - Case.txt"}"#,
+            r#"{"level":"info","msg":"Files are equal but will copy anyway to fix case to Case.txt","object":"case.txt"}"#,
+            r#"{"level":"notice","msg":"- WARNING  New or changed in both paths - unresolved.txt"}"#,
+        ]);
+        assert_eq!(
+            classify_outcome(
+                ExitStatusInfo {
+                    code: Some(0),
+                    signal: None
+                },
+                &events,
+                false,
+            ),
+            Outcome::SuccessWithConflicts {
+                paths: vec!["unresolved.txt".to_owned()]
+            },
         );
     }
 

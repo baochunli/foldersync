@@ -940,31 +940,54 @@ fn hints_coalesce_and_one_dirty_follow_up_respects_cooldown() {
         (24, &[][..]),
         (25, &[root.as_path()][..]),
         (29, &[root.as_path()][..]),
-        (30, &[][..]),
+        (48, &[][..]),
     ] {
         fx.tick(second, hints);
         assert_eq!(fx.launcher.launched_plans().len(), 1);
     }
     let (running, release) = fx.hold_next_run();
-    fx.tick(31, &[]);
+    fx.tick(49, &[]);
     running.recv_timeout(DEADLINE).unwrap();
-    fx.tick(32, &[&root]);
-    fx.tick(33, &[&root]);
+    fx.tick(50, &[&root]);
+    fx.tick(51, &[&root]);
     assert!(fx.manager.snapshot().queue_order.is_empty());
     release.send(()).unwrap();
     fx.idle();
 
-    for second in [45, 57, 62] {
+    for second in [63, 71, 80] {
         fx.tick(second, &[]);
         assert_eq!(fx.launcher.launched_plans().len(), 2);
     }
     fx.launcher.push_script(FakeLaunchScript::default());
-    fx.tick(63, &[]);
+    fx.tick(81, &[]);
     assert_eq!(
         fx.idle().mappings[0].last_run_outcome,
         Some(RunOutcome::Success)
     );
-    fx.tick(64, &[]);
+    fx.tick(82, &[]);
+    assert_eq!(fx.launcher.launched_plans().len(), 3);
+}
+
+#[test]
+fn continuous_local_hints_are_capped_and_manual_sync_bypasses_the_wait() {
+    let fx = Fixture::new();
+    fx.add("notes");
+    fx.initialize("notes");
+    let root = fx.root("notes");
+    fx.tick(1, &[]);
+    fx.tick(10, &[&root]);
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.manager.run_now("notes").unwrap();
+    fx.idle();
+    assert_eq!(fx.launcher.launched_plans().len(), 2);
+
+    for second in (20..320).step_by(15).chain([319]) {
+        fx.tick(second, &[&root]);
+        assert_eq!(fx.launcher.launched_plans().len(), 2);
+    }
+    fx.launcher.push_script(FakeLaunchScript::default());
+    fx.tick(320, &[&root]);
+    fx.idle();
     assert_eq!(fx.launcher.launched_plans().len(), 3);
 }
 
@@ -1200,8 +1223,10 @@ fn sync_now_promotes_one_entry_and_global_pause_leaves_manual_jobs_alone() {
     assert_eq!(fx.launcher.launched_plans()[5].path1, fx.root("delta"));
     fx.tick(310, &[&fx.root("bravo"), &fx.root("charlie")]);
     fx.manager.set_scheduling_paused(false).unwrap();
+    fx.tick(329, &[]);
+    assert_eq!(fx.launcher.launched_plans().len(), 6);
     fx.launcher.push_script(FakeLaunchScript::default());
-    fx.tick(311, &[]);
+    fx.tick(330, &[]);
     let snapshot = fx.idle();
     assert_eq!(fx.launcher.launched_plans()[6].path1, fx.root("charlie"));
     assert_eq!(snapshot.mappings[1].intent, sync_core::Intent::Paused);

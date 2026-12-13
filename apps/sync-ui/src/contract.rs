@@ -27,7 +27,7 @@ pub(crate) const STOPPED_RUN_MESSAGE: &str =
     "Stopped. Nothing was lost — the next sync picks up where this one stopped.";
 
 pub(crate) const SYNC_ALL_NOW_LABEL: &str = "Sync all now";
-pub(crate) const CHANGE_NOTICED_LABEL: &str = "Change noticed — syncing shortly";
+pub(crate) const CHANGE_NOTICED_LABEL: &str = "Change noticed — waiting to sync";
 pub(crate) const DRIVE_UPLOAD_LIMIT_PAUSE: &str = "Paused — Google Drive daily upload limit";
 
 /// Top-level route shown in the main window content area.

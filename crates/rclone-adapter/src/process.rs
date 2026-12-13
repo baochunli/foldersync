@@ -328,6 +328,7 @@ impl BoundedLineBuffer {
                     Some(
                         BisyncMarker::ConflictCopyCreated { .. }
                         | BisyncMarker::ConflictDetected { .. }
+                        | BisyncMarker::ConflictComparedEqual { .. }
                         | BisyncMarker::BisyncSuccessful,
                     ) => return LineImportance::Diagnostic,
                     Some(_) => return LineImportance::Severe,

@@ -42,6 +42,9 @@ pub enum BisyncMarker {
     ConflictDetected {
         path: String,
     },
+    ConflictComparedEqual {
+        path: String,
+    },
     ConflictCopyCreated {
         side: Option<ConflictSide>,
         path: String,
@@ -304,6 +307,26 @@ fn detect_marker(plain_msg: &str, object: Option<&str>, level: &LogLevel) -> Opt
             extract_bisync_row_path(trimmed, "WARNING", "New or changed in both paths")
         {
             return Some(BisyncMarker::ConflictDetected { path });
+        }
+    }
+    if matches!(level, LogLevel::Info) {
+        let equal_path = trimmed
+            .strip_prefix("Files are equal! Skipping: ")
+            .or_else(|| {
+                trimmed.strip_prefix(
+                    "Files are equal but changed after the listing was made, so will check again next run: ",
+                )
+            })
+            .or_else(|| trimmed.strip_prefix("Files are equal but will copy anyway to fix case to "))
+            .or_else(|| {
+                (trimmed == "Files are equal but will copy anyway to update modtime (will not rename)")
+                    .then_some(object)
+                    .flatten()
+            });
+        if let Some(path) = equal_path.filter(|path| !path.is_empty()) {
+            return Some(BisyncMarker::ConflictComparedEqual {
+                path: path.to_owned(),
+            });
         }
     }
 
