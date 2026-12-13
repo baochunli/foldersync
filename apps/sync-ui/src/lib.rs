@@ -606,6 +606,26 @@ fn app_view(
                                         .text_color(p.fg),
                                 ),
                         );
+                    } else if snap.restart_required {
+                        any = true;
+                        let restart = c_banners.clone();
+                        col = col.child(
+                            view()
+                                .test_id("update-banner")
+                                .role(AccessibilityRole::Alert)
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .mx(px(PAGE_SIDE_PADDING))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .rounded(px(10.0))
+                                .bg(p.neu_bg)
+                                .child(text("FolderSync was updated. Restart FolderSync to finish the update.")
+                                    .flex_1().text_size(px(S_COMPACT)))
+                                .child(app_button("Restart FolderSync", BtnKind::Primary, true, false, None, None,
+                                    move || restart.request_shutdown(true)).test_id("restart-foldersync")),
+                        );
                     }
 
                     if let Some(failure) = &snap.sign_in_error {

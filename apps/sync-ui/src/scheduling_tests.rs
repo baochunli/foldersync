@@ -402,3 +402,41 @@ fn assert_scheduling_pause_during_automatic_runs(use_tray: bool) {
     );
     manager.shutdown();
 }
+
+#[test]
+fn engine_update_stops_scheduled_work_and_offers_a_controlled_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeBisyncLauncher::new());
+    let state = seed_scheduled_mappings(&temp.path().canonicalize().unwrap(), &launcher);
+    let helper = temp.path().join("helper");
+    fs::write(&helper, b"original").unwrap();
+    launcher.watch_engine(&helper);
+    fs::write(&helper, b"new build").unwrap();
+    let actions = Arc::new(RecordingSystemActions::new());
+    let manager = Arc::new(ManagerSource::spawn(
+        ManagerSourceConfig {
+            manager_accounts: Some(accounts(&state)),
+            state_dir: Some(state),
+            launcher: Some(launcher.clone()),
+            finder_notifier: None,
+            finder_poll_interval: None,
+            ..Default::default()
+        },
+        actions.clone(),
+    ));
+    let mut app = Headless::start(config_for(manager.clone())).unwrap();
+    app.wait_for_within("id:restart-foldersync", FIXTURE_TIMEOUT)
+        .unwrap();
+    assert!(app.shows("FolderSync was updated. Restart FolderSync to finish the update."));
+    assert!(app.shows("Restart FolderSync"));
+    assert!(!app.shows("Recovery required"));
+    assert_eq!(launcher.launched_plans().len(), 2);
+    assert!(manager.snapshot().queue_order.is_empty());
+    app.press("id:restart-foldersync").unwrap();
+    manager.shutdown();
+    assert!(
+        actions
+            .recorded()
+            .contains(&crate::system_actions::RecordedSystemAction::Restart)
+    );
+}

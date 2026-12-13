@@ -214,6 +214,8 @@ pub struct StatusSnapshot {
     pub active_job_mapping_id: Option<MappingId>,
     #[serde(default)]
     pub checking_folders: bool,
+    #[serde(default)]
+    pub restart_required: bool,
     /// Ordered list of queued mapping IDs (front of queue first).
     #[serde(default)]
     pub queue_order: Vec<MappingId>,

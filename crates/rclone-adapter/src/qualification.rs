@@ -309,7 +309,39 @@ fn sha256_open_file(path: &Path, mut file: &File) -> Result<String, Qualificatio
     Ok(hex)
 }
 
-#[derive(PartialEq, Eq)]
+/// Cheap admission check against the files present when the app opened.
+/// The final SHA-256 check at spawn remains authoritative.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BundleStamp {
+    executable: PathBuf,
+    files: [ExecutableStamp; 3],
+}
+
+impl BundleStamp {
+    pub fn current() -> Option<Self> {
+        Self::capture(&std::env::current_exe().ok()?)
+    }
+
+    fn capture(executable: &Path) -> Option<Self> {
+        let bundle = app_bundle(executable).ok()??;
+        let stamp =
+            |path: &Path| ExecutableStamp::from_metadata(bundle_file_metadata(path).ok()?).ok();
+        Some(Self {
+            executable: executable.to_owned(),
+            files: [
+                stamp(executable)?,
+                stamp(&bundle.join(BUNDLE_HELPER))?,
+                stamp(&bundle.join(BUNDLE_MANIFEST))?,
+            ],
+        })
+    }
+
+    pub fn changed(&self) -> bool {
+        Self::capture(&self.executable).as_ref() != Some(self)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ExecutableStamp {
     len: u64,
     modified: SystemTime,
@@ -886,6 +918,22 @@ mod tests {
             ..Default::default()
         });
         runner
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_update_detects_manifest_helper_and_app_replacement() {
+        for file in ["manifest", "helper", "app"] {
+            let fixture = BundleFixture::new("update");
+            let stamp = BundleStamp::capture(&fixture.executable).unwrap();
+            assert!(!stamp.changed());
+            match file {
+                "manifest" => fs::write(&fixture.manifest_path, b"changed").unwrap(),
+                "helper" => fs::write(&fixture.helper, b"changed").unwrap(),
+                _ => fs::rename(&fixture.app, fixture.dir.join("Moved.app")).unwrap(),
+            }
+            assert!(stamp.changed(), "{file}");
+        }
     }
 
     #[cfg(unix)]

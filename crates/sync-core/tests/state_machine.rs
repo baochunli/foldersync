@@ -34,7 +34,7 @@ fn all_intent() -> [Intent; 2] {
     [Intent::Enabled, Intent::Paused]
 }
 
-fn all_outcomes() -> [RunOutcome; 12] {
+fn all_outcomes() -> [RunOutcome; 13] {
     [
         RunOutcome::Success,
         RunOutcome::SuccessWithConflicts,
@@ -43,6 +43,7 @@ fn all_outcomes() -> [RunOutcome; 12] {
         RunOutcome::VolumeMismatch,
         RunOutcome::EndpointMismatch,
         RunOutcome::InvalidConfiguration,
+        RunOutcome::EngineCheckFailed,
         RunOutcome::CriticalFailure,
         RunOutcome::UnknownFailure,
         RunOutcome::CorruptState,

@@ -109,6 +109,7 @@ impl SyncManager {
         reviewed: Option<ReviewedAdoption>,
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         let mut mapping = lookup_mapping(&guard.store, &mapping_id)?;
         let pending = has_pending(&self.inner.state_dir, &mapping)?;
         if guard.shutdown

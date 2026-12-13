@@ -109,6 +109,7 @@ const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
 const NAME_CHECK_PHASE: &str = "checking_local_names";
+const ENGINE_CHECK_DETAIL: &str = "The sync engine changed. The sync did not start.";
 const STOPPED_DETAIL: &str =
     "Stopped. Nothing was lost — the next sync picks up where this one stopped.";
 const UPLOAD_LIMIT_STATUS: &str = "Paused — Google Drive daily upload limit";
@@ -1467,6 +1468,7 @@ struct SharedState {
     device: DeviceRecord,
     snapshot_seq: u64,
     latest_snapshot: Arc<StatusSnapshot>,
+    restart_required: bool,
     job_queue: VecDeque<QueuedJob>,
     active_run: Option<ActiveRunControl>,
     active_filter_change: Option<ActiveFilterChange>,
@@ -1751,6 +1753,7 @@ impl SyncManager {
             generated_at: config.clock.now_rfc3339(),
             active_job_mapping_id: None,
             checking_folders: false,
+            restart_required: false,
             queue_order: Vec::new(),
             scheduling_paused,
             bandwidth_limit_mib_s,
@@ -1789,6 +1792,7 @@ impl SyncManager {
                 device,
                 snapshot_seq: 0,
                 latest_snapshot: initial_snapshot,
+                restart_required: false,
                 job_queue: VecDeque::new(),
                 active_run: None,
                 active_filter_change: None,
@@ -2430,6 +2434,7 @@ impl SyncManager {
         preview: FilterChangePreview,
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         let mut mapping = lookup_mapping(&guard.store, &preview.mapping_id)?;
         let narrowing = preview.is_narrowing();
         if guard.shutdown
@@ -4262,6 +4267,7 @@ impl SyncManager {
         resume: bool,
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         if guard.shutdown {
             return Err(ManagerError::InvalidState {
                 mapping_id: cmd.mapping_id,
@@ -4450,6 +4456,7 @@ impl SyncManager {
         // Phase 1 (short lock): validate state, claim preflight reservation, capture inputs, then DROP mutex!
         let snapshot_inputs = {
             let mut guard = self.inner.state.lock().unwrap();
+            require_current_engine(&self.inner, &mut guard)?;
             if let Some(mapping) = guard.store.get_mapping(&cmd.mapping_id)? {
                 adoption::require_unclaimed(&self.inner.state_dir, &guard, &mapping)?;
             }
@@ -4584,6 +4591,7 @@ impl SyncManager {
 
         // Phase 3 (re-acquire mutex): recheck state, persist generation, queue job, publish snapshot.
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         if guard.shutdown {
             return Err(ManagerError::InvalidState {
                 mapping_id: cmd.mapping_id,
@@ -4652,20 +4660,19 @@ impl SyncManager {
     }
 
     fn handle_run_now(&self, mapping_id: MappingId) -> Result<CommandAcceptance, ManagerError> {
-        if self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .filter_change_running(&mapping_id)
         {
-            return Err(filter_change::rejected(
-                "Wait for the current folder change to finish.",
-            ));
+            let mut guard = self.inner.state.lock().unwrap();
+            require_current_engine(&self.inner, &mut guard)?;
+            if guard.filter_change_running(&mapping_id) {
+                return Err(filter_change::rejected(
+                    "Wait for the current folder change to finish.",
+                ));
+            }
         }
         let _priority = ManualSyncPriority::acquire(&self.inner);
         let mut checked = read_mapping_check(&self.inner, &mapping_id, true)?;
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         if guard.storage_blocked_mappings.contains(&mapping_id) {
             return Err(ManagerError::Storage {
                 cause: format!(
@@ -4835,6 +4842,7 @@ impl SyncManager {
 
     fn handle_sync_ready_mappings(&self) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         if let Some(blocking) =
             find_blocking_global_orphan(&guard.store, self.inner.process_inspector.as_ref())?
         {
@@ -5094,6 +5102,9 @@ impl SyncManager {
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut checked = read_mapping_check(&self.inner, &mapping_id, false)?;
         let mut guard = self.inner.state.lock().unwrap();
+        if resume_and_run {
+            require_current_engine(&self.inner, &mut guard)?;
+        }
         if guard
             .store
             .list_open_recovery_cases(&mapping_id)?
@@ -6276,7 +6287,24 @@ fn mark_environment_changed(inner: &ManagerInner, guard: &mut SharedState) {
     }
 }
 
-fn cancel_queued_automatic(
+fn require_current_engine(
+    inner: &ManagerInner,
+    guard: &mut SharedState,
+) -> Result<(), ManagerError> {
+    if !guard.restart_required && inner.launcher.engine_changed() {
+        guard.restart_required = true;
+        publish_updated_snapshot(inner, guard)?;
+    }
+    if guard.restart_required {
+        return Err(ManagerError::Engine {
+            cause: ENGINE_CHECK_DETAIL.into(),
+            next_step: "Restart FolderSync to finish the update.".into(),
+        });
+    }
+    Ok(())
+}
+
+fn cancel_queued_job(
     inner: &ManagerInner,
     guard: &mut SharedState,
     mapping_id: &MappingId,
@@ -6364,7 +6392,7 @@ fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher
         };
         let (candidates, environment_changed) = {
             let mut guard = inner.state.lock().unwrap();
-            if guard.shutdown {
+            if guard.shutdown || guard.restart_required {
                 break;
             }
             if now < last_tick {
@@ -6399,7 +6427,7 @@ fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher
             .collect::<Vec<_>>();
         let (roots, poll) = {
             let mut guard = inner.state.lock().unwrap();
-            if guard.shutdown {
+            if guard.shutdown || guard.restart_required {
                 break;
             }
             let result = (|| {
@@ -6447,7 +6475,7 @@ fn scheduling_loop(inner: &ManagerInner, mut watcher: Box<dyn LocalChangeWatcher
             }
         }
         let guard = inner.state.lock().unwrap();
-        if guard.shutdown {
+        if guard.shutdown || guard.restart_required {
             break;
         }
         drop(
@@ -6837,6 +6865,7 @@ fn schedule_tick(
         if orphan == Some(true) {
             continue;
         }
+        require_current_engine(inner, guard)?;
         mapping.state.execution = Execution::Queued;
         mapping.updated_at = inner.clock.now_rfc3339();
         guard.store.update_mapping_runtime(&mapping)?;
@@ -7625,6 +7654,84 @@ pub fn parse_run_log_line(line: &str) -> Option<OutputLine> {
     })
 }
 
+// Only the old adapter's explicit pre-spawn refusal proves that no child
+// started. A missing PID, launch_error or empty log alone cannot establish it.
+fn legacy_engine_refusal(cause: &str) -> bool {
+    let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    cause
+        .strip_prefix("failed to spawn bisync process: refused to spawn `")
+        .and_then(|s| s.split_once("`: SHA-256 mismatch immediately before launch (expected "))
+        .filter(|(path, _)| Path::new(path).ends_with("Contents/Helpers/rclone"))
+        .and_then(|(_, s)| s.strip_suffix(')')?.split_once(", got "))
+        .is_some_and(|(expected, actual)| expected != actual && digest(expected) && digest(actual))
+}
+
+fn confirmed_engine_refusal(
+    state_dir: &Path,
+    mapping: &MappingRecord,
+    run: &RunRecord,
+    case: &RecoveryCaseRecord,
+) -> bool {
+    if mapping.state.readiness() != Readiness::RecoveryRequired
+        || mapping.state.execution != Execution::Idle
+        || mapping.last_run_outcome != Some(RunOutcome::CriticalFailure)
+        || mapping.last_run_summary_text.as_ref() != Some(&case.cause)
+        || case.orphan_pid.is_some()
+        || run.status != "failed"
+        || run.last_verified_phase != "launch_failed"
+        || run.outcome_kind.as_deref() != Some("launch_error")
+        || run.outcome_detail.as_ref() != Some(&case.cause)
+        || run.child_pid.is_some()
+        || run.child_start_time.is_some()
+        || run.child_executable.is_some()
+        || run.engine_version.is_some()
+        || run.engine_sha256.is_some()
+        || run.engine_platform.is_some()
+        || run.exit_code.is_some()
+        || run.exit_signal.is_some()
+        || run.files_checked != 0
+        || run.files_transferred != 0
+        || run.bytes_transferred != 0
+        || run.conflict_count != 0
+        || !run.conflict_paths.is_empty()
+    {
+        return false;
+    }
+
+    // The empty log was created before listing backup seeding. Its timestamp
+    // retains subsecond precision, unlike the run's recorded start time.
+    if reject_symlinks_under_root("log", state_dir, &run.log_path).is_err()
+        || reject_symlinks_under_root("workdir", state_dir, &run.workdir_path).is_err()
+        || run.log_path != run.run_dir.join("output.ndjson")
+        || !fs::symlink_metadata(run.run_dir.join("argv.json"))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let Ok(log) = fs::symlink_metadata(&run.log_path) else {
+        return false;
+    };
+    let Ok(start) = log.modified() else {
+        return false;
+    };
+    let workdir = &run.workdir_path;
+    log.is_file()
+        && log.len() == 0
+        && fs::symlink_metadata(workdir)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < start)
+        && fs::read_dir(workdir).is_ok_and(|mut entries| {
+            if first_sync_direction(run).is_some() {
+                return entries.next().is_none();
+            }
+            entries.all(|entry| {
+                entry
+                    .and_then(|e| e.metadata())
+                    .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < start))
+            })
+        })
+}
+
 fn reconcile_startup_state(
     state_dir: &Path,
     store: &mut SqliteStateStore,
@@ -7941,22 +8048,27 @@ fn reconcile_startup_state(
         let legacy_graceful = case.reason_kind == "interrupted"
             && case.cause.starts_with("Sync was gracefully interrupted");
         let earlier_orphan = case.reason_kind == "orphan_running";
-        if (!legacy_graceful && !earlier_orphan)
+        let refusal = case.reason_kind == "critical_error" && legacy_engine_refusal(&case.cause);
+        if (!legacy_graceful && !earlier_orphan && !refusal)
             || store.list_open_recovery_cases(&case.mapping_id)?.len() != 1
         {
             continue;
         }
         let Some(run_id) = &case.run_id else { continue };
-        let Some(run) = store.get_run(run_id)? else {
+        let Some(mut run) = store.get_run(run_id)? else {
             continue;
         };
         let Some(mut mapping) = store.get_mapping(&case.mapping_id)? else {
             continue;
         };
-        if run.mode != "normal"
+        let first_sync = refusal
+            && first_sync_direction(&run).is_some()
+            && mapping.active_generation_id.is_none();
+        if (!first_sync
+            && (run.mode != "normal"
+                || mapping.active_generation_id.as_ref() != Some(&run.generation_id)))
             || run.finished_at.is_none()
             || mapping.last_run_id.as_ref() != Some(run_id)
-            || mapping.active_generation_id.as_ref() != Some(&run.generation_id)
             || case.workdir_path.as_ref() != Some(&run.workdir_path)
             || store
                 .get_generation(&run.generation_id)?
@@ -7969,9 +8081,17 @@ fn reconcile_startup_state(
                     .orphan_pid
                     .and_then(|pid| probe_orphan_liveness(inspector, pid, Some(&run)))
                     != Some(false))
-            || !usable_bisync_workdir(state_dir, &run.workdir_path, false)
+            || (!first_sync && !usable_bisync_workdir(state_dir, &run.workdir_path, false))
         {
             continue;
+        }
+        if refusal {
+            let latest = store.list_recent_runs_for_mapping(&mapping.id, 1)?.pop();
+            if latest.is_none_or(|last| last.id != run.id)
+                || !confirmed_engine_refusal(state_dir, &mapping, &run, &case)
+            {
+                continue;
+            }
         }
         mapping.state = apply_event(
             mapping.state,
@@ -7980,9 +8100,25 @@ fn reconcile_startup_state(
             },
         )
         .state;
+        mapping.updated_at = now.clone();
+        if refusal {
+            mapping.last_run_outcome = Some(RunOutcome::EngineCheckFailed);
+            mapping.last_run_summary_text = Some(ENGINE_CHECK_DETAIL.into());
+            run.status = "not_started".into();
+            run.outcome_kind = Some("engine_check_failed".into());
+            run.outcome_detail = Some(ENGINE_CHECK_DETAIL.into());
+            write_run_outcome_json(state_dir, &run);
+            store.reclassify_run(&run, &mapping, &case, "launch_error", ENGINE_CHECK_DETAIL)?;
+            event_bus.publish_event(ManagerEvent::RunFinished {
+                mapping_id: mapping.id,
+                run_id: run.id,
+                outcome: "engine_check_failed".into(),
+                timestamp: now.clone(),
+            });
+            continue;
+        }
         mapping.last_run_outcome = Some(RunOutcome::Stopped);
         mapping.last_run_summary_text = Some(STOPPED_DETAIL.to_owned());
-        mapping.updated_at = now.clone();
         let note = if legacy_graceful {
             "Closed automatically: graceful stop, work folder healthy"
         } else {
@@ -8460,7 +8596,13 @@ fn reclassify_first_sync_upload_limits(
         mapping.updated_at = clock.now_rfc3339();
 
         write_run_outcome_json(state_dir, &run);
-        store.reclassify_first_sync_upload_limit(&run, &mapping, case)?;
+        store.reclassify_run(
+            &run,
+            &mapping,
+            case,
+            "incomplete_diagnosis",
+            "Saved output identified the Google Drive daily upload limit.",
+        )?;
     }
     Ok(())
 }
@@ -8851,7 +8993,8 @@ fn build_snapshot_with_scheduling(
         };
 
         let schedule = guard.schedules.get(&m.id).filter(|schedule| {
-            !scheduling_paused
+            !guard.restart_required
+                && !scheduling_paused
                 && m.scheduling_enabled
                 && m.state.readiness() == Readiness::Ready
                 && m.state.intent == Intent::Enabled
@@ -8859,7 +9002,8 @@ fn build_snapshot_with_scheduling(
                 && m.active_generation_id.as_ref() == Some(&schedule.generation)
                 && !guard.storage_blocked_mappings.contains(&m.id)
         });
-        let first_sync_automatic = !scheduling_paused
+        let first_sync_automatic = !guard.restart_required
+            && !scheduling_paused
             && m.state.intent == Intent::Enabled
             && m.state.readiness() == Readiness::NeedsInitialization
             && open_cases.is_empty()
@@ -9031,6 +9175,7 @@ fn build_snapshot_with_scheduling(
                     .as_ref()
                     .map(|archive| archive.mapping_id.clone())
             }),
+        restart_required: guard.restart_required,
         checking_folders: (guard.active_live_poll.is_some() && !guard.job_queue.is_empty())
             || guard
                 .active_run
@@ -9935,6 +10080,19 @@ fn worker_loop(inner: Arc<ManagerInner>) {
             }
             if guard.shutdown {
                 DequeueOutcome::Shutdown
+            } else if let Err(error) = require_current_engine(&inner, &mut guard) {
+                // Includes already queued manual and scheduled work. Return it to
+                // Idle before any engine probe, run row or workdir mutation.
+                if !matches!(error, ManagerError::Engine { .. }) {
+                    eprintln!("Could not publish the restart request: {error}");
+                }
+                while let Some(job) = guard.job_queue.pop_front() {
+                    if let Err(err) = cancel_queued_job(&inner, &mut guard, &job.mapping_id) {
+                        record_terminal_db_error_locked(&mut guard, &job.mapping_id, err);
+                    }
+                }
+                inner.idle_cv.notify_all();
+                DequeueOutcome::Skip
             } else if let Some(job) = guard.job_queue.front()
                 && job.automatic
                 && !job.is_follow_up
@@ -9971,7 +10129,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     && account.as_ref().is_ok_and(Option::is_some);
                 if job.automatic && (guard.scheduling_paused || offline_drive) {
                     let job = guard.job_queue.pop_front().unwrap();
-                    if let Err(err) = cancel_queued_automatic(&inner, &mut guard, &job.mapping_id) {
+                    if let Err(err) = cancel_queued_job(&inner, &mut guard, &job.mapping_id) {
                         record_terminal_db_error_locked(&mut guard, &job.mapping_id, err);
                     }
                     inner.idle_cv.notify_all();
@@ -10732,6 +10890,7 @@ fn record_terminal_db_error_locked(
 
 #[derive(Clone, Copy)]
 enum PreSpawnAbort {
+    EngineChanged,
     Stop,
     SchedulingPaused,
 }
@@ -10744,6 +10903,7 @@ fn abort_before_spawn_locked(
 ) {
     let now = inner.clock.now_rfc3339();
     let (status, outcome, detail) = match abort {
+        PreSpawnAbort::EngineChanged => ("not_started", "engine_check_failed", ENGINE_CHECK_DETAIL),
         PreSpawnAbort::Stop => ("stopped", "stopped", STOPPED_DETAIL),
         PreSpawnAbort::SchedulingPaused => (
             "canceled",
@@ -10760,14 +10920,16 @@ fn abort_before_spawn_locked(
     let updated_mapping = match guard.store.get_mapping(&run.mapping_id) {
         Ok(Some(mut mapping)) => {
             match abort {
-                PreSpawnAbort::Stop => {
-                    mapping.state = apply_event(
-                        mapping.state,
-                        ObservedEvent::RunFinished(RunOutcome::Stopped),
-                    )
-                    .state;
+                PreSpawnAbort::Stop | PreSpawnAbort::EngineChanged => {
+                    let result = if matches!(abort, PreSpawnAbort::Stop) {
+                        RunOutcome::Stopped
+                    } else {
+                        RunOutcome::EngineCheckFailed
+                    };
+                    mapping.state =
+                        apply_event(mapping.state, ObservedEvent::RunFinished(result)).state;
                     mapping.last_run_id = Some(run.id.clone());
-                    mapping.last_run_outcome = Some(RunOutcome::Stopped);
+                    mapping.last_run_outcome = Some(result);
                     mapping.last_run_completed_at = Some(now.clone());
                     mapping.last_run_summary_text = Some(detail.into());
                 }
@@ -10802,6 +10964,9 @@ fn abort_before_spawn_locked(
     }
 
     guard.active_run = None;
+    if matches!(abort, PreSpawnAbort::EngineChanged) {
+        guard.restart_required = true;
+    }
     if matches!(abort, PreSpawnAbort::Stop)
         && let Some(schedule) = guard.schedules.get_mut(&run.mapping_id)
     {
@@ -10809,7 +10974,9 @@ fn abort_before_spawn_locked(
         schedule.quota_retry_at = run.retry_not_before;
         schedule.hint = None;
     }
-    let _ = publish_updated_snapshot(inner, guard);
+    if let Err(error) = publish_updated_snapshot(inner, guard) {
+        record_terminal_db_error_locked(guard, &run.mapping_id, error);
+    }
     inner.event_bus.publish_event(ManagerEvent::RunFinished {
         mapping_id: run.mapping_id,
         run_id: run.id,
@@ -11028,8 +11195,15 @@ fn launch_cancelled(guard: &SharedState, run_id: &RunId) -> bool {
             .is_none_or(|active| &active.run_id != run_id || active.stop_requested)
 }
 
-fn pre_spawn_abort(guard: &SharedState, run_id: &RunId, automatic: bool) -> Option<PreSpawnAbort> {
-    if launch_cancelled(guard, run_id) {
+fn pre_spawn_abort(
+    inner: &ManagerInner,
+    guard: &SharedState,
+    run_id: &RunId,
+    automatic: bool,
+) -> Option<PreSpawnAbort> {
+    if guard.restart_required || inner.launcher.engine_changed() {
+        Some(PreSpawnAbort::EngineChanged)
+    } else if launch_cancelled(guard, run_id) {
         Some(PreSpawnAbort::Stop)
     } else {
         (automatic && guard.scheduling_paused).then_some(PreSpawnAbort::SchedulingPaused)
@@ -11399,6 +11573,32 @@ fn preserve_stopped_bisync_lock(
         })
 }
 
+fn engine_refused(error: &ManagerError) -> bool {
+    use rclone_adapter::{LaunchError, ProcessError, QualificationError};
+    matches!(
+        error,
+        ManagerError::Launch(
+            LaunchError::Qualification(_)
+                | LaunchError::Process(
+                    ProcessError::BinaryIntegrityMismatch { .. }
+                        | ProcessError::IntegrityCheck { .. }
+                )
+        ) | ManagerError::Qualification(
+            QualificationError::SpawnVersion {
+                source: ProcessError::BinaryIntegrityMismatch { .. }
+                    | ProcessError::IntegrityCheck { .. },
+                ..
+            } | QualificationError::Sha256Mismatch { .. }
+                | QualificationError::HashIo { .. }
+                | QualificationError::InvalidBundlePath(_)
+                | QualificationError::InvalidBundleManifest { .. }
+                | QualificationError::ReadManifest { .. }
+                | QualificationError::BinaryNotFound(_)
+                | QualificationError::NotExecutable(_)
+        )
+    )
+}
+
 fn execute_prepared_job(
     inner: &Arc<ManagerInner>,
     mut prepared: PreparedRun,
@@ -11408,7 +11608,9 @@ fn execute_prepared_job(
 ) {
     let fail_before_spawn = |run: RunRecord, err| {
         let mut guard = inner.state.lock().unwrap();
-        if let Some(abort) = pre_spawn_abort(&guard, &run.id, automatic) {
+        if engine_refused(&err) {
+            abort_before_spawn_locked(inner, &mut guard, run, PreSpawnAbort::EngineChanged);
+        } else if let Some(abort) = pre_spawn_abort(inner, &guard, &run.id, automatic) {
             abort_before_spawn_locked(inner, &mut guard, run, abort);
         } else {
             finish_with_run_failure_locked(inner, &mut guard, run, err, "launch_error");
@@ -11439,7 +11641,7 @@ fn execute_prepared_job(
         Ok(drive) => drive,
         Err((event, err)) => {
             let mut guard = inner.state.lock().unwrap();
-            if let Some(abort) = pre_spawn_abort(&guard, &prepared.run.id, automatic) {
+            if let Some(abort) = pre_spawn_abort(inner, &guard, &prepared.run.id, automatic) {
                 abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
             } else {
                 abort_endpoint_check_failed_locked(
@@ -11465,7 +11667,7 @@ fn execute_prepared_job(
         && !usable_bisync_workdir(&inner.state_dir, &prepared.run.workdir_path, true)
     {
         let mut guard = inner.state.lock().unwrap();
-        if let Some(abort) = pre_spawn_abort(&guard, &prepared.run.id, automatic) {
+        if let Some(abort) = pre_spawn_abort(inner, &guard, &prepared.run.id, automatic) {
             abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
         } else {
             finish_with_run_failure_locked(
@@ -11512,7 +11714,7 @@ fn execute_prepared_job(
             });
         if let Err((event, err)) = first_check {
             let mut guard = inner.state.lock().unwrap();
-            if let Some(abort) = pre_spawn_abort(&guard, &prepared.run.id, automatic) {
+            if let Some(abort) = pre_spawn_abort(inner, &guard, &prepared.run.id, automatic) {
                 abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
             } else if automatic_resume
                 && event.is_none()
@@ -11676,7 +11878,7 @@ fn execute_prepared_job(
         Ok(None) => {}
         Err((event, err)) => {
             let mut guard = inner.state.lock().unwrap();
-            if let Some(abort) = pre_spawn_abort(&guard, &run.id, automatic) {
+            if let Some(abort) = pre_spawn_abort(inner, &guard, &run.id, automatic) {
                 abort_before_spawn_locked(inner, &mut guard, run, abort);
             } else if automatic_resume
                 && event.is_none()
@@ -11765,7 +11967,7 @@ fn execute_prepared_job(
 
     let launched = {
         let mut guard = inner.state.lock().unwrap();
-        if let Some(abort) = pre_spawn_abort(&guard, &run.id, automatic) {
+        if let Some(abort) = pre_spawn_abort(inner, &guard, &run.id, automatic) {
             drop(prepared_launch);
             drop(line_tx);
             abort_before_spawn_locked(inner, &mut guard, run, abort);
@@ -11797,9 +11999,13 @@ fn execute_prepared_job(
         }) {
             Ok(l) => l,
             Err(err) => {
+                if engine_refused(&err) {
+                    abort_before_spawn_locked(inner, &mut guard, run, PreSpawnAbort::EngineChanged);
+                } else {
+                    finish_with_run_failure_locked(inner, &mut guard, run, err, "launch_error");
+                }
                 drop(guard);
                 let _ = forwarder.join();
-                finish_with_launch_error(inner, run, err);
                 return;
             }
         };
@@ -12635,6 +12841,7 @@ fn finalize_completed_run(
             if verified_fence
                 && local_changed_during_run
                 && outcome_kind == "success"
+                && !guard.restart_required
                 && !guard.shutdown
                 && !guard.scheduling_paused
                 && guard.live_online

@@ -11,7 +11,7 @@ use rclone_adapter::{
     BackupDir2, BisyncRequest, BoundedLineBuffer, ChildIdentity, ControlledProcessRunner,
     EngineIdentity, ExitStatusInfo, OutputLine, PasswordCommand, Path2, ProcessControl,
     ProcessRunner, RealProcessRunner, RunHandle, RunMode, RunOutput, SpawnOptions, StopHandle,
-    qualify_binary, qualify_pinned_binary,
+    qualification::BundleStamp, qualify_binary, qualify_pinned_binary,
 };
 
 use crate::{accounts::ADOPTION_TREE_TIMEOUT, error::ManagerError};
@@ -128,6 +128,11 @@ impl PreparedLaunch {
 
 /// Abstraction preparing and launching a validated bisync invocation.
 pub trait BisyncLauncher: Send + Sync {
+    /// Check the original installation without executing the replacement.
+    fn engine_changed(&self) -> bool {
+        false
+    }
+
     /// Engine version/profile metadata for recording a configuration generation.
     fn engine_metadata(&self) -> Result<EngineMetadata, ManagerError>;
 
@@ -150,6 +155,7 @@ pub trait BisyncLauncher: Send + Sync {
 #[derive(Clone)]
 pub struct RealBisyncLauncher {
     binary_override: Option<PathBuf>,
+    bundle: Option<BundleStamp>,
     qualified: Arc<Mutex<Option<EngineIdentity>>>,
     runner: Arc<dyn ProcessRunner>,
 }
@@ -178,6 +184,11 @@ impl RealBisyncLauncher {
         runner: Arc<dyn ProcessRunner>,
     ) -> Self {
         Self {
+            bundle: if binary_override.is_none() {
+                BundleStamp::current()
+            } else {
+                None
+            },
             binary_override,
             qualified: Arc::default(),
             runner,
@@ -282,6 +293,10 @@ impl PreparedLaunchBackend for RealPreparedBackend {
 }
 
 impl BisyncLauncher for RealBisyncLauncher {
+    fn engine_changed(&self) -> bool {
+        self.bundle.as_ref().is_some_and(BundleStamp::changed)
+    }
+
     fn engine_metadata(&self) -> Result<EngineMetadata, ManagerError> {
         let engine = self.resolve_and_qualify()?;
         Ok(EngineMetadata::from(&engine))
@@ -367,6 +382,7 @@ pub struct FakeBisyncLauncher {
 
 #[derive(Default)]
 struct FakeLauncherState {
+    engine: Option<(PathBuf, String)>,
     scripts: VecDeque<FakeLaunchScript>,
     launched: Vec<LaunchPlan>,
     stop_calls: usize,
@@ -376,6 +392,11 @@ struct FakeLauncherState {
 impl FakeBisyncLauncher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn watch_engine(&self, path: &std::path::Path) {
+        self.state.lock().unwrap().engine =
+            Some((path.to_owned(), rclone_adapter::sha256_file(path).unwrap()));
     }
 
     pub fn push_script(&self, script: FakeLaunchScript) {
@@ -485,16 +506,35 @@ struct FakePreparedBackend {
     engine: EngineMetadata,
 }
 
+impl FakeLauncherState {
+    fn verify_engine(&self) -> Result<(), ManagerError> {
+        if let Some((path, expected)) = &self.engine {
+            let actual = rclone_adapter::sha256_file(path)?;
+            if &actual != expected {
+                return Err(rclone_adapter::LaunchError::Process(
+                    rclone_adapter::ProcessError::BinaryIntegrityMismatch {
+                        program: path.clone(),
+                        expected: expected.clone(),
+                        actual,
+                    },
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PreparedLaunchBackend for FakePreparedBackend {
     fn spawn(self: Box<Self>, options: SpawnOptions) -> Result<LaunchedRun, ManagerError> {
-        self.launcher_state
-            .lock()
-            .unwrap()
-            .launched
-            .push(self.plan.clone());
-
         if let Some(cb) = &self.script.on_spawn {
             cb(&self.plan);
+        }
+
+        {
+            let mut state = self.launcher_state.lock().unwrap();
+            state.verify_engine()?;
+            state.launched.push(self.plan.clone());
         }
 
         let identity = self.script.identity.clone();
@@ -528,6 +568,10 @@ impl PreparedLaunchBackend for FakePreparedBackend {
 }
 
 impl BisyncLauncher for FakeBisyncLauncher {
+    fn engine_changed(&self) -> bool {
+        self.state.lock().unwrap().verify_engine().is_err()
+    }
+
     fn engine_metadata(&self) -> Result<EngineMetadata, ManagerError> {
         Ok(EngineMetadata {
             version: rclone_adapter::PINNED_RCLONE_VERSION.to_string(),

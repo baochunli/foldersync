@@ -254,6 +254,7 @@ impl SyncManager {
         review: ArchiveLaterReview,
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         let mapping = lookup_mapping(&guard.store, &review.mapping_id)?;
         let scope = eligible(&guard, &mapping)?;
         if scope.generation != review.generation || guard.filter_change_running(&mapping.id) {
@@ -293,6 +294,7 @@ impl SyncManager {
 
     pub fn restore_archive_later(&self, id: &MappingId) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         let mapping = lookup_mapping(&guard.store, id)?;
         if mapping.state.execution != Execution::Idle
             || guard.filter_change_running(id)

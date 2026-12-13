@@ -246,6 +246,8 @@ pub enum RunOutcome {
     EndpointMismatch,
     /// Invalid command or configuration detected.
     InvalidConfiguration,
+    /// The sync engine was refused before launch. No sync took place.
+    EngineCheckFailed,
     /// Critical engine error requiring recovery.
     CriticalFailure,
     /// Unclassified or unknown engine failure requiring recovery.
@@ -655,6 +657,7 @@ pub fn apply_event(state: MappingState, event: ObservedEvent) -> TransitionResul
                 RunOutcome::Success
                 | RunOutcome::SuccessWithConflicts
                 | RunOutcome::Stopped
+                | RunOutcome::EngineCheckFailed
                 | RunOutcome::RetryableFailure => Execution::Idle,
                 RunOutcome::AuthenticationFailure => {
                     gates.auth_required = true;
@@ -878,6 +881,7 @@ pub fn status_text(
         return "Recovery required".to_owned();
     }
 
+    let last_run = last_run.filter(|run| run.outcome != RunOutcome::EngineCheckFailed);
     if state.intent == Intent::Paused {
         return match last_run {
             Some(LastRunSummary {

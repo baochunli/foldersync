@@ -58,12 +58,28 @@ Keychain access again.
 With the same Developer ID signing identity and bundle ID, Keychain
 **Always Allow** and the **FolderSync Finder** setting normally carry over.
 
-Before replacing the app, choose **Quit FolderSync**. Quit stops scheduling
-automatically. If prompted, choose **Stop and quit** to request a clean stop.
-Wait for FolderSync to exit. Moving the old bundle to the Trash keeps
+The install commands ask FolderSync to quit. If prompted, choose **Stop and
+quit**. If the app is still running after a minute, installation stops and
+leaves the existing app in place. Moving the old bundle to the Trash keeps
 leftover files from invalidating the new app’s signature.
 
 ```sh
+(
+  app_process='^/Applications/FolderSync[.]app/Contents/MacOS/'
+  if pgrep -f "$app_process" >/dev/null; then
+    osascript -e 'ignoring application responses' \
+      -e 'quit app "/Applications/FolderSync.app"' -e 'end ignoring' || exit 1
+    remaining=60
+    while pgrep -f "$app_process" >/dev/null; do
+      if [ "$remaining" -eq 0 ]; then
+        echo "FolderSync is still running. Quit it and retry the install." >&2
+        exit 1
+      fi
+      sleep 1
+      remaining=$((remaining - 1))
+    done
+  fi
+) &&
 if [ -e /Applications/FolderSync.app ] || [ -L /Applications/FolderSync.app ]; then
   old_app_dir="$(mktemp -d "$HOME/.Trash/FolderSync-old.XXXXXX")" &&
     mv /Applications/FolderSync.app "$old_app_dir/"

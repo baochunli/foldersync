@@ -232,6 +232,7 @@ enum WorkerCmd {
     OpenRunNotification(RunId),
     ControlledShutdown {
         timeout: Duration,
+        restart: bool,
     },
     ShutdownNow,
 }
@@ -450,7 +451,12 @@ impl ManagerSource {
 
     /// Triggers the single controlled-stop quit flow on the manager worker thread.
     pub fn request_controlled_shutdown(&self) {
+        self.request_shutdown(false);
+    }
+
+    pub(crate) fn request_shutdown(&self, restart: bool) {
         self.inbox.push_cmd(WorkerCmd::ControlledShutdown {
+            restart,
             timeout: self.shutdown_timeout,
         });
     }
@@ -896,7 +902,14 @@ fn manager_worker_main(
                     }
                 }));
             }
+            let startup_events = mgr.recent_events();
             state.mgr = Some(Arc::new(mgr));
+            for event in startup_events {
+                if matches!(&event, ManagerEvent::RunFinished { outcome, .. } if outcome == "engine_check_failed")
+                {
+                    handle_manager_event(&mut state, event);
+                }
+            }
             if state
                 .local_account_parents
                 .contains_key(&state.wizard.selected_account)
@@ -1241,7 +1254,7 @@ fn manager_worker_main(
                         }
                     }
                 }
-                WorkerCmd::ControlledShutdown { timeout } => {
+                WorkerCmd::ControlledShutdown { timeout, restart } => {
                     if state.account_worker.is_some() && state.reconnecting_account.is_none() {
                         state.action_error = Some(
                             "Finish the account operation before quitting FolderSync.".to_owned(),
@@ -1255,6 +1268,18 @@ fn manager_worker_main(
                     if let Some(mgr) = state.mgr.take() {
                         match mgr.controlled_shutdown(timeout) {
                             Ok(outcome) => {
+                                if restart
+                                    && let Err(err) = state.system_actions.as_ref().map_or_else(
+                                        crate::system_actions::restart_after_exit,
+                                        |actions| actions.restart_after_exit(),
+                                    )
+                                {
+                                    state.mgr = Some(mgr);
+                                    state.action_error = Some(err);
+                                    ui_slot.push_control(UiControlEvent::QuitDeferred);
+                                    need_emit = true;
+                                    continue;
+                                }
                                 stop_flag.store(true, Ordering::Relaxed);
                                 let timed_out = matches!(
                                     outcome,
@@ -1282,6 +1307,7 @@ fn manager_worker_main(
                             }
                             Err(err) => {
                                 // Surface timeout persistence error; do NOT send QuitReady (HIGH #6).
+                                ui_slot.push_control(UiControlEvent::QuitDeferred);
                                 state.mgr = Some(mgr);
                                 state.action_error =
                                     Some(format!("{} {}", err.cause(), err.next_step()));
@@ -1326,7 +1352,11 @@ fn manager_worker_main(
             } = &ev
                 && !matches!(
                     outcome.as_str(),
-                    "success" | "stopped" | "first_sync_stopped" | "canceled_before_spawn"
+                    "success"
+                        | "stopped"
+                        | "first_sync_stopped"
+                        | "canceled_before_spawn"
+                        | "engine_check_failed"
                 )
             {
                 let name = activity_mapping_name(&state, mapping_id);
@@ -1525,6 +1555,11 @@ fn activity_run_finish_message(
     outcome: &str,
     files_transferred: Option<u64>,
 ) -> String {
+    if outcome == "engine_check_failed" {
+        return format!(
+            "{mapping_name} · The sync engine changed. Sync did not start. No recovery is needed."
+        );
+    }
     if outcome == "stopped" {
         return format!("{mapping_name} · {STOPPED_RUN_MESSAGE}");
     }
@@ -1779,6 +1814,7 @@ fn handle_manager_event(state: &mut WorkerState, ev: ManagerEvent) -> bool {
                     "stopped"
                         | "first_sync_stopped"
                         | "canceled_before_spawn"
+                        | "engine_check_failed"
                         | "drive_upload_limit"
                         | "retryable"
                         | "network_lost"
@@ -3904,6 +3940,14 @@ fn record_action_issue(state: &mut WorkerState, issue: ActionIssue) {
 
 fn record_mgr_result<T>(state: &mut WorkerState, res: Result<T, ManagerError>) {
     if let Err(err) = res {
+        if matches!(err, ManagerError::Engine { .. })
+            && state
+                .mgr
+                .as_ref()
+                .is_some_and(|mgr| mgr.snapshot().restart_required)
+        {
+            return;
+        }
         record_action_issue(state, err.into());
     }
 }
@@ -4071,6 +4115,7 @@ fn run_outcome_sentence(run: &RunRecord) -> String {
         return failure.cause().to_owned();
     }
     match outcome {
+        "engine_check_failed" => "The sync engine changed before sync could start.".to_owned(),
         "success" => "The sync completed.".to_owned(),
         "success_with_conflicts" => {
             "The sync completed. FolderSync kept both versions of files that changed on both sides."
@@ -4111,6 +4156,7 @@ fn run_next_step(run: &RunRecord) -> String {
         };
     }
     match run.outcome_kind.as_deref() {
+        Some("engine_check_failed") => "No recovery is needed. After restarting FolderSync, sync as usual.".into(),
         Some("success") => "No action is required.".to_owned(),
         Some("success_with_conflicts") => "Review the conflicting files in Attention.".to_owned(),
         Some("network_lost") => "Check your connection to Google Drive. Open the mapping for its current retry or recovery status.".to_owned(),
@@ -6256,6 +6302,7 @@ fn project_ui_snapshot(
         queue_order: mgr_snap.queue_order,
         active_job_mapping_id: mgr_snap.active_job_mapping_id,
         checking_folders: mgr_snap.checking_folders,
+        restart_required: mgr_snap.restart_required,
         attention_items,
         recent_events: state.recent_events.clone(),
         raw_log: state.raw_log.clone(),
@@ -6394,6 +6441,7 @@ fn build_volume_snapshot(
 
 fn run_result_display(outcome: Option<&str>, status: &str) -> (&'static str, Tone, IconKind) {
     match outcome {
+        Some("engine_check_failed") => ("Sync did not start", Tone::Neutral, IconKind::Pause),
         Some("success") => ("Completed", Tone::Ok, IconKind::Check),
         Some("success_with_conflicts") => ("Completed with conflicts", Tone::Attn, IconKind::Bang),
         Some("drive_upload_limit") => ("Upload limit reached", Tone::Neutral, IconKind::Pause),
@@ -6837,6 +6885,7 @@ fn empty_loading_snapshot() -> UiSnapshot {
         queue_order: Vec::new(),
         active_job_mapping_id: None,
         checking_folders: false,
+        restart_required: false,
         attention_items: Vec::new(),
         recent_events: Vec::new(),
         raw_log: Vec::new(),

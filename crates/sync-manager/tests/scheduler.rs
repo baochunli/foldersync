@@ -1325,3 +1325,130 @@ fn bandwidth_preference_is_captured_when_a_queued_run_starts() {
         None
     );
 }
+
+#[test]
+fn engine_update_blocks_admission_and_handles_a_last_moment_swap() {
+    for late in [false, true] {
+        let fx = Fixture::new();
+        for id in ["first", "second"] {
+            fx.add(id);
+            fx.initialize(id);
+        }
+        let helper = fx.temp.path().join("rclone");
+        fs::write(&helper, b"original").unwrap();
+        fx.launcher.watch_engine(&helper);
+        if late {
+            let path = helper.clone();
+            fx.launcher.push_script(FakeLaunchScript {
+                on_spawn: Some(Arc::new(move |_| fs::write(&path, b"updated").unwrap())),
+                ..Default::default()
+            });
+            fx.manager.sync_ready_mappings().unwrap();
+        } else {
+            fs::write(&helper, b"updated").unwrap();
+            assert!(fx.manager.run_now("first").is_err());
+        }
+        let snapshot = fx.idle();
+        assert!(snapshot.restart_required);
+        assert!(snapshot.queue_order.is_empty());
+        for mapping in &snapshot.mappings {
+            assert_eq!(mapping.readiness, Readiness::Ready);
+            assert_eq!(mapping.execution, Execution::Idle);
+            assert_eq!(mapping.counters.open_recovery_cases, 0);
+        }
+        let runs = fx.manager.list_runs(&MappingId::new("first")).unwrap();
+        assert_eq!(runs.len(), 1 + usize::from(late));
+        if late {
+            assert_eq!(
+                snapshot.mappings[0].last_run_outcome,
+                Some(RunOutcome::EngineCheckFailed)
+            );
+            assert_eq!(runs[0].outcome_kind.as_deref(), Some("engine_check_failed"));
+            assert!(runs[0].child_pid.is_none());
+        }
+        fs::write(&helper, b"original").unwrap();
+        assert!(fx.manager.run_now("second").is_err());
+        assert!(fx.manager.sync_ready_mappings().is_err());
+        assert_eq!(fx.launcher.launched_plans().len(), 2);
+    }
+}
+
+#[test]
+fn engine_update_repairs_only_a_proven_prelaunch_refusal() {
+    let fx = Fixture::new();
+    let scenarios = ["other", "child", "checked", "workdir", "refused", "initial"];
+    // Missing fake script produces the previous build's launch-error transaction.
+    for id in scenarios {
+        fx.add(id);
+        if id == "initial" {
+            fx.manager
+                .initialize(InitializeCommand {
+                    mapping_id: MappingId::new(id),
+                    expected_direction: None,
+                })
+                .unwrap();
+        } else {
+            fx.initialize(id);
+            fx.manager.run_now(id).unwrap();
+        }
+        fx.idle();
+    }
+    let touched = fx
+        .manager
+        .list_runs(&MappingId::new("workdir"))
+        .unwrap()
+        .remove(0);
+    drop(fx.changes);
+    fx.manager.shutdown().unwrap();
+    let cause = rclone_adapter::LaunchError::Process(
+        rclone_adapter::ProcessError::BinaryIntegrityMismatch {
+            program: "/Applications/FolderSync.app/Contents/Helpers/rclone".into(),
+            expected: "a".repeat(64),
+            actual: "b".repeat(64),
+        },
+    )
+    .to_string();
+    let db = rusqlite::Connection::open(fx.temp.path().join("state/state.sqlite")).unwrap();
+    db.execute("UPDATE runs SET outcome_detail=?1 WHERE outcome_kind='launch_error' AND mapping_id!='other'", [&cause]).unwrap();
+    db.execute(
+        "UPDATE mappings SET last_run_summary_text=?1 WHERE id!='other'",
+        [&cause],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE recovery_cases SET cause=?1 WHERE mapping_id!='other'",
+        [&cause],
+    )
+    .unwrap();
+    db.execute_batch("UPDATE runs SET child_pid=42 WHERE mapping_id='child' AND outcome_kind='launch_error';
+        UPDATE runs SET files_checked=1 WHERE mapping_id='checked' AND outcome_kind='launch_error';").unwrap();
+    drop(db);
+    fs::write(touched.workdir_path.join("new.lst"), "touched").unwrap();
+
+    let fx = Fixture::open(fx.temp, fx.epoch, fx.clock, fx.launcher);
+    let snapshot = fx.manager.snapshot();
+    assert!(!snapshot.restart_required);
+    assert_eq!(snapshot.mappings.len(), scenarios.len());
+    for mapping in &snapshot.mappings {
+        let expected = match mapping.id.as_str() {
+            "refused" => Readiness::Ready,
+            "initial" => Readiness::NeedsInitialization,
+            _ => Readiness::RecoveryRequired,
+        };
+        assert_eq!(mapping.readiness, expected, "{}", mapping.id);
+        let repaired = expected != Readiness::RecoveryRequired;
+        assert_eq!(mapping.counters.open_recovery_cases, u64::from(!repaired));
+        let run = fx.manager.list_runs(&mapping.id).unwrap().remove(0);
+        let kind = if repaired {
+            "engine_check_failed"
+        } else {
+            "launch_error"
+        };
+        assert_eq!(run.outcome_kind.as_deref(), Some(kind));
+        let noted = fx.manager.recent_events().iter().any(|event| {
+            matches!(event, sync_manager::ManagerEvent::RunFinished { outcome, run_id, .. }
+                if outcome == "engine_check_failed" && run_id == &run.id)
+        });
+        assert_eq!(noted, repaired);
+    }
+}
