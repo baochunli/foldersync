@@ -102,10 +102,13 @@ again before launch.
   Bootstrap, pagination, root verification, and rclone token refresh can
   add requests. The owner must qualify the reused root evidence and steady
   idle rate against real Drive. See [Live change triggers](qualification.md#live-change-triggers).
-- **Live local evidence:** The existing per-volume APFS stream drives a
-  45-second quiet period capped at five minutes. The pre-run fence preserves
-  ambiguous events during bisync, so a download can cause a coalesced
-  follow-up.
+- **Live local evidence:** For Drive mappings, the per-volume APFS stream
+  drives a 45-second quiet period capped at five minutes. If the mapping
+  changes between the flushed checkpoints before and after a successful
+  normal bisync, FolderSync queues one prompt normal follow-up. A download
+  can also advance the checkpoint. Non-Drive hints use a 20-second quiet
+  period with the same five-minute cap and a 30-second cooldown. Manual
+  sync can queue immediately.
 - **Periodic safety checks:** The default interval is 24 hours after the
   last completed check, regardless of watch health. An explicit shorter
   interval applies in either watch state. The manager restores the last

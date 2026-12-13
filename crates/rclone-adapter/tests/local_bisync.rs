@@ -691,6 +691,131 @@ fn propagates_add_edit_delete_both_directions_and_captures_backups() {
 }
 
 #[test]
+fn prompt_follow_up_prevents_a_self_caused_conflict() {
+    struct OrderedTransfer;
+    impl ProcessRunner for OrderedTransfer {
+        fn spawn(
+            &self,
+            spec: &ProcessSpec,
+            options: SpawnOptions,
+        ) -> Result<RunHandle, ProcessError> {
+            let mut spec = spec.clone();
+            spec.args.extend(
+                [
+                    "--check-first",
+                    "--transfers=1",
+                    "--order-by=name,ascending",
+                    "--bwlimit=512k",
+                    "--disable=Copy",
+                ]
+                .map(Into::into),
+            );
+            RealProcessRunner.spawn(&spec, options)
+        }
+    }
+
+    let Some(engine) = qualified_pinned_engine("prompt_follow_up_prevents_a_self_caused_conflict")
+    else {
+        return;
+    };
+    let mut ws = TempWorkspace::new("edit-during-copy");
+    let note = "z-note.txt";
+    let path1 = ws.path1.clone();
+    let edit = |bytes: &[u8], revision: u64| {
+        write_file(&path1, note, bytes);
+        File::options()
+            .write(true)
+            .open(path1.join(note))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + revision))
+            .unwrap();
+    };
+    edit(b"initial", 0);
+    let (init, _, _) = ws.build_request(&engine, RunMode::Initialize(InitPreference::Path1), 10);
+    assert_eq!(run_bisync(&init).0, Outcome::Success);
+
+    write_file(&ws.path1, "a-blocker.bin", &vec![b'A'; 1024 * 1024]);
+    edit(b"queued version", 1);
+    let (first, _, _) = ws.build_request(&engine, RunMode::Normal, 10);
+    let handle = first
+        .spawn(&OrderedTransfer, SpawnOptions::default())
+        .unwrap();
+    // --check-first finishes the queued comparison before opening any source
+    // for transfer. The partial destination proves the first transfer has
+    // begun. With one transfer slot, z-note.txt still has to wait its turn.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_blocker = false;
+    while Instant::now() < deadline {
+        saw_blocker = fs::read_dir(&ws.path2).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("a-blocker.bin.") && name.ends_with(".partial")
+        });
+        if saw_blocker || ws.path2.join("a-blocker.bin").exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if saw_blocker {
+        edit(b"edited during the copy window", 2);
+    }
+    let output = handle.wait().unwrap();
+    assert_eq!(
+        classify_run_outcome(&output),
+        Outcome::Success,
+        "{}",
+        output.output.stderr_text()
+    );
+    assert!(
+        saw_blocker,
+        "did not see the first transfer in progress: {}",
+        output.output.stderr_text()
+    );
+    assert_eq!(
+        fs::read(ws.path2.join(note)).unwrap(),
+        b"edited during the copy window"
+    );
+
+    let (follow_up, _, _) = ws.build_request(&engine, RunMode::Normal, 10);
+    let (outcome, output) = run_bisync(&follow_up);
+    assert!(
+        output
+            .output
+            .stderr_text()
+            .contains("Files are equal! Skipping"),
+        "{}",
+        output.output.stderr_text()
+    );
+    assert_eq!(outcome, Outcome::Success, "{}", output.output.stderr_text());
+
+    let latest = b"latest edit after the first run";
+    edit(latest, 3);
+    let (next, _, _) = ws.build_request(&engine, RunMode::Normal, 10);
+    let (outcome, output) = run_bisync(&next);
+    assert_eq!(outcome, Outcome::Success, "{}", output.output.stderr_text());
+    assert_eq!(fs::read(ws.path2.join(note)).unwrap(), latest);
+    assert_eq!(tree_hashes(&ws.path1), tree_hashes(&ws.path2));
+    assert_eq!(tree_hashes(&ws.path2).len(), 2);
+
+    // A later edit from another device must still preserve both versions.
+    let local = b"another local edit";
+    let remote = b"an independent edit on the second device";
+    edit(local, 4);
+    write_file(&ws.path2, note, remote);
+    let (conflicting, _, _) = ws.build_request(&engine, RunMode::Normal, 10);
+    let (outcome, output) = run_bisync(&conflicting);
+    assert!(
+        matches!(outcome, Outcome::SuccessWithConflicts { paths } if paths.len() == 2),
+        "{}",
+        output.output.stderr_text()
+    );
+    for root in [&ws.path1, &ws.path2] {
+        assert_eq!(fs::read(root.join("z-note.txt.conflict1")).unwrap(), local);
+        assert_eq!(fs::read(root.join("z-note.txt.conflict2")).unwrap(), remote);
+    }
+}
+
+#[test]
 fn preserves_both_versions_on_same_file_conflict_and_reports_exact_conflict_paths() {
     let Some(engine) = qualified_pinned_engine(
         "preserves_both_versions_on_same_file_conflict_and_reports_exact_conflict_paths",

@@ -123,6 +123,8 @@ Drive edits normally start syncing in about two minutes once Drive reports
 them. **Sync all now** queues ready folders immediately. Overview shows when
 FolderSync is checking folders and which ones are waiting their turn. Watching
 pauses while your Mac sleeps or is offline.
+If FolderSync sees local changes during a successful sync, it can queue a
+follow-up right away to check those changes.
 
 Safety checks default to 24 hours after each folder's last completed check,
 even when live watching is unavailable. Restarting keeps that deadline.
@@ -131,7 +133,7 @@ that come due close together are also spread out. Choose a shorter interval
 under **Safety check** in Mapping Detail. Detected changes and manual syncs
 can run sooner. Detail shows the latest Google Drive check error when one
 occurs.
-Overview and Detail show **Change noticed — syncing shortly** when a detected
+Overview and Detail show **Change noticed — waiting to sync** when a detected
 change is waiting to sync, and the estimated next check or retry otherwise.
 Activity shows the queue and why a change-triggered sync started. Checks
 that find no changes can skip a full scan. Recent skips appear in the

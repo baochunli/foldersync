@@ -219,6 +219,9 @@ move or delete in Finder. Open a ZIP to retrieve an included file.
   normally start syncing in about two minutes once Drive reports them.
   Edits and deletions can sync in either direction. Watch status and last
   check times appear in Mapping Detail, and Activity shows what prompted a run.
+  **Change noticed — waiting to sync** appears while changes are pending. If
+  FolderSync sees a local change during a successful sync, it can queue a
+  follow-up right away.
   Watching pauses while the Mac sleeps or is offline.
 - **Safety check** in Mapping Detail defaults to 24 hours after a folder's
   last completed check. The same interval applies if changes can't be

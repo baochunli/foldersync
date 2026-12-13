@@ -190,6 +190,11 @@ help with consent, test users, or expired access.
    deletion limit stops a run that would delete more than 10% of tracked
    files. Check both folders and your backup if a run stops.
 
+   On a watched APFS folder, automatic sync usually starts about 45 seconds
+   after editing stops, or after five minutes of continuous edits.
+   **Change noticed — waiting to sync** appears while changes are pending.
+   Choose **Sync now** to queue the folder immediately.
+
    FolderSync applies the previewed local name changes when you start first
    sync. Find the old and new names in Mapping Detail under **Name changes on
    this Mac**. To undo a change, rename the item by hand. FolderSync can change
