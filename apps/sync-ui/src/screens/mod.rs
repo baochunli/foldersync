@@ -507,6 +507,10 @@ impl AppController {
 
     /// Single controlled-stop quit handler used by tray Quit, ⌘Q, and system quit (§5.9).
     pub fn request_controlled_quit(&self) {
+        self.request_shutdown(false);
+    }
+
+    pub(crate) fn request_shutdown(&self, restart: bool) {
         if self.quitting.get_untracked() {
             return;
         }
@@ -526,7 +530,7 @@ impl AppController {
             spawn(async move {
                 match answer.await {
                     Ok(res) if res.action.as_deref() == Some("quit") => {
-                        ctrl.begin_shutdown();
+                        ctrl.begin_shutdown(restart);
                     }
                     _ => {
                         nsh_core::element::desktop::cancel_quit_request();
@@ -534,18 +538,18 @@ impl AppController {
                 }
             });
         } else {
-            self.begin_shutdown();
+            self.begin_shutdown(restart);
         }
     }
 
-    fn begin_shutdown(&self) {
+    fn begin_shutdown(&self, restart: bool) {
         self.quitting.set(true);
         match &self.source {
             AppDataSource::Manager(mgr) => {
                 // Worker thread stops scheduling, gracefully stops any active run,
                 // waits for a bounded time, then emits `UiUpdate::QuitReady`.
                 // Startup checks any unfinished run.
-                mgr.request_controlled_shutdown();
+                mgr.request_shutdown(restart);
             }
             AppDataSource::Demo(_) => {
                 self.send(UiCommand::RequestControlledQuit);

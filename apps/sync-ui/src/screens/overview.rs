@@ -129,7 +129,7 @@ fn render_overview(ctrl: AppController, snap: &UiSnapshot) -> View {
     }
 
     // Scheduling paused banner (§5.2 variant + D1)
-    if snap.scheduling_paused {
+    if snap.scheduling_paused && !snap.restart_required {
         let ctrl_resume_sched = ctrl.clone();
         let active_note = snap
             .active_run
@@ -767,7 +767,7 @@ fn mapping_row(
                 "Sync now",
                 BtnKind::Default,
                 true,
-                !pres.sync_now_enabled,
+                snap.restart_required || !pres.sync_now_enabled,
                 None,
                 pres.sync_now_tooltip,
                 move || ctrl_sync.send(UiCommand::SyncNow(id_sync.clone())),

@@ -2278,6 +2278,7 @@ pub struct UiSnapshot {
     pub queue_order: Vec<MappingId>,
     pub active_job_mapping_id: Option<MappingId>,
     pub checking_folders: bool,
+    pub restart_required: bool,
     pub attention_items: Vec<AttentionItem>,
     pub recent_events: Vec<ActivityEvent>,
     pub raw_log: Vec<String>,
@@ -2311,6 +2312,9 @@ impl UiSnapshot {
 
     /// Number of real (non-variant-showcase) mappings currently ready, idle, and enabled.
     pub fn ready_mapping_count(&self) -> usize {
+        if self.restart_required {
+            return 0;
+        }
         self.mappings
             .iter()
             .filter(|m| {
@@ -2583,7 +2587,7 @@ pub fn selected_sync_now_target(route: &ScreenRoute, snap: &UiSnapshot) -> Optio
     };
     let m = snap.mapping(id)?;
     let pres = m.presented_status(snap.active_run.as_ref(), snap.scheduling_paused);
-    pres.sync_now_enabled.then(|| id.clone())
+    (pres.sync_now_enabled && !snap.restart_required).then(|| id.clone())
 }
 
 /// Returns the mapping targeted by `⌘.` (Stop): only the displayed running mapping

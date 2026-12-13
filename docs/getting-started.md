@@ -53,12 +53,29 @@ Start with one small folder.**
    can build and install it without an Apple account. Each rebuild changes
    the ad hoc signature, so expect macOS to ask for Keychain access again.
 
-3. If FolderSync is running, follow the Quit step under
-   [Update FolderSync](#update-foldersync). Then install the bundle in
-   Applications and open it. Moving the old bundle to the Trash first keeps
-   leftover files from invalidating the new app’s signature.
+3. Install the bundle in Applications and open it. These commands ask
+   FolderSync to quit first. If prompted, choose **Stop and quit**. If it
+   hasn’t quit after a minute, the install stops before moving anything.
+   Wait for FolderSync to exit, then repeat the block. Moving the old bundle
+   to the Trash keeps leftover files from invalidating the new signature.
 
    ```sh
+   (
+     app_process='^/Applications/FolderSync[.]app/Contents/MacOS/'
+     if pgrep -f "$app_process" >/dev/null; then
+       osascript -e 'ignoring application responses' \
+         -e 'quit app "/Applications/FolderSync.app"' -e 'end ignoring' || exit 1
+       remaining=60
+       while pgrep -f "$app_process" >/dev/null; do
+         if [ "$remaining" -eq 0 ]; then
+           echo "FolderSync is still running. Quit it and retry the install." >&2
+           exit 1
+         fi
+         sleep 1
+         remaining=$((remaining - 1))
+       done
+     fi
+   ) &&
    if [ -e /Applications/FolderSync.app ] || [ -L /Applications/FolderSync.app ]; then
      old_app_dir="$(mktemp -d "$HOME/.Trash/FolderSync-old.XXXXXX")" &&
        mv /Applications/FolderSync.app "$old_app_dir/"
@@ -253,6 +270,12 @@ folder.
 4. If macOS asks for Keychain access again, choose **Always Allow**. Check
    your mappings. If scheduling was already paused, choose
    **Resume scheduling** when you're ready.
+
+If you replace the app while it’s running, the next sync check may show
+**FolderSync was updated. Restart FolderSync to finish the update.**
+Choose **Restart FolderSync**. The old app quits and opens the copy in
+Applications. The blocked sync never started, so no recovery is needed.
+After restarting, choose **Sync now** or wait for the next scheduled check.
 
 ## Uninstall FolderSync
 

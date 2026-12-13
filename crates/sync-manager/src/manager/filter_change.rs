@@ -108,6 +108,7 @@ impl SyncManager {
         job: FilterJob,
     ) -> Result<CommandAcceptance, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
+        require_current_engine(&self.inner, &mut guard)?;
         let mapping = lookup_mapping(&guard.store, &mapping_id)?;
         if !matches!(
             mapping.state.execution,
@@ -364,6 +365,7 @@ impl Migration<'_> {
     fn prepare(&self, id: &GenerationId, purpose: RunPurpose) -> Result<PreparedRun, ManagerError> {
         let mut guard = self.inner.state.lock().unwrap();
         self.check_cancelled()?;
+        require_current_engine(self.inner, &mut guard)?;
         if guard.shutdown
             || guard.storage_blocked_mappings.contains(self.mapping_id)
             || find_blocking_global_orphan(&guard.store, self.inner.process_inspector.as_ref())?

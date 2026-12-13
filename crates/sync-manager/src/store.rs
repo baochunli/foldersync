@@ -2467,45 +2467,50 @@ impl SqliteStateStore {
     }
 
     /// Replaces one obsolete diagnosis while preserving its case and run history.
-    pub(crate) fn reclassify_first_sync_upload_limit(
+    pub(crate) fn reclassify_run(
         &mut self,
         run: &RunRecord,
         mapping: &MappingRecord,
         case: &RecoveryCaseRecord,
+        prior_outcome: &str,
+        note: &str,
     ) -> Result<(), ManagerError> {
-        let failure =
-            |err| storage_err("Failed to replace the incomplete first-sync diagnosis", err);
+        let failure = |err| storage_err("Failed to replace the previous run diagnosis", err);
         let tx = self.conn.transaction().map_err(failure)?;
         let updated = tx
             .execute(
-                "UPDATE runs SET outcome_kind = ?2, outcome_detail = ?3, retry_not_before = ?4
-                 WHERE id = ?1 AND mapping_id = ?5 AND outcome_kind = 'incomplete_diagnosis'",
+                "UPDATE runs SET outcome_kind = ?2, outcome_detail = ?3, retry_not_before = ?4, status = ?6
+                 WHERE id = ?1 AND mapping_id = ?5 AND outcome_kind = ?7",
                 params![
                     run.id.as_str(),
                     run.outcome_kind,
                     run.outcome_detail,
                     run.retry_not_before.map(|time| time.to_rfc3339()),
                     mapping.id.as_str(),
+                    run.status,
+                    prior_outcome,
                 ],
             )
             .map_err(failure)?;
         let resolved = tx
             .execute(
                 "UPDATE recovery_cases SET status = 'resolved', resolved_at = ?2,
-                    resolution_note = 'Saved output identified the Google Drive daily upload limit.'
+                    resolution_note = ?5
                  WHERE id = ?1 AND status = 'open' AND mapping_id = ?3 AND run_id = ?4
-                    AND reason_kind = 'incomplete_diagnosis'",
+                    AND reason_kind = ?6",
                 params![
                     case.id,
                     mapping.updated_at,
                     mapping.id.as_str(),
                     run.id.as_str(),
+                    note,
+                    case.reason_kind,
                 ],
             )
             .map_err(failure)?;
         if updated != 1 || resolved != 1 {
             return Err(storage_err(
-                "Failed to replace the incomplete first-sync diagnosis",
+                "Failed to replace the previous run diagnosis",
                 "The run or its recovery case changed.",
             ));
         }

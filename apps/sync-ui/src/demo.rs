@@ -3318,6 +3318,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             scheduling_paused: false,
             active_job_mapping_id: None,
             checking_folders: false,
+            restart_required: false,
             demo_preset: preset,
             accounts: Vec::new(),
             volumes,
@@ -3357,6 +3358,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
             scheduling_paused: false,
             active_job_mapping_id: None,
             checking_folders: false,
+            restart_required: false,
             demo_preset: preset,
             accounts: vec![AccountSnapshot {
                 id: AccountId::new("household"),
@@ -4118,6 +4120,7 @@ fn build_snapshot(preset: DemoPreset) -> UiSnapshot {
         scheduling_paused: false,
         active_job_mapping_id: active_run.as_ref().map(|r| r.mapping_id.clone()),
         checking_folders: false,
+        restart_required: false,
         demo_preset: preset,
         accounts,
         volumes,

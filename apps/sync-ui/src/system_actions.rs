@@ -30,6 +30,8 @@ pub enum LaunchAtLoginOutcome {
 /// Finder, browser URLs, macOS Login Items, and Notification Center are never
 /// touched outside a real interactive app run.
 pub trait SystemActions: Send + Sync {
+    fn restart_after_exit(&self) -> Result<(), String>;
+
     /// Reveals a local file or folder in Finder.
     fn reveal_path(&self, path: &Path) -> Result<(), String>;
 
@@ -196,6 +198,7 @@ pub fn validate_open_url(url: &str) -> Result<&str, String> {
 /// One recorded call captured by [`RecordingSystemActions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedSystemAction {
+    Restart,
     RevealPath(PathBuf),
     OpenDriveAuthorization,
     OpenUrl(String),
@@ -242,6 +245,14 @@ impl RecordingSystemActions {
 }
 
 impl SystemActions for RecordingSystemActions {
+    fn restart_after_exit(&self) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(RecordedSystemAction::Restart);
+        Ok(())
+    }
+
     fn reveal_path(&self, path: &Path) -> Result<(), String> {
         self.calls
             .lock()
@@ -296,4 +307,29 @@ impl SystemActions for RecordingSystemActions {
             });
         Ok(true)
     }
+}
+
+/// QuitReady precedes manager teardown. Wait for this process (and its state
+/// lock) to go away so Launch Services cannot reactivate the old instance.
+pub(crate) fn restart_after_exit() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let app = "/Applications/FolderSync.app";
+    if !Path::new(app).is_dir() {
+        return Err("Install FolderSync in Applications before restarting.".into());
+    }
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open "$2""#,
+            "restart",
+        ])
+        .arg(std::process::id().to_string())
+        .arg(app)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "Couldn't restart FolderSync. Quit and reopen it from Applications.".into())
 }

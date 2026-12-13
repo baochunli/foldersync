@@ -13,6 +13,21 @@ without a safe continuation path, or a deletion-guard abort requires review.
 Identity changes must be resolved before another run. A new initialization or
 resync requires a deliberate decision.
 
+## Replacing FolderSync while it’s running
+
+If you replace the running app, FolderSync blocks new syncs across all
+mappings when it detects the change at a sync check. The banner says
+**FolderSync was updated. Restart FolderSync to finish the update.**
+Choose **Restart FolderSync** to use the normal Quit process and reopen
+the app in Applications. The blocked sync never started. No recovery is
+needed for that attempt.
+
+On launch, FolderSync also checks for an older version’s mistaken recovery
+hold. It clears the hold only when the last run explicitly refused to
+launch the helper, no child or sync activity was recorded, the sync work
+folder is intact and unchanged, and no other recovery case is open.
+**Activity** notes that sync did not start. Other holds stay in place.
+
 ## Implemented state dimensions (`sync-core`)
 
 `sync_core::state::MappingState` models readiness, execution, and user intent
@@ -41,6 +56,7 @@ as three separate dimensions:
 | Outcome (`RunOutcome`) | Implemented transition |
 | --- | --- |
 | `Success`, `SuccessWithConflicts`, `RetryableFailure`, `Stopped` | Returns to `Execution::Idle` and preserves current `Readiness` and `Intent`. |
+| `EngineCheckFailed` | Returns to `Idle` without changing readiness or intent. New runs wait for an app restart. |
 | `AuthenticationFailure` | `Execution::Idle`; activates the `AuthenticationRequired` hold while preserving other unresolved holds. |
 | `VolumeMismatch` | `Execution::Idle`; activates only the `VolumeUnavailable` hold (reconnecting the verified known volume clears it without extra endpoint approval). |
 | `EndpointMismatch` | `Execution::Idle`; always activates the `EndpointChanged` hold (even while `VolumeUnavailable` is active); only `EndpointValidated` clears it. |

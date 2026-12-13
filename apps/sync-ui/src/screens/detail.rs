@@ -144,7 +144,7 @@ fn render_detail(
                 "Sync now",
                 BtnKind::Default,
                 false,
-                !pres.sync_now_enabled,
+                snap.restart_required || !pres.sync_now_enabled,
                 Some(IconKind::Play),
                 pres.sync_now_tooltip,
                 move || ctrl_sync.send(UiCommand::SyncNow(id_sync.clone())),
