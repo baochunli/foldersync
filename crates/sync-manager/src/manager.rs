@@ -91,8 +91,8 @@ use crate::{
         SnapshotReceiver, StatusSnapshot, StoppedFirstSync,
     },
     store::{
-        AccountRecord, AdmissionCause, DeviceRecord, GenerationRecord, MappingRecord,
-        RecoveryCaseRecord, RunRecord, SqliteStateStore,
+        AccountRecord, AdmissionCause, DeviceRecord, GenerationRecord, LEGACY_LISTING_TIMEOUT,
+        MappingRecord, RecoveryCaseRecord, RunRecord, SqliteStateStore,
     },
 };
 
@@ -7677,23 +7677,10 @@ fn confirmed_engine_refusal(
         || mapping.last_run_outcome != Some(RunOutcome::CriticalFailure)
         || mapping.last_run_summary_text.as_ref() != Some(&case.cause)
         || case.orphan_pid.is_some()
-        || run.status != "failed"
         || run.last_verified_phase != "launch_failed"
         || run.outcome_kind.as_deref() != Some("launch_error")
         || run.outcome_detail.as_ref() != Some(&case.cause)
-        || run.child_pid.is_some()
-        || run.child_start_time.is_some()
-        || run.child_executable.is_some()
-        || run.engine_version.is_some()
-        || run.engine_sha256.is_some()
-        || run.engine_platform.is_some()
-        || run.exit_code.is_some()
-        || run.exit_signal.is_some()
-        || run.files_checked != 0
-        || run.files_transferred != 0
-        || run.bytes_transferred != 0
-        || run.conflict_count != 0
-        || !run.conflict_paths.is_empty()
+        || !run.failed_before_spawn()
     {
         return false;
     }
@@ -8049,7 +8036,9 @@ fn reconcile_startup_state(
             && case.cause.starts_with("Sync was gracefully interrupted");
         let earlier_orphan = case.reason_kind == "orphan_running";
         let refusal = case.reason_kind == "critical_error" && legacy_engine_refusal(&case.cause);
-        if (!legacy_graceful && !earlier_orphan && !refusal)
+        let timeout =
+            case.reason_kind == "continuation_failed" && case.cause == LEGACY_LISTING_TIMEOUT;
+        if (!legacy_graceful && !earlier_orphan && !refusal && !timeout)
             || store.list_open_recovery_cases(&case.mapping_id)?.len() != 1
         {
             continue;
@@ -8061,6 +8050,55 @@ fn reconcile_startup_state(
         let Some(mut mapping) = store.get_mapping(&case.mapping_id)? else {
             continue;
         };
+        if timeout {
+            let Some(direction) = first_sync_direction(&run) else {
+                continue;
+            };
+            if mapping.state.readiness() != Readiness::RecoveryRequired
+                || mapping.state.execution != Execution::Idle
+                || mapping.last_run_summary_text.as_deref() != Some(LEGACY_LISTING_TIMEOUT)
+                || case.orphan_pid.is_some()
+                || case.workdir_path.as_ref() != Some(&run.workdir_path)
+                || run.outcome_kind.as_deref() != Some("continuation_failed")
+                || !run.legacy_listing_timeout()
+            {
+                continue;
+            }
+            // A manual Resume can record more preflight timeouts without
+            // replacing the original case. Require an unbroken chain.
+            let history = store.list_runs_for_mapping(&mapping.id)?;
+            if history.first().map(|last| &last.id) != mapping.last_run_id.as_ref()
+                || history.iter().take_while(|r| r.id != run.id).any(|r| {
+                    r.generation_id != run.generation_id
+                        || r.mode != run.mode
+                        || r.outcome_kind.as_deref() != Some("preflight_failed")
+                        || !r.legacy_listing_timeout()
+                })
+            {
+                continue;
+            }
+            match resume_generation(store, &mapping, &run, direction) {
+                Ok(_) => {}
+                Err(ManagerError::InvalidState { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+            mapping.state = apply_event(
+                mapping.state,
+                ObservedEvent::RecoveryCompleted {
+                    next_readiness: sync_core::PostRecoveryReadiness::NeedsInitialization,
+                },
+            )
+            .state;
+            mapping.last_run_outcome = Some(RunOutcome::RetryableFailure);
+            mapping.last_run_summary_text = Some(ManagerError::DriveCommandTimedOut.cause());
+            mapping.updated_at = now.clone();
+            store.resolve_recovery_and_update_mapping(
+                &mapping,
+                &now,
+                "The first-sync check timed out before transfer. FolderSync can retry safely.",
+            )?;
+            continue;
+        }
         let first_sync = refusal
             && first_sync_direction(&run).is_some()
             && mapping.active_generation_id.is_none();
@@ -8943,6 +8981,9 @@ fn build_snapshot_with_scheduling(
                         .into(),
                 ),
                 _ if first_sync_was_stopped(run) => None,
+                _ if run.legacy_listing_timeout() => {
+                    Some(ManagerError::DriveCommandTimedOut.cause())
+                }
                 _ => run.outcome_detail.clone(),
             },
         });
