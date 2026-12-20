@@ -54,8 +54,10 @@ pub enum ManagerError {
     #[error("{cause}")]
     DuplicateDrivePaths { cause: String },
     /// The process control deadline expired during an endpoint command.
-    #[error("process error during the remote command: operation timed out")]
+    #[error("The folder check timed out.")]
     DriveCommandTimedOut,
+    #[error("Google Drive is temporarily unavailable.")]
+    DriveUnavailable,
     #[error("{NETWORK_LOST_CAUSE}")]
     NetworkLost,
     #[error("{0}")]
@@ -143,7 +145,9 @@ impl ManagerError {
             | Self::UnsupportedSchemaVersion { cause, .. }
             | Self::Engine { cause, .. }
             | Self::Io { cause, .. } => cause.clone(),
-            Self::DriveCommandTimedOut | Self::NetworkLost => self.to_string(),
+            Self::DriveCommandTimedOut | Self::DriveUnavailable | Self::NetworkLost => {
+                self.to_string()
+            }
             Self::GoogleSignIn(failure) => failure.cause().into(),
             Self::Validation(err) => err.cause.clone(),
             Self::ValidationList(errs) => errs
@@ -171,9 +175,8 @@ impl ManagerError {
             | Self::UnsupportedSchemaVersion { next_step, .. }
             | Self::Engine { next_step, .. }
             | Self::Io { next_step, .. } => next_step.clone(),
-            Self::DriveCommandTimedOut => {
-                "Verify network access, account credentials, and the pinned rclone binary.".into()
-            }
+            Self::DriveUnavailable => "Try again in a few minutes.".into(),
+            Self::DriveCommandTimedOut => "Check your connection and try again.".into(),
             Self::NetworkLost => "Restore the connection before continuing the sync.".into(),
             Self::DuplicateDrivePaths { .. } => {
                 "Open the mapped folder in Google Drive and resolve the reported duplicates before resuming.".into()

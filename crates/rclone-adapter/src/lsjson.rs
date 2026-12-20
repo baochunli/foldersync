@@ -269,14 +269,7 @@ impl LsJsonRequest {
         manifest: &QualificationManifest,
         runner: &dyn ProcessRunner,
     ) -> Result<RunOutput, LsJsonError> {
-        run_qualified(
-            &self.engine,
-            &self.config_path,
-            args,
-            manifest,
-            runner,
-            None,
-        )
+        run_qualified(&self.engine, &self.config_path, args, manifest, runner)
     }
 
     fn run_command(
@@ -305,7 +298,7 @@ impl LsJsonRequest {
             args.extend(["--max-depth".into(), "1".into()]);
         }
         let output = self.run_command(args, runner)?;
-        parse_lsjson_entries(&complete_stdout(&output)?)
+        parse_filtered_inventory(output)
     }
 
     /// Lists immediate sibling names for a collision check, including Drive
@@ -379,18 +372,7 @@ impl LsJsonRequest {
         if self.is_drive {
             args.push("--fast-list".into());
         }
-        let output = run_qualified(
-            &self.engine,
-            &self.config_path,
-            self.with_config_args(args),
-            &QualificationManifest::embedded()?,
-            runner,
-            Some(OutputLimits {
-                max_lines: 1_000_002,
-                max_total_bytes: 256 * 1024 * 1024,
-                ..OutputLimits::default()
-            }),
-        )?;
+        let output = self.run_command(args, runner)?;
         let detail = output.output.stderr_text();
         if !detail.trim().is_empty() {
             return Err(LsJsonError::VerificationIncomplete { reason: detail });
@@ -641,18 +623,7 @@ impl LsJsonRequest {
                 "MD5".into(),
             ]);
         }
-        let output = run_qualified(
-            &self.engine,
-            &self.config_path,
-            self.with_config_args(args),
-            &QualificationManifest::embedded()?,
-            runner,
-            Some(OutputLimits {
-                max_lines: 1_000_002,
-                max_total_bytes: 256 * 1024 * 1024,
-                ..Default::default()
-            }),
-        )?;
+        let output = self.run_command(args, runner)?;
         parse_filtered_inventory(output)
     }
 
@@ -798,7 +769,6 @@ pub fn check_filtered(
         args,
         &QualificationManifest::embedded()?,
         runner,
-        None,
     )?;
     let captured = output.output;
     if captured.dropped_lines != 0 || captured.truncated_lines != 0 {
@@ -882,28 +852,36 @@ fn run_qualified(
     args: Vec<OsString>,
     manifest: &QualificationManifest,
     runner: &dyn ProcessRunner,
-    limits: Option<OutputLimits>,
 ) -> Result<RunOutput, LsJsonError> {
     verify_binary_identity_with_manifest(engine, manifest)?;
     verify_executable_metadata(engine)?;
     // The real runner verifies the executable digest at the spawn boundary.
-    // Recursive inventory holds one JSON record per file. Keep it bounded
-    // independently of diagnostic output so ordinary build trees fit while
-    // incomplete inventories still fail closed.
-    let limits = limits.unwrap_or_else(|| {
-        if args.first().is_some_and(|arg| arg == "lsjson")
-            && args.iter().any(|arg| arg == "--recursive")
-        {
-            OutputLimits {
-                max_total_bytes: 64 * 1024 * 1024,
-                max_lines: 250_000,
-                ..OutputLimits::default()
-            }
-        } else {
-            OutputLimits::default()
+    // Even a depth-one marker check can enumerate the whole collection if
+    // its files are all at the root. Keep identity and single-item calls short.
+    let inventory = args.first().is_some_and(|arg| arg == "lsjson")
+        && !args
+            .iter()
+            .any(|arg| arg == "--stat" || arg == "--dirs-only");
+    let mut args = args;
+    // Batched Drive listings can advance before the first record reaches stdout.
+    if inventory && !args.iter().any(|arg| arg == "--log-level=ERROR") {
+        args.extend([
+            "--use-json-log".into(),
+            "--stats=10s".into(),
+            "--stats-log-level=NOTICE".into(),
+        ]);
+    }
+    let limits = if inventory {
+        OutputLimits {
+            max_total_bytes: 256 * 1024 * 1024,
+            max_lines: 1_000_002,
+            ..OutputLimits::default()
         }
-    });
+    } else {
+        OutputLimits::default()
+    };
     let options = SpawnOptions {
+        listing_progress: inventory.then(Default::default),
         limits,
         ..SpawnOptions::default()
     };

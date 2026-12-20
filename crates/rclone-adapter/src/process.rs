@@ -128,9 +128,51 @@ pub struct SpawnOptions {
     pub line_observer: Option<mpsc::SyncSender<OutputLine>>,
     /// Dedicated bounded alert channel, independent of ordinary log traffic.
     pub connectivity_observer: Option<mpsc::SyncSender<ConnectivityFailure>>,
+    /// Shared with the cancellation watcher only for file inventories.
+    pub listing_progress: Option<Arc<Mutex<ListingProgress>>>,
+}
+
+#[derive(Debug)]
+pub struct ListingProgress {
+    last_output: Instant,
+    listed: u64,
+}
+
+impl Default for ListingProgress {
+    fn default() -> Self {
+        Self {
+            last_output: Instant::now(),
+            listed: 0,
+        }
+    }
+}
+
+impl ListingProgress {
+    fn check(&self) -> Result<(), ProcessError> {
+        if self.last_output.elapsed() >= Duration::from_secs(5 * 60) {
+            return Err(ProcessError::TimedOut);
+        }
+        Ok(())
+    }
 }
 
 impl SpawnOptions {
+    fn record_listing_progress(&self, line: &OutputLine) {
+        let Some(progress) = &self.listing_progress else {
+            return;
+        };
+        let mut progress = progress.lock().unwrap();
+        if line.stream == StreamKind::Stdout {
+            progress.last_output = Instant::now();
+        } else if let LogEvent::Structured(event) = parse_log_line(&line.text)
+            && let Some(stats) = event.stats
+            && stats.listed > progress.listed
+        {
+            progress.listed = stats.listed;
+            progress.last_output = Instant::now();
+        }
+    }
+
     pub fn notify_connectivity_failure(&self, line: &OutputLine) {
         if let Some(observer) = &self.connectivity_observer
             && !line.truncated
@@ -569,13 +611,24 @@ impl ProcessControl {
     }
 
     /// Reap the child after requesting a graceful stop and escalating by PID.
-    fn wait(&self, handle: RunHandle) -> Result<RunOutput, ProcessError> {
+    fn wait(
+        &self,
+        handle: RunHandle,
+        listing: Option<Arc<Mutex<ListingProgress>>>,
+    ) -> Result<RunOutput, ProcessError> {
+        let check = || {
+            self.check()?;
+            if let Some(progress) = &listing {
+                progress.lock().unwrap().check()?;
+            }
+            Ok(())
+        };
         let stop = handle.stop_handle();
         let (done, finished) = mpsc::channel();
         thread::scope(|scope| {
             let watcher = scope.spawn(move || {
                 loop {
-                    if let Err(error) = self.check() {
+                    if let Err(error) = check() {
                         stop.request_stop()?;
                         if matches!(
                             finished.recv_timeout(Duration::from_millis(250)),
@@ -598,7 +651,7 @@ impl ProcessControl {
             watcher
                 .join()
                 .expect("process cancellation watcher panicked")?;
-            self.check()?;
+            check()?;
             result
         })
     }
@@ -929,6 +982,7 @@ fn emit_line(
     raw.clear();
     *truncated = false;
 
+    options.record_listing_progress(&line);
     options.notify_connectivity_failure(&line);
     let mut observer_dropped = false;
     if let Some(tx) = &options.line_observer
@@ -1163,18 +1217,21 @@ pub struct ControlledProcessRunner<'a> {
 impl ProcessRunner for ControlledProcessRunner<'_> {
     fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
         self.control.check()?;
+        let listing = options.listing_progress.clone();
         let child = self.runner.spawn(spec, options)?;
         Ok(RunHandle {
             identity: child.identity().clone(),
             backend: Box::new(ControlledRun {
                 child,
                 control: self.control.clone(),
+                listing,
             }),
         })
     }
 }
 
 struct ControlledRun {
+    listing: Option<Arc<Mutex<ListingProgress>>>,
     child: RunHandle,
     control: ProcessControl,
 }
@@ -1189,13 +1246,15 @@ impl RunHandleBackend for ControlledRun {
     }
 
     fn wait(self: Box<Self>) -> Result<RunOutput, ProcessError> {
-        self.control.wait(self.child)
+        self.control.wait(self.child, self.listing)
     }
 }
 
 /// Scripted behavior for a single [`FakeProcessRunner`] spawn.
 #[derive(Debug, Clone)]
 pub struct FakeRunScript {
+    /// Simulated gap before each listing record and before exit.
+    pub listing_interval: Duration,
     pub identity: ChildIdentity,
     pub lines: Vec<OutputLine>,
     pub exit_status: ExitStatusInfo,
@@ -1207,6 +1266,7 @@ pub struct FakeRunScript {
 impl Default for FakeRunScript {
     fn default() -> Self {
         Self {
+            listing_interval: Duration::ZERO,
             identity: ChildIdentity {
                 pid: 1000,
                 start_time: Some(ProcessStartTime::UnixMicros(1_700_000_000_000_000)),
@@ -1292,7 +1352,19 @@ impl RunHandleBackend for FakeRunHandleBackend {
 
     fn wait(self: Box<Self>) -> Result<RunOutput, ProcessError> {
         let mut buf = BoundedLineBuffer::new(self.options.limits);
+        let advance = || {
+            if !self.script.listing_interval.is_zero()
+                && let Some(progress) = &self.options.listing_progress
+            {
+                let mut progress = progress.lock().unwrap();
+                progress.last_output -= self.script.listing_interval;
+                progress.check()?;
+            }
+            Ok::<_, ProcessError>(())
+        };
         for mut line in self.script.lines {
+            advance()?;
+            self.options.record_listing_progress(&line);
             line.text = sanitize_captured_line(&line.text);
             self.options.notify_connectivity_failure(&line);
             if let Some(tx) = &self.options.line_observer
@@ -1303,6 +1375,7 @@ impl RunHandleBackend for FakeRunHandleBackend {
             buf.push(line);
         }
 
+        let _ = advance(); // The real watcher handles a stalled child.
         let (stop_requested, force_stopped) = {
             let mut st = self.control.stop_state.lock().unwrap();
             if self.script.wait_for_stop {
@@ -1684,6 +1757,7 @@ mod tests {
                     limits: OutputLimits::default(),
                     line_observer: Some(tx),
                     connectivity_observer: Some(connectivity_tx),
+                    ..Default::default()
                 },
             )
             .unwrap()

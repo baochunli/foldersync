@@ -321,7 +321,7 @@ impl DiagnosticSummary {
 
 // Bisync returns a fatal wrapper after a failed initialization. Its terminal
 // stats can therefore obscure an explicit transport failure in the cause.
-fn is_transport_failure(reason: &str) -> bool {
+pub fn is_transport_failure(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     [
         "connection reset by peer",

@@ -110,7 +110,14 @@ limitation of forced stops during an unfinished write.
 
 A stopped first sync uses the existing resume path at the next scheduled
 time. It revalidates the original setup and checks files already copied
-before continuing. Manual pause and other readiness holds still apply.
+before continuing. For large folders, checking what is already in Google
+Drive can take several minutes. If a check times out, FolderSync waits and
+tries again automatically. Manual pause and other readiness holds still apply.
+
+On startup, FolderSync closes a first-sync recovery case if the only problem
+was a timeout before transfers started. Any later attempts must have stopped
+at the same check with the same timeout. FolderSync keeps the run history,
+records why it closed the case, and repeats the checks before resuming.
 
 First sync also continues after a retryable engine failure. Transient failures
 use the usual backoff. A Google Drive daily upload-limit response pauses the
@@ -424,9 +431,10 @@ mappings. The local folder is Path1 and Drive is Path2. Use an empty
 destination to upload or download. When both sides hold data, Review
 compares the included files and asks how to resolve each difference.
 If that comparison times out, choose **Check again** in Review.
-Preflight checks the names rclone exposes and
-excludes native Google documents and shortcuts. A truncated inventory or an
-inventory that exceeds its two-minute engine deadline blocks first sync.
+Preflight checks the names rclone exposes and excludes native Google
+documents and shortcuts. A full inventory can continue as long as the engine
+returns entries or reports a higher listing count. After five minutes without
+progress, FolderSync stops the check. An incomplete inventory blocks transfer.
 Transfer estimates omit excluded files and rely on backend-reported sizes.
 
 Adoption checks the reviewed fingerprint again with the mapping claimed and
