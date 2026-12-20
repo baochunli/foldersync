@@ -111,6 +111,8 @@ pub struct LsJsonRequest {
     remote_name: String,
     is_drive: bool,
     password_command: Option<PasswordCommand>,
+    /// Ask recursive first-sync inventories to report progress even before the first row.
+    pub inventory_progress: bool,
 }
 
 /// Errors returned while listing or resolving remote folder identities.
@@ -165,6 +167,8 @@ pub enum LsJsonError {
     Process(#[from] ProcessError),
 }
 
+const INVENTORY_STATS: &str = "--stats=10s";
+
 impl LsJsonRequest {
     /// Uses the same qualified commands against absolute local fixture paths.
     pub fn local_fixture(
@@ -178,6 +182,7 @@ impl LsJsonRequest {
             remote_name: String::new(),
             is_drive: false,
             password_command: None,
+            inventory_progress: false,
         })
     }
 
@@ -202,6 +207,7 @@ impl LsJsonRequest {
             remote_name,
             is_drive,
             password_command,
+            inventory_progress: false,
         })
     }
 
@@ -284,6 +290,18 @@ impl LsJsonRequest {
         )
     }
 
+    fn inventory_args(&self, target: OsString) -> Vec<OsString> {
+        let mut args = vec!["lsjson".into(), target, "--recursive".into()];
+        if self.inventory_progress {
+            args.extend([
+                "--use-json-log".into(),
+                INVENTORY_STATS.into(),
+                "--stats-log-level=NOTICE".into(),
+            ]);
+        }
+        args
+    }
+
     /// Lists files and directories for initialization inventory or a sibling-name check.
     pub fn list_entries(
         &self,
@@ -291,12 +309,12 @@ impl LsJsonRequest {
         recursive: bool,
         runner: &dyn ProcessRunner,
     ) -> Result<Vec<LsJsonEntry>, LsJsonError> {
-        let mut args = vec!["lsjson".into(), self.target(subpath)?];
-        if recursive {
-            args.push("--recursive".into());
+        let target = self.target(subpath)?;
+        let args = if recursive {
+            self.inventory_args(target)
         } else {
-            args.extend(["--max-depth".into(), "1".into()]);
-        }
+            vec!["lsjson".into(), target, "--max-depth".into(), "1".into()]
+        };
         let output = self.run_command(args, runner)?;
         parse_filtered_inventory(output)
     }
@@ -605,14 +623,12 @@ impl LsJsonRequest {
         remote: bool,
         runner: &dyn ProcessRunner,
     ) -> Result<Vec<LsJsonEntry>, LsJsonError> {
-        let mut args = vec![
-            "lsjson".into(),
-            target,
-            "--recursive".into(),
+        let mut args = self.inventory_args(target);
+        args.extend([
             "--filter-from".into(),
             filters_file.into(),
             "--no-mimetype".into(),
-        ];
+        ]);
         // Drive supplies MD5 as object metadata. It is needed to recognize the
         // pinned engine's scratch filenames on the local destination.
         if remote && self.is_drive {
@@ -856,21 +872,10 @@ fn run_qualified(
     verify_binary_identity_with_manifest(engine, manifest)?;
     verify_executable_metadata(engine)?;
     // The real runner verifies the executable digest at the spawn boundary.
-    // Even a depth-one marker check can enumerate the whole collection if
-    // its files are all at the root. Keep identity and single-item calls short.
     let inventory = args.first().is_some_and(|arg| arg == "lsjson")
         && !args
             .iter()
             .any(|arg| arg == "--stat" || arg == "--dirs-only");
-    let mut args = args;
-    // Batched Drive listings can advance before the first record reaches stdout.
-    if inventory && !args.iter().any(|arg| arg == "--log-level=ERROR") {
-        args.extend([
-            "--use-json-log".into(),
-            "--stats=10s".into(),
-            "--stats-log-level=NOTICE".into(),
-        ]);
-    }
     let limits = if inventory {
         OutputLimits {
             max_total_bytes: 256 * 1024 * 1024,
@@ -881,7 +886,10 @@ fn run_qualified(
         OutputLimits::default()
     };
     let options = SpawnOptions {
-        listing_progress: inventory.then(Default::default),
+        listing_progress: args
+            .iter()
+            .any(|arg| arg == INVENTORY_STATS)
+            .then(Default::default),
         limits,
         ..SpawnOptions::default()
     };

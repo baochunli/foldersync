@@ -495,7 +495,16 @@ impl ProcessRunner for DriveRunner<'_> {
         let command_control = self
             .command_timeout
             .filter(|_| options.listing_progress.is_none())
-            .map(|timeout| self.control.with_timeout_cap(timeout));
+            .map(|timeout| {
+                let timeout = if spec.args.first().is_some_and(|arg| arg == "lsjson")
+                    && spec.args.iter().any(|arg| arg == "--recursive")
+                {
+                    ADOPTION_TREE_TIMEOUT
+                } else {
+                    timeout
+                };
+                self.control.with_timeout_cap(timeout)
+            });
         ControlledProcessRunner {
             runner: self.runner,
             control: command_control.as_ref().unwrap_or(self.control),
@@ -2014,12 +2023,12 @@ mod tests {
     use crate::secrets::InMemorySecretStore;
 
     #[test]
-    fn large_resume_only_inventories_outlive_the_command_deadline() {
+    fn first_sync_inventory_adoption_and_marker_deadlines_are_distinct() {
         let Some(binary) = pinned_binary_path() else {
             return;
         };
         let tmp = TempDir::new().unwrap();
-        let request = LsJsonRequest::new(
+        let mut request = LsJsonRequest::new(
             rclone_adapter::qualify_binary(&binary).unwrap(),
             tmp.path().join("rclone.conf"),
             "fixture",
@@ -2027,6 +2036,7 @@ mod tests {
             None,
         )
         .unwrap();
+        request.inventory_progress = true;
         let fake = FakeProcessRunner::new();
         let control = ProcessControl::default();
         let runner = DriveRunner {
@@ -2034,8 +2044,9 @@ mod tests {
             control: &control,
             command_timeout: Some(Duration::ZERO),
         };
-        for recursive in [true, false] {
+        for seconds in [0, 360] {
             fake.push_run(FakeRunScript {
+                listing_interval: Duration::from_secs(seconds),
                 lines: vec![OutputLine {
                     stream: StreamKind::Stdout,
                     text: "[]".into(),
@@ -2043,10 +2054,14 @@ mod tests {
                 }],
                 ..Default::default()
             });
-            request
-                .list_entries("Data/Research", recursive, &runner)
-                .unwrap();
         }
+        let root = "Data/Research";
+        request.list_entries(root, true, &runner).unwrap();
+        request.list_adoption_files(root, None, &runner).unwrap();
+        assert!(matches!(
+            request.list_entries(root, false, &runner),
+            Err(LsJsonError::Process(ProcessError::TimedOut))
+        ));
         assert!(matches!(
             request.fetch_marker(
                 "Data/Research/RCLONE_TEST",
@@ -2055,7 +2070,10 @@ mod tests {
             ),
             Err(LsJsonError::Process(ProcessError::TimedOut))
         ));
-        assert_eq!(fake.spawned_specs().len(), 2);
+        let specs = fake.spawned_specs();
+        assert_eq!(specs.len(), 2);
+        assert!(specs[0].args.iter().any(|arg| arg == "--stats=10s"));
+        assert!(!specs[1].args.iter().any(|arg| arg == "--stats=10s"));
     }
 
     #[test]

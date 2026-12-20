@@ -118,6 +118,7 @@ On startup, FolderSync closes a first-sync recovery case if the only problem
 was a timeout before transfers started. Any later attempts must have stopped
 at the same check with the same timeout. FolderSync keeps the run history,
 records why it closed the case, and repeats the checks before resuming.
+**Run details** shows retry guidance for the affected runs.
 
 First sync also continues after a retryable engine failure. Transient failures
 use the usual backoff. A Google Drive daily upload-limit response pauses the
@@ -221,8 +222,8 @@ the real application directory.
     (temp + `sync_all` + rename) v1 Finder status snapshot matching ADR 0002,
     refusing symlinked handoff directories or symlinked parent paths. Reflects
     global scheduling pause (`paused` / `"Scheduling paused"`) and refreshes
-    `generated_at` on a periodic heartbeat well under the 300-second TTL while
-    running. Idle worker wakeups preserve the next refresh deadline. After
+    `generated_at` every minute, even during long preflight checks and
+    transfers. Finder expires snapshots after five minutes. After
     every successful `status.json` write, `sync-manager` invokes
     an injectable `FinderNotifier` (`NoopFinderNotifier` by default in
     `ManagerConfig::with_state_dir` so tests never post live notifications;
@@ -432,9 +433,9 @@ destination to upload or download. When both sides hold data, Review
 compares the included files and asks how to resolve each difference.
 If that comparison times out, choose **Check again** in Review.
 Preflight checks the names rclone exposes and excludes native Google
-documents and shortcuts. A full inventory can continue as long as the engine
-returns entries or reports a higher listing count. After five minutes without
-progress, FolderSync stops the check. An incomplete inventory blocks transfer.
+documents and shortcuts. For first uploads, downloads and resumes, a recursive
+inventory stops after five minutes without new entries or an increase in the
+listing count. An incomplete inventory blocks transfer.
 Transfer estimates omit excluded files and rely on backend-reported sizes.
 
 Adoption checks the reviewed fingerprint again with the mapping claimed and
@@ -500,10 +501,11 @@ Live local events and matching Drive changes can queue a run after 45 seconds
 of quiet, capped at five minutes. A local event can still prompt a sync while
 Drive change observations are failing. Non-Drive mappings use local change
 hints, with 20 quiet seconds, a five-minute cap, and at least 30 seconds after
-the last run. **Sync now** queues a ready mapping immediately. The manager
-queues each mapping once. On a watched APFS mapping, a successful normal sync
-that saw local changes can queue one prompt follow-up. Wake and network return
-prompt fresh change evidence.
+the last run. **Sync now** checks endpoints before queueing a ready mapping.
+The Drive check, including the root marker listing, has a two-minute limit.
+The manager queues each mapping once. On a watched APFS mapping, a successful
+normal sync that saw local changes can queue one prompt follow-up. Wake and
+network return prompt fresh change evidence.
 
 A file edited during a sync can reach Drive with newer contents than the
 engine recorded for that transfer. If another save lands before the follow-up

@@ -1512,8 +1512,16 @@ fn large_resume_upgrade_repairs_only_a_timeout_even_after_manual_retries() {
     mapping.last_run_id = Some(manual.id);
     mapping.last_run_outcome = Some(RunOutcome::RetryableFailure);
     store.update_mapping_runtime(&mapping).unwrap();
+    let history = store.list_terminal_runs().unwrap();
     drop(store);
     let fx = Fixture::open(fx.temp, fx.epoch, fx.clock, fx.launcher);
+    for run in history {
+        assert_eq!(fx.manager.get_run(&run.id).unwrap().unwrap(), run);
+        assert_eq!(
+            fx.manager.retryable_listing_timeout(&run),
+            matches!(run.mapping_id.as_str(), "single" | "retried")
+        );
+    }
     for mapping in &fx.manager.snapshot().mappings {
         if matches!(mapping.id.as_str(), "single" | "retried") {
             assert_eq!(

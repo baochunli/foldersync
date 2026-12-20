@@ -3952,6 +3952,8 @@ fn record_mgr_result<T>(state: &mut WorkerState, res: Result<T, ManagerError>) {
     }
 }
 
+const RETRY_NEXT_STEP: &str = "Leave FolderSync running to continue automatically.";
+
 fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &RunId) {
     state.inspected_run = None;
     let Some(mgr) = &state.mgr else {
@@ -4067,7 +4069,11 @@ fn load_inspected_run(state: &mut WorkerState, mapping_id: &MappingId, run_id: &
         totals: run_totals(&run, stats),
         key_errors,
         sign_in_failure,
-        next_step: run_next_step(&run),
+        next_step: if mgr.retryable_listing_timeout(&run) {
+            RETRY_NEXT_STEP.to_owned()
+        } else {
+            run_next_step(&run)
+        },
         log_lines,
         log_path: Some(run.log_path.to_string_lossy().into_owned()),
         log_exists,
@@ -4168,7 +4174,7 @@ fn run_next_step(run: &RunRecord) -> String {
                     at.with_timezone(&chrono::Local).format("%b %-d, %-I:%M %p")
                 )
             })
-            .unwrap_or_else(|| "Leave FolderSync running to continue automatically.".to_owned()),
+            .unwrap_or_else(|| RETRY_NEXT_STEP.to_owned()),
         Some("volume_mismatch") => "Reconnect the original local drive.".to_owned(),
         Some("access_check_failed" | "endpoint_mismatch") => {
             "Check the local and Google Drive folders, then choose Check again.".to_owned()

@@ -196,11 +196,10 @@ requires equal size and a common checksum. A missing hash is a difference.
 If setup cannot verify a required copy, it stops before moving that file.
 
 Each Drive command in adoption gets its own deadline when it starts. Routine
-checks and moves get two minutes. Recursive inventories stop after five
-minutes without progress. The Drive baseline gets 30 minutes. Staged file
-transfers get 30 minutes plus the time estimated from the file size and
-configured bandwidth cap, using 1 MiB/s when there is no cap. The Mac
-checksum pass uses its own cancellation control.
+checks and moves get two minutes. Recursive inventories and the Drive baseline
+get 30 minutes. Staged file transfers get 30 minutes plus the time estimated
+from the file size and configured bandwidth cap, using 1 MiB/s when there
+is no cap. The Mac checksum pass uses its own cancellation control.
 
 After the chosen copies agree, the Mac file dates are aligned with the Drive
 dates for the usual `--compare size,modtime --check-sync true` profile.
@@ -265,13 +264,12 @@ subset of the source by path, size, and modification time. Local-to-local
 checks compare exact times. With Drive, the allowed difference is strictly
 less than 1 ms, matching rclone's Drive timestamp precision. FolderSync
 checks paths from both inventories for symlink ancestors on local endpoints.
-Drive Resume uses `--fast-list`. For preflight and resume inventories,
-including the root listing that checks for duplicate markers, FolderSync
-monitors output and the `listed` count from JSON stats every ten seconds.
-Five minutes without progress ends the check. A timeout while resuming
-uses the normal retry backoff. Drive Stop uses the saved transfer evidence
-so completion does not wait for another inventory. Scheduling
-becomes eligible only after normal bisync verification succeeds.
+Drive Resume uses `--fast-list`. Recursive first-sync preflight and resume
+inventories stop after five minutes without output or an increase in the
+`listed` count from ten-second JSON stats. Shallow marker checks keep their
+two-minute limit. A resume timeout uses the normal retry backoff. Drive Stop
+uses saved transfer evidence so completion does not wait for another inventory.
+Scheduling becomes eligible only after normal bisync verification succeeds.
 
 First sync and resume share a concurrent-writer window. The local backend
 looks for an existing destination before staging a copy and publishes the

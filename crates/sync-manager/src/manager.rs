@@ -2045,14 +2045,13 @@ impl SyncManager {
         let detected_volume = detect_volume_with(self.inner.volume_probe.as_ref(), &local_path)
             .map_err(|e| e.cause());
 
-        let (existing, device_id, previous_archives) = {
+        let (existing, device_id, previous_archives, first_sync) = {
             let guard = self.inner.state.lock().unwrap();
-            let list: Vec<MappingRecord> = guard
-                .store
-                .list_mappings()?
-                .into_iter()
-                .filter(|m| editing_id != Some(&m.id))
-                .collect();
+            let mut list = guard.store.list_mappings()?;
+            let first_sync = !list
+                .iter()
+                .any(|m| editing_id == Some(&m.id) && m.active_generation_id.is_some());
+            list.retain(|m| editing_id != Some(&m.id));
             (
                 list,
                 guard.device.id.clone(),
@@ -2060,6 +2059,7 @@ impl SyncManager {
                     .and_then(|id| guard.archive_originals.get(id))
                     .cloned()
                     .unwrap_or_default(),
+                first_sync,
             )
         };
 
@@ -2079,10 +2079,14 @@ impl SyncManager {
                 cached.account != cmd.account_id || cached.requested != cmd.collection
             })
         {
-            let drive = self
-                .mapping_drive(cmd, cancellation)?
-                .expect("Drive account resolved")
-                .with_command_timeouts(cancellation, DRIVE_COMMAND_TIMEOUT);
+            let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
+            let mut drive = self
+                .mapping_drive(cmd, &control)?
+                .expect("Drive account resolved");
+            if first_sync {
+                drive = drive.with_command_timeouts(cancellation, DRIVE_COMMAND_TIMEOUT);
+                drive.request.inventory_progress = true;
+            }
             progress(PreflightPhase::Drive);
             let collection = drive
                 .verify_collection(&cmd.collection)
@@ -3406,6 +3410,15 @@ impl SyncManager {
 
     pub fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, ManagerError> {
         self.inner.state.lock().unwrap().store.get_run(run_id)
+    }
+
+    /// Startup repair closes the timeout hold without rewriting historical outcomes.
+    pub fn retryable_listing_timeout(&self, run: &RunRecord) -> bool {
+        run.legacy_listing_timeout()
+            && first_sync_direction(run).is_some()
+            && self.snapshot().mappings.iter().any(|mapping| {
+                mapping.id == run.mapping_id && mapping.counters.open_recovery_cases == 0
+            })
     }
 
     /// Reads up to `max_lines` lines from a specific run's `output.ndjson` file
@@ -6092,7 +6105,7 @@ fn check_mapping_volume(
         .map(|generation| {
             verify_endpoints_for_generation(inner, &mapping, generation, &observation)?;
             if mapping.remote_endpoint_kind == "drive_remote" {
-                let control = ProcessControl::default();
+                let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
                 let drive = if defer_busy_drive {
                     let Some(lock) = inner
                         .accounts
@@ -6107,8 +6120,7 @@ fn check_mapping_volume(
                 } else {
                     inner.accounts.locked_drive(&mapping.account_id, &control)
                 }
-                .map_err(drive_endpoint_error)?
-                .with_command_timeouts(&control, DRIVE_COMMAND_TIMEOUT);
+                .map_err(drive_endpoint_error)?;
                 verify_drive_generation(&drive, &mapping, generation)?;
             }
             Ok(())
@@ -6962,19 +6974,36 @@ fn refresh_volumes(inner: &ManagerInner) -> Result<(), ManagerError> {
 }
 
 fn volume_watch_loop(inner: &ManagerInner) {
+    // Finder must stay fresh even while the sync worker is checking a large inventory.
+    let heartbeat = inner.finder_heartbeat_interval.unwrap_or(Duration::MAX);
+    let mut last_heartbeat = Instant::now();
+    let mut last_poll = last_heartbeat;
     loop {
         let guard = inner.state.lock().unwrap();
-        let guard = inner
+        let wait = VOLUME_POLL_INTERVAL
+            .saturating_sub(last_poll.elapsed())
+            .min(heartbeat.saturating_sub(last_heartbeat.elapsed()));
+        let mut guard = inner
             .worker_cv
-            .wait_timeout_while(guard, VOLUME_POLL_INTERVAL, |state| !state.shutdown)
+            .wait_timeout_while(guard, wait, |state| !state.shutdown)
             .unwrap()
             .0;
         if guard.shutdown {
             break;
         }
+        if last_heartbeat.elapsed() >= heartbeat {
+            Arc::make_mut(&mut guard.latest_snapshot).generated_at = inner.clock.now_rfc3339();
+            if let Err(err) = inner.finder_writer.write_snapshot(&guard.latest_snapshot) {
+                eprintln!("Warning: failed Finder heartbeat status.json write: {err}");
+            }
+            last_heartbeat = Instant::now();
+        }
         drop(guard);
-        if let Err(err) = refresh_volumes(inner) {
-            eprintln!("Failed to refresh disk status: {err}");
+        if last_poll.elapsed() >= VOLUME_POLL_INTERVAL {
+            if let Err(err) = refresh_volumes(inner) {
+                eprintln!("Failed to refresh disk status: {err}");
+            }
+            last_poll = Instant::now();
         }
     }
 }
@@ -8390,7 +8419,8 @@ fn prepare_confirmed_archives(
     )?;
     let plans = {
         let drive = if matches!(remote, RemoteEndpoint::DriveRemote { .. }) {
-            let drive = initialization_drive(inner, account, control, queued_lock)?;
+            let mut drive = initialization_drive(inner, account, control, queued_lock)?;
+            drive.request.inventory_progress = true;
             drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
             drive
                 .verify_collection(&mapping.collection)
@@ -9474,13 +9504,7 @@ enum InitialSetup<'a> {
     Adoption(&'a ProcessControl),
 }
 
-impl<'a> InitialSetup<'a> {
-    fn control(self) -> &'a ProcessControl {
-        match self {
-            Self::Directional(_, control) | Self::Adoption(control) => control,
-        }
-    }
-
+impl InitialSetup<'_> {
     fn direction(
         self,
         mapping_id: &MappingId,
@@ -9694,6 +9718,19 @@ fn run_init_preflight_unlocked(
     if has_selected_archives(&mapping.archive_folders) {
         setup_archive_journal(&inner.state_dir, mapping).recover(&canonical_local)?;
     }
+    let open_drive = |mapping: &MappingRecord| -> Result<_, ManagerError> {
+        let (control, progress) = match setup {
+            InitialSetup::Directional(_, control) => (control, true),
+            InitialSetup::Adoption(control) => (control, false),
+        };
+        let mut drive = initialization_drive(inner, account, control, queued_lock)?;
+        drive.request.inventory_progress = progress;
+        drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
+        drive
+            .verify_collection(&mapping.collection)
+            .map_err(drive_error)?;
+        Ok(drive)
+    };
     let mut mapping = mapping.clone();
     let preview = inspect_mapping_local_inventory(
         &canonical_local,
@@ -9709,15 +9746,7 @@ fn run_init_preflight_unlocked(
                 inspect_local_endpoint(root, &mapping.collection, &effective_filters)?
             }
             RemoteEndpoint::DriveRemote { .. } => {
-                let drive = initialization_drive(inner, account, setup.control(), queued_lock)?;
-                drive_mapping_configuration_matches(
-                    &drive,
-                    &mapping,
-                    &account.remote_root_folder_id,
-                )?;
-                drive
-                    .verify_collection(&mapping.collection)
-                    .map_err(drive_error)?;
+                let drive = open_drive(&mapping)?;
                 preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?.0
             }
             RemoteEndpoint::OtherRemote { .. } => {
@@ -9859,11 +9888,7 @@ fn run_init_preflight_unlocked(
             )
         }
         RemoteEndpoint::DriveRemote { .. } => {
-            let drive = initialization_drive(inner, account, setup.control(), queued_lock)?;
-            drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
-            drive
-                .verify_collection(&mapping.collection)
-                .map_err(drive_error)?;
+            let drive = open_drive(mapping)?;
             let local_inv = checked_local_inventory(inspect_mapping_local_inventory(
                 &canonical_local,
                 &mapping.collection,
@@ -10103,7 +10128,6 @@ enum DequeueOutcome {
 }
 
 fn worker_loop(inner: Arc<ManagerInner>) {
-    let mut last_heartbeat = Instant::now();
     let mut last_check_ticket = None;
     loop {
         // Atomic dequeue -> eligibility recheck -> pre-spawn DB row -> active_run claim
@@ -10115,29 +10139,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     || guard.preflight_mapping.is_some()
                     || guard.active_live_poll.is_some())
             {
-                if let Some(heartbeat) = inner.finder_heartbeat_interval {
-                    let remaining = heartbeat.saturating_sub(last_heartbeat.elapsed());
-                    guard = inner.worker_cv.wait_timeout(guard, remaining).unwrap().0;
-                    if !guard.shutdown
-                        && (guard.job_queue.is_empty()
-                            || guard.preflight_mapping.is_some()
-                            || guard.active_live_poll.is_some())
-                        && last_heartbeat.elapsed() >= heartbeat
-                    {
-                        // Refresh Finder status.json generated_at periodically so idle running
-                        // apps never trip the 5-minute TTL (HIGH #12).
-                        let mut refreshed = (*guard.latest_snapshot).clone();
-                        refreshed.generated_at = inner.clock.now_rfc3339();
-                        let refreshed = Arc::new(refreshed);
-                        guard.latest_snapshot = Arc::clone(&refreshed);
-                        if let Err(err) = inner.finder_writer.write_snapshot(&refreshed) {
-                            eprintln!("Warning: failed Finder heartbeat status.json write: {err}");
-                        }
-                        last_heartbeat = Instant::now();
-                    }
-                } else {
-                    guard = inner.worker_cv.wait(guard).unwrap();
-                }
+                guard = inner.worker_cv.wait(guard).unwrap();
             }
             if guard.shutdown {
                 DequeueOutcome::Shutdown
@@ -11286,7 +11288,7 @@ fn inspect_resume_subset(
     generation: &GenerationRecord,
     plan: &LaunchPlan,
     drive: Option<&LockedDrive<'_>>,
-    control: &ProcessControl,
+    preflight: Option<&ProcessControl>,
 ) -> Result<ResumeInventory, AccountError> {
     let local = &generation.config.path1;
     let remote = Path::new(&generation.config.path2);
@@ -11322,34 +11324,36 @@ fn inspect_resume_subset(
         || resume_state_error(mapping, "The first-sync access markers no longer match.");
     let local_marker =
         read_marker_bytes(&local.join(ACCESS_MARKER_FILENAME)).map_err(|_| marker_error())?;
-    let (local_entries, remote_entries) = if let Some(drive) = drive {
-        let collection = &mapping.collection;
-        let runner = &drive.runner;
-        if verify_drive_marker_with_runner(drive, collection, runner)? != local_marker {
+    // The optional recount after transfer retains its original shared deadline.
+    let deadline = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
+    let control = preflight.unwrap_or(&deadline);
+    let runner = rclone_adapter::ControlledProcessRunner {
+        runner: drive.map_or(&RealProcessRunner, |d| d.runner.runner),
+        control,
+    };
+    let mut request = if let Some(drive) = drive {
+        let mut marker_runner = drive.runner;
+        marker_runner.control = control;
+        if verify_drive_marker_with_runner(drive, &mapping.collection, &marker_runner)?
+            != local_marker
+        {
             return Err(marker_error().into());
         }
-        (
-            drive.request.list_filtered_local(local, filters, runner)?,
-            drive
-                .request
-                .list_filtered_remote(&collection.display_path, filters, runner)?,
-        )
+        drive.request.clone()
     } else {
         if read_marker_bytes(&remote.join(ACCESS_MARKER_FILENAME)).map_err(|_| marker_error())?
             != local_marker
         {
             return Err(marker_error().into());
         }
-        let engine = inner.accounts.qualify_engine()?;
-        let request = LsJsonRequest::new(engine, plan.config_path.clone(), "fixture", false, None)?;
-        let runner = rclone_adapter::ControlledProcessRunner {
-            runner: &RealProcessRunner,
-            control,
-        };
-        (
-            request.list_filtered_local(local, filters, &runner)?,
-            request.list_filtered_local(remote, filters, &runner)?,
-        )
+        LsJsonRequest::local_fixture(inner.accounts.qualify_engine()?, plan.config_path.clone())?
+    };
+    request.inventory_progress = preflight.is_some();
+    let local_entries = request.list_filtered_local(local, filters, &runner)?;
+    let remote_entries = if drive.is_some() {
+        request.list_filtered_remote(&mapping.collection.display_path, filters, &runner)?
+    } else {
+        request.list_filtered_local(remote, filters, &runner)?
     };
     match plan.mode {
         RunMode::Initialize(InitPreference::Path1) => verify_first_sync_subset(
@@ -11683,7 +11687,10 @@ fn execute_prepared_job(
         }
     };
     let volume = observe_binding(inner.volume_probe.as_ref(), &prepared.mapping.local_binding);
-    let control = inner.state.lock().unwrap().preflight_control.clone();
+    let mut control = inner.state.lock().unwrap().preflight_control.clone();
+    if !prepared.is_resume {
+        control = control.with_timeout_cap(DRIVE_COMMAND_TIMEOUT);
+    }
     let open_drive = || -> Result<Option<LockedDrive<'_>>, EndpointCheckError> {
         verify_endpoints_for_generation(inner, &prepared.mapping, &prepared.generation, &volume)?;
         if verified_drive.is_some() || prepared.mapping.remote_endpoint_kind != "drive_remote" {
@@ -11776,7 +11783,7 @@ fn execute_prepared_job(
                     &prepared.generation,
                     &prepared.plan,
                     drive,
-                    &control,
+                    Some(&control),
                 )
                 .map_err(drive_endpoint_error)
             })
@@ -11883,7 +11890,7 @@ fn execute_prepared_job(
             &prepared.generation,
             &prepared.plan,
             drive,
-            &control,
+            Some(&control),
         )
         .map_err(drive_endpoint_error)?;
         if !inventory.partials.is_empty() {
@@ -11949,7 +11956,6 @@ fn execute_prepared_job(
         let mut last_progress_emit = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
-        let mut last_heartbeat = Instant::now();
         let mut max_bytes = 0u64;
         let mut max_transfers = 0u64;
         let mut max_checks = 0u64;
@@ -11984,15 +11990,6 @@ fn execute_prepared_job(
                             timestamp: ts.clone(),
                         });
                 }
-            }
-            if let Some(hb) = forwarder_inner.finder_heartbeat_interval
-                && last_heartbeat.elapsed() >= hb
-            {
-                last_heartbeat = Instant::now();
-                let mut refreshed =
-                    (*forwarder_inner.state.lock().unwrap().latest_snapshot).clone();
-                refreshed.generated_at = ts.clone();
-                let _ = forwarder_inner.finder_writer.write_snapshot(&refreshed);
             }
             forwarder_inner
                 .event_bus
@@ -12205,7 +12202,7 @@ fn execute_prepared_job(
                     &prepared.generation,
                     &prepared.plan,
                     drive,
-                    &ProcessControl::default(),
+                    None,
                 )
                 .ok()
             } else {

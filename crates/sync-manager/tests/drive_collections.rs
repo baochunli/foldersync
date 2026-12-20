@@ -32,6 +32,7 @@ struct FixtureRunner {
     fake: FakeProcessRunner,
     root: PathBuf,
     mkdir_calls: AtomicUsize,
+    watched_listings: AtomicUsize,
     fail_next_mkdir: AtomicBool,
     synthesize_drive_ids: bool,
     duplicate_top_level_folder: Mutex<Option<String>>,
@@ -87,6 +88,9 @@ impl ProcessRunner for FixtureRunner {
     fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
         let args = &spec.args;
         let command = args[0].to_str().unwrap();
+        if options.listing_progress.is_some() {
+            self.watched_listings.fetch_add(1, Ordering::Relaxed);
+        }
         if command == "mkdir" {
             self.mkdir_calls.fetch_add(1, Ordering::Relaxed);
             if self.fail_next_mkdir.swap(false, Ordering::SeqCst) {
@@ -228,6 +232,7 @@ impl Fixture {
             fake: FakeProcessRunner::new(),
             root: root.clone(),
             mkdir_calls: AtomicUsize::new(0),
+            watched_listings: AtomicUsize::new(0),
             fail_next_mkdir: AtomicBool::new(false),
             synthesize_drive_ids,
             duplicate_top_level_folder: Mutex::new(None),
@@ -344,6 +349,7 @@ fn open_manager(
 ) -> SyncManager {
     let mut config = ManagerConfig::with_state_dir(state);
     config.clock = clock.clone();
+    config.finder_heartbeat_interval = Some(Duration::from_secs(1));
     config.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
         Some(binary.clone()),
         runner.clone(),
@@ -952,6 +958,8 @@ fn large_resume_stall_backs_off_and_retries_without_recovery() {
 
 #[test]
 fn large_resume_pause_cancels_the_listing_before_launch() {
+    use sync_manager::{Clock, FinderStatusSnapshot};
+
     let Some(fx) = Fixture::new_with_drive_ids(true, true) else {
         return;
     };
@@ -965,6 +973,20 @@ fn large_resume_pause_cancels_the_listing_before_launch() {
     while fx.runner.resume_listing.lock().unwrap().is_some() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
+    }
+    // Simulate a listing that outlives Finder's five-minute freshness window.
+    fx.clock
+        .set(fx.clock.now_utc() + chrono::TimeDelta::minutes(6));
+    let status = fx.manager.finder_status_dir().join("status.json");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot: FinderStatusSnapshot =
+            serde_json::from_slice(&fs::read(&status).unwrap()).unwrap();
+        if snapshot.generated_at == fx.clock.now_rfc3339() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Finder expired during inventory");
+        thread::sleep(Duration::from_millis(20));
     }
     fx.manager.pause(id.clone()).unwrap();
     let snapshot = fx.manager.wait_until_idle(Duration::from_secs(5)).unwrap();
@@ -1592,7 +1614,9 @@ fn drive_narrowing_can_move_all_included_content() {
         fs::write(file, bytes).unwrap();
     }
     initialize_research(&fx, rclone_adapter::InitPreference::Path1);
+    assert_eq!(fx.runner.watched_listings.load(Ordering::Relaxed), 1);
     let preview = preview_build_exclusions(&fx);
+    assert_eq!(fx.runner.watched_listings.load(Ordering::Relaxed), 1);
     assert_eq!(
         preview
             .preflight()

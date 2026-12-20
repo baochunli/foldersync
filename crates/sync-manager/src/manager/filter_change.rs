@@ -281,11 +281,11 @@ pub(super) fn preview_move_counts(
     added: &[String],
     cancellation: &ProcessControl,
 ) -> Result<Vec<ExclusionMatch>, ManagerError> {
+    let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
     let drive = inner
         .accounts
-        .locked_drive(&cmd.account_id, cancellation)
-        .map_err(drive_error)?
-        .with_command_timeouts(cancellation, DRIVE_COMMAND_TIMEOUT);
+        .locked_drive(&cmd.account_id, &control)
+        .map_err(drive_error)?;
     drive
         .verify_collection(&cmd.collection)
         .map_err(drive_error)?;

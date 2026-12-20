@@ -44,6 +44,7 @@ impl ProcessRunner for FixtureDrive {
             return fake_run(FakeRunScript::default(), spec, options);
         }
         assert_eq!(spec.args[0], "lsjson");
+        assert!(options.listing_progress.is_none());
         let mut local = spec.clone();
         local.args[target_index] = self.remote.join(target).into_os_string();
         local
@@ -223,6 +224,7 @@ impl ProcessRunner for SlowMacChecksums {
     fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
         assert_eq!(spec.args[0], "lsjson");
         assert!(spec.args.iter().any(|arg| arg == "--hash-type=md5"));
+        assert!(options.listing_progress.is_none());
         thread::sleep(MAC_DELAY);
         RealProcessRunner.spawn(spec, options)
     }
