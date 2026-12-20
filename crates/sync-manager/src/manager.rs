@@ -91,8 +91,8 @@ use crate::{
         SnapshotReceiver, StatusSnapshot, StoppedFirstSync,
     },
     store::{
-        AccountRecord, AdmissionCause, DeviceRecord, GenerationRecord, MappingRecord,
-        RecoveryCaseRecord, RunRecord, SqliteStateStore,
+        AccountRecord, AdmissionCause, DeviceRecord, GenerationRecord, LEGACY_LISTING_TIMEOUT,
+        MappingRecord, RecoveryCaseRecord, RunRecord, SqliteStateStore,
     },
 };
 
@@ -1391,6 +1391,7 @@ impl Drop for ManualSyncPriority<'_> {
 }
 
 fn cancel_auxiliary_operations(guard: &SharedState) {
+    guard.preflight_control.cancel();
     cancel_live_poll(guard);
     if let Some((_, control)) = &guard.active_unchanged_check {
         control.cancel();
@@ -1416,9 +1417,18 @@ fn cancel_unchanged_check(guard: &SharedState, mapping: &MappingId) {
 
 fn cancel_mapping_jobs(guard: &mut SharedState, mapping_id: &MappingId) {
     cancel_unchanged_check(guard, mapping_id);
+    if guard
+        .active_run
+        .as_ref()
+        .is_some_and(|run| &run.mapping_id == mapping_id)
+        || guard.preflight_mapping.as_ref() == Some(mapping_id)
+    {
+        guard.preflight_control.cancel();
+    }
     if let Some((id, attempt)) = &guard.active_init_attempt
         && id == mapping_id
     {
+        guard.preflight_control.cancel();
         guard.cancelled_init_attempts.insert(*attempt);
         guard.active_init_attempt = None;
     }
@@ -1471,6 +1481,8 @@ struct SharedState {
     restart_required: bool,
     job_queue: VecDeque<QueuedJob>,
     active_run: Option<ActiveRunControl>,
+    /// Cancellation for the worker's current initialization or pre-spawn checks.
+    preflight_control: ProcessControl,
     active_filter_change: Option<ActiveFilterChange>,
     preflight_mapping: Option<MappingId>,
     next_init_attempt_id: u64,
@@ -1795,6 +1807,7 @@ impl SyncManager {
                 restart_required: false,
                 job_queue: VecDeque::new(),
                 active_run: None,
+                preflight_control: ProcessControl::default(),
                 active_filter_change: None,
                 preflight_mapping: None,
                 next_init_attempt_id: 0,
@@ -2032,14 +2045,13 @@ impl SyncManager {
         let detected_volume = detect_volume_with(self.inner.volume_probe.as_ref(), &local_path)
             .map_err(|e| e.cause());
 
-        let (existing, device_id, previous_archives) = {
+        let (existing, device_id, previous_archives, first_sync) = {
             let guard = self.inner.state.lock().unwrap();
-            let list: Vec<MappingRecord> = guard
-                .store
-                .list_mappings()?
-                .into_iter()
-                .filter(|m| editing_id != Some(&m.id))
-                .collect();
+            let mut list = guard.store.list_mappings()?;
+            let first_sync = !list
+                .iter()
+                .any(|m| editing_id == Some(&m.id) && m.active_generation_id.is_some());
+            list.retain(|m| editing_id != Some(&m.id));
             (
                 list,
                 guard.device.id.clone(),
@@ -2047,6 +2059,7 @@ impl SyncManager {
                     .and_then(|id| guard.archive_originals.get(id))
                     .cloned()
                     .unwrap_or_default(),
+                first_sync,
             )
         };
 
@@ -2067,9 +2080,13 @@ impl SyncManager {
             })
         {
             let control = cancellation.with_fresh_timeout(DRIVE_COMMAND_TIMEOUT);
-            let drive = self
+            let mut drive = self
                 .mapping_drive(cmd, &control)?
                 .expect("Drive account resolved");
+            if first_sync {
+                drive = drive.with_command_timeouts(cancellation, DRIVE_COMMAND_TIMEOUT);
+                drive.request.inventory_progress = true;
+            }
             progress(PreflightPhase::Drive);
             let collection = drive
                 .verify_collection(&cmd.collection)
@@ -3395,6 +3412,15 @@ impl SyncManager {
         self.inner.state.lock().unwrap().store.get_run(run_id)
     }
 
+    /// Startup repair closes the timeout hold without rewriting historical outcomes.
+    pub fn retryable_listing_timeout(&self, run: &RunRecord) -> bool {
+        run.legacy_listing_timeout()
+            && first_sync_direction(run).is_some()
+            && self.snapshot().mappings.iter().any(|mapping| {
+                mapping.id == run.mapping_id && mapping.counters.open_recovery_cases == 0
+            })
+    }
+
     /// Reads up to `max_lines` lines from a specific run's `output.ndjson` file
     /// strictly inside the state directory, newest portion first when reading
     /// an oversized live or interrupted log. Returned lines are chronological.
@@ -4557,7 +4583,14 @@ impl SyncManager {
             let all_mappings = guard.store.list_mappings()?;
             let gen_num = guard.store.next_generation_number(&mapping.id)?;
             guard.preflight_mapping = Some(mapping.id.clone());
-            (mapping, account, all_mappings, gen_num)
+            guard.preflight_control = ProcessControl::default();
+            (
+                mapping,
+                account,
+                all_mappings,
+                gen_num,
+                guard.preflight_control.clone(),
+            )
         };
 
         struct PreflightResetGuard<'a>(&'a ManagerInner);
@@ -4573,15 +4606,15 @@ impl SyncManager {
 
         // Phase 2 (NO state mutex held!): run layout checks, recursive directory inventory,
         // engine probe, recovery directory creation, and marker setup.
-        let (mapping_snap, account, all_mappings, gen_num) = snapshot_inputs;
+        let (mapping_snap, account, all_mappings, gen_num, control) = snapshot_inputs;
         let preflight = run_init_preflight_unlocked(
             &self.inner,
             &mapping_snap,
             (&account, None),
             &all_mappings,
             gen_num,
-            InitialSetup::Directional(cmd.expected_direction),
-            &|| false,
+            InitialSetup::Directional(cmd.expected_direction, &control),
+            &|| control.check().is_err(),
         )?
         .ok_or_else(|| ManagerError::InvalidState {
             mapping_id: cmd.mapping_id.clone(),
@@ -4607,7 +4640,8 @@ impl SyncManager {
                     cause: format!("Mapping `{}` no longer exists.", cmd.mapping_id),
                     next_step: "Add the mapping again to set it up.".to_string(),
                 })?;
-        if !same_volume_inputs(&mapping_snap, &mapping)
+        if control.check().is_err()
+            || !same_volume_inputs(&mapping_snap, &mapping)
             || mapping_snap.exclusions != mapping.exclusions
             || mapping.state.readiness() != Readiness::NeedsInitialization
             || mapping.state.execution != Execution::Idle
@@ -5700,7 +5734,9 @@ impl SyncManager {
                 let can_stop = match mapping.state.execution {
                     Execution::Running | Execution::Queued => true,
                     Execution::Stopping => force,
-                    Execution::Idle | Execution::Interrupted => false,
+                    Execution::Idle | Execution::Interrupted => {
+                        guard.preflight_mapping.as_ref() == Some(&mapping_id)
+                    }
                 };
                 if !can_stop {
                     return Err(ManagerError::InvalidState {
@@ -6153,6 +6189,7 @@ fn apply_checked_volume(
             if let Some((id, attempt)) = &guard.active_init_attempt
                 && id == &mapping.id
             {
+                guard.preflight_control.cancel();
                 guard.cancelled_init_attempts.insert(*attempt);
                 guard.active_init_attempt = None;
             }
@@ -6172,6 +6209,7 @@ fn apply_checked_volume(
         && let Some(active) = guard.active_run.as_mut()
         && active.mapping_id == mapping.id
     {
+        guard.preflight_control.cancel();
         active.volume_lost = true;
         if stop && !active.stop_requested {
             active.stop_requested = true;
@@ -6936,19 +6974,36 @@ fn refresh_volumes(inner: &ManagerInner) -> Result<(), ManagerError> {
 }
 
 fn volume_watch_loop(inner: &ManagerInner) {
+    // Finder must stay fresh even while the sync worker is checking a large inventory.
+    let heartbeat = inner.finder_heartbeat_interval.unwrap_or(Duration::MAX);
+    let mut last_heartbeat = Instant::now();
+    let mut last_poll = last_heartbeat;
     loop {
         let guard = inner.state.lock().unwrap();
-        let guard = inner
+        let wait = VOLUME_POLL_INTERVAL
+            .saturating_sub(last_poll.elapsed())
+            .min(heartbeat.saturating_sub(last_heartbeat.elapsed()));
+        let mut guard = inner
             .worker_cv
-            .wait_timeout_while(guard, VOLUME_POLL_INTERVAL, |state| !state.shutdown)
+            .wait_timeout_while(guard, wait, |state| !state.shutdown)
             .unwrap()
             .0;
         if guard.shutdown {
             break;
         }
+        if last_heartbeat.elapsed() >= heartbeat {
+            Arc::make_mut(&mut guard.latest_snapshot).generated_at = inner.clock.now_rfc3339();
+            if let Err(err) = inner.finder_writer.write_snapshot(&guard.latest_snapshot) {
+                eprintln!("Warning: failed Finder heartbeat status.json write: {err}");
+            }
+            last_heartbeat = Instant::now();
+        }
         drop(guard);
-        if let Err(err) = refresh_volumes(inner) {
-            eprintln!("Failed to refresh disk status: {err}");
+        if last_poll.elapsed() >= VOLUME_POLL_INTERVAL {
+            if let Err(err) = refresh_volumes(inner) {
+                eprintln!("Failed to refresh disk status: {err}");
+            }
+            last_poll = Instant::now();
         }
     }
 }
@@ -6993,7 +7048,11 @@ fn drive_endpoint_error(error: AccountError) -> EndpointCheckError {
         }
         _ => None,
     };
-    (event, Box::new(drive_error(error)))
+    let error = match error {
+        AccountError::Engine { cause, next_step } => ManagerError::Engine { cause, next_step },
+        other => drive_error(other),
+    };
+    (event, Box::new(error))
 }
 
 fn verify_drive_generation_configuration(
@@ -7677,23 +7736,10 @@ fn confirmed_engine_refusal(
         || mapping.last_run_outcome != Some(RunOutcome::CriticalFailure)
         || mapping.last_run_summary_text.as_ref() != Some(&case.cause)
         || case.orphan_pid.is_some()
-        || run.status != "failed"
         || run.last_verified_phase != "launch_failed"
         || run.outcome_kind.as_deref() != Some("launch_error")
         || run.outcome_detail.as_ref() != Some(&case.cause)
-        || run.child_pid.is_some()
-        || run.child_start_time.is_some()
-        || run.child_executable.is_some()
-        || run.engine_version.is_some()
-        || run.engine_sha256.is_some()
-        || run.engine_platform.is_some()
-        || run.exit_code.is_some()
-        || run.exit_signal.is_some()
-        || run.files_checked != 0
-        || run.files_transferred != 0
-        || run.bytes_transferred != 0
-        || run.conflict_count != 0
-        || !run.conflict_paths.is_empty()
+        || !run.failed_before_spawn()
     {
         return false;
     }
@@ -8049,7 +8095,9 @@ fn reconcile_startup_state(
             && case.cause.starts_with("Sync was gracefully interrupted");
         let earlier_orphan = case.reason_kind == "orphan_running";
         let refusal = case.reason_kind == "critical_error" && legacy_engine_refusal(&case.cause);
-        if (!legacy_graceful && !earlier_orphan && !refusal)
+        let timeout =
+            case.reason_kind == "continuation_failed" && case.cause == LEGACY_LISTING_TIMEOUT;
+        if (!legacy_graceful && !earlier_orphan && !refusal && !timeout)
             || store.list_open_recovery_cases(&case.mapping_id)?.len() != 1
         {
             continue;
@@ -8061,6 +8109,55 @@ fn reconcile_startup_state(
         let Some(mut mapping) = store.get_mapping(&case.mapping_id)? else {
             continue;
         };
+        if timeout {
+            let Some(direction) = first_sync_direction(&run) else {
+                continue;
+            };
+            if mapping.state.readiness() != Readiness::RecoveryRequired
+                || mapping.state.execution != Execution::Idle
+                || mapping.last_run_summary_text.as_deref() != Some(LEGACY_LISTING_TIMEOUT)
+                || case.orphan_pid.is_some()
+                || case.workdir_path.as_ref() != Some(&run.workdir_path)
+                || run.outcome_kind.as_deref() != Some("continuation_failed")
+                || !run.legacy_listing_timeout()
+            {
+                continue;
+            }
+            // A manual Resume can record more preflight timeouts without
+            // replacing the original case. Require an unbroken chain.
+            let history = store.list_runs_for_mapping(&mapping.id)?;
+            if history.first().map(|last| &last.id) != mapping.last_run_id.as_ref()
+                || history.iter().take_while(|r| r.id != run.id).any(|r| {
+                    r.generation_id != run.generation_id
+                        || r.mode != run.mode
+                        || r.outcome_kind.as_deref() != Some("preflight_failed")
+                        || !r.legacy_listing_timeout()
+                })
+            {
+                continue;
+            }
+            match resume_generation(store, &mapping, &run, direction) {
+                Ok(_) => {}
+                Err(ManagerError::InvalidState { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+            mapping.state = apply_event(
+                mapping.state,
+                ObservedEvent::RecoveryCompleted {
+                    next_readiness: sync_core::PostRecoveryReadiness::NeedsInitialization,
+                },
+            )
+            .state;
+            mapping.last_run_outcome = Some(RunOutcome::RetryableFailure);
+            mapping.last_run_summary_text = Some(ManagerError::DriveCommandTimedOut.cause());
+            mapping.updated_at = now.clone();
+            store.resolve_recovery_and_update_mapping(
+                &mapping,
+                &now,
+                "The first-sync check timed out before transfer. FolderSync can retry safely.",
+            )?;
+            continue;
+        }
         let first_sync = refusal
             && first_sync_direction(&run).is_some()
             && mapping.active_generation_id.is_none();
@@ -8274,6 +8371,7 @@ fn prepare_confirmed_archives(
     remote: &RemoteEndpoint,
     exclusions: &BTreeSet<String>,
     expected_direction: Option<InitPreference>,
+    control: &ProcessControl,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), ManagerError> {
     let journal = setup_archive_journal(&inner.state_dir, mapping);
@@ -8320,9 +8418,9 @@ fn prepare_confirmed_archives(
         all_mappings,
     )?;
     let plans = {
-        let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
         let drive = if matches!(remote, RemoteEndpoint::DriveRemote { .. }) {
-            let drive = initialization_drive(inner, account, &control, queued_lock)?;
+            let mut drive = initialization_drive(inner, account, control, queued_lock)?;
+            drive.request.inventory_progress = true;
             drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
             drive
                 .verify_collection(&mapping.collection)
@@ -8943,6 +9041,9 @@ fn build_snapshot_with_scheduling(
                         .into(),
                 ),
                 _ if first_sync_was_stopped(run) => None,
+                _ if run.legacy_listing_timeout() => {
+                    Some(ManagerError::DriveCommandTimedOut.cause())
+                }
                 _ => run.outcome_detail.clone(),
             },
         });
@@ -9399,27 +9500,11 @@ struct InitPreflightOutput {
 
 #[derive(Clone, Copy)]
 enum InitialSetup<'a> {
-    Directional(Option<InitPreference>),
+    Directional(Option<InitPreference>, &'a ProcessControl),
     Adoption(&'a ProcessControl),
 }
 
-impl<'a> InitialSetup<'a> {
-    fn open_drive(
-        self,
-        inner: &'a ManagerInner,
-        account: &AccountRecord,
-        queued_lock: Option<&'a AccountConfigLock>,
-        directional_control: &'a ProcessControl,
-    ) -> Result<LockedDrive<'a>, ManagerError> {
-        match self {
-            Self::Directional(_) => {
-                initialization_drive(inner, account, directional_control, queued_lock)
-            }
-            Self::Adoption(control) => initialization_drive(inner, account, control, queued_lock)
-                .map(|drive| drive.with_adoption_timeouts(control, DRIVE_COMMAND_TIMEOUT)),
-        }
-    }
-
+impl InitialSetup<'_> {
     fn direction(
         self,
         mapping_id: &MappingId,
@@ -9427,7 +9512,7 @@ impl<'a> InitialSetup<'a> {
         remote: &EndpointInventory,
     ) -> Result<InitPreference, ManagerError> {
         match self {
-            Self::Directional(expected) => {
+            Self::Directional(expected, _) => {
                 decide_init_direction(mapping_id, local, remote, expected)
             }
             Self::Adoption(_) => Ok(InitPreference::Path1),
@@ -9540,6 +9625,7 @@ fn initialization_drive<'a>(
             .locked_drive_while_held(&account.id, control, lock),
         None => inner.accounts.locked_drive(&account.id, control),
     }
+    .map(|drive| drive.with_command_timeouts(control, DRIVE_COMMAND_TIMEOUT))
     .map_err(drive_error)
 }
 
@@ -9632,6 +9718,19 @@ fn run_init_preflight_unlocked(
     if has_selected_archives(&mapping.archive_folders) {
         setup_archive_journal(&inner.state_dir, mapping).recover(&canonical_local)?;
     }
+    let open_drive = |mapping: &MappingRecord| -> Result<_, ManagerError> {
+        let (control, progress) = match setup {
+            InitialSetup::Directional(_, control) => (control, true),
+            InitialSetup::Adoption(control) => (control, false),
+        };
+        let mut drive = initialization_drive(inner, account, control, queued_lock)?;
+        drive.request.inventory_progress = progress;
+        drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
+        drive
+            .verify_collection(&mapping.collection)
+            .map_err(drive_error)?;
+        Ok(drive)
+    };
     let mut mapping = mapping.clone();
     let preview = inspect_mapping_local_inventory(
         &canonical_local,
@@ -9647,16 +9746,7 @@ fn run_init_preflight_unlocked(
                 inspect_local_endpoint(root, &mapping.collection, &effective_filters)?
             }
             RemoteEndpoint::DriveRemote { .. } => {
-                let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-                let drive = setup.open_drive(inner, account, queued_lock, &control)?;
-                drive_mapping_configuration_matches(
-                    &drive,
-                    &mapping,
-                    &account.remote_root_folder_id,
-                )?;
-                drive
-                    .verify_collection(&mapping.collection)
-                    .map_err(drive_error)?;
+                let drive = open_drive(&mapping)?;
                 preflight_drive_inventory(&drive, &mapping.collection, &effective_filters)?.0
             }
             RemoteEndpoint::OtherRemote { .. } => {
@@ -9721,7 +9811,7 @@ fn run_init_preflight_unlocked(
     effective_filters.extend(archive_staging_filter(&mapping.archive_folders));
     let mapping = &mapping;
     if has_selected_archives(&mapping.archive_folders) {
-        let InitialSetup::Directional(expected_direction) = setup else {
+        let InitialSetup::Directional(expected_direction, control) = setup else {
             return Err(adoption::invalid_archives());
         };
         prepare_confirmed_archives(
@@ -9733,6 +9823,7 @@ fn run_init_preflight_unlocked(
             &remote_ep,
             &effective_filters,
             expected_direction,
+            control,
             is_cancelled,
         )?;
         if is_cancelled() {
@@ -9797,12 +9888,7 @@ fn run_init_preflight_unlocked(
             )
         }
         RemoteEndpoint::DriveRemote { .. } => {
-            let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-            let drive = setup.open_drive(inner, account, queued_lock, &control)?;
-            drive_mapping_configuration_matches(&drive, mapping, &account.remote_root_folder_id)?;
-            drive
-                .verify_collection(&mapping.collection)
-                .map_err(drive_error)?;
+            let drive = open_drive(mapping)?;
             let local_inv = checked_local_inventory(inspect_mapping_local_inventory(
                 &canonical_local,
                 &mapping.collection,
@@ -10042,7 +10128,6 @@ enum DequeueOutcome {
 }
 
 fn worker_loop(inner: Arc<ManagerInner>) {
-    let mut last_heartbeat = Instant::now();
     let mut last_check_ticket = None;
     loop {
         // Atomic dequeue -> eligibility recheck -> pre-spawn DB row -> active_run claim
@@ -10054,29 +10139,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     || guard.preflight_mapping.is_some()
                     || guard.active_live_poll.is_some())
             {
-                if let Some(heartbeat) = inner.finder_heartbeat_interval {
-                    let remaining = heartbeat.saturating_sub(last_heartbeat.elapsed());
-                    guard = inner.worker_cv.wait_timeout(guard, remaining).unwrap().0;
-                    if !guard.shutdown
-                        && (guard.job_queue.is_empty()
-                            || guard.preflight_mapping.is_some()
-                            || guard.active_live_poll.is_some())
-                        && last_heartbeat.elapsed() >= heartbeat
-                    {
-                        // Refresh Finder status.json generated_at periodically so idle running
-                        // apps never trip the 5-minute TTL (HIGH #12).
-                        let mut refreshed = (*guard.latest_snapshot).clone();
-                        refreshed.generated_at = inner.clock.now_rfc3339();
-                        let refreshed = Arc::new(refreshed);
-                        guard.latest_snapshot = Arc::clone(&refreshed);
-                        if let Err(err) = inner.finder_writer.write_snapshot(&refreshed) {
-                            eprintln!("Warning: failed Finder heartbeat status.json write: {err}");
-                        }
-                        last_heartbeat = Instant::now();
-                    }
-                } else {
-                    guard = inner.worker_cv.wait(guard).unwrap();
-                }
+                guard = inner.worker_cv.wait(guard).unwrap();
             }
             if guard.shutdown {
                 DequeueOutcome::Shutdown
@@ -10302,6 +10365,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                     expected_direction,
                 } = *claim;
                 let mapping_id = mapping.id.clone();
+                let control = inner.state.lock().unwrap().preflight_control.clone();
                 let is_cancelled = || {
                     let g = inner.state.lock().unwrap();
                     g.shutdown
@@ -10317,7 +10381,7 @@ fn worker_loop(inner: Arc<ManagerInner>) {
                             (&account, lock.as_ref()),
                             &all_mappings,
                             gen_num,
-                            InitialSetup::Directional(expected_direction),
+                            InitialSetup::Directional(expected_direction, &control),
                             &is_cancelled,
                         );
                         (lock, result)
@@ -10443,6 +10507,7 @@ fn claim_init_preflight_locked(
         })?;
     let all_mappings = guard.store.list_mappings()?;
     let gen_num = guard.store.next_generation_number(&mapping.id)?;
+    guard.preflight_control = ProcessControl::default();
     guard.active_init_attempt = Some((mapping.id.clone(), attempt_id));
     Ok(Some(InitPreflightClaim {
         attempt_id,
@@ -10794,6 +10859,7 @@ fn prepare_run_locked(
             schedule.pending = None;
         }
     }
+    guard.preflight_control = ProcessControl::default();
     guard.active_run = Some(ActiveRunControl {
         mapping_id: mapping.id.clone(),
         run_id: run_id.clone(),
@@ -11001,11 +11067,17 @@ fn abort_endpoint_check_failed_locked(
             ("authentication_failure", RunOutcome::AuthenticationFailure)
         }
         Some(_) => ("endpoint_mismatch", RunOutcome::EndpointMismatch),
-        None if matches!(err, ManagerError::AccountBusy { .. }) => {
-            ("retryable", RunOutcome::RetryableFailure)
-        }
         None if matches!(err, ManagerError::NetworkLost) => {
             ("network_lost", RunOutcome::RetryableFailure)
+        }
+        None if matches!(
+            err,
+            ManagerError::AccountBusy { .. }
+                | ManagerError::DriveCommandTimedOut
+                | ManagerError::DriveUnavailable
+        ) =>
+        {
+            ("retryable", RunOutcome::RetryableFailure)
         }
         None => ("preflight_failed", RunOutcome::RetryableFailure),
     };
@@ -11216,6 +11288,7 @@ fn inspect_resume_subset(
     generation: &GenerationRecord,
     plan: &LaunchPlan,
     drive: Option<&LockedDrive<'_>>,
+    preflight: Option<&ProcessControl>,
 ) -> Result<ResumeInventory, AccountError> {
     let local = &generation.config.path1;
     let remote = Path::new(&generation.config.path2);
@@ -11251,39 +11324,36 @@ fn inspect_resume_subset(
         || resume_state_error(mapping, "The first-sync access markers no longer match.");
     let local_marker =
         read_marker_bytes(&local.join(ACCESS_MARKER_FILENAME)).map_err(|_| marker_error())?;
-    let (local_entries, remote_entries) = if let Some(drive) = drive {
-        let collection = &mapping.collection;
-        let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-        let runner = rclone_adapter::ControlledProcessRunner {
-            runner: drive.runner.runner,
-            control: &control,
-        };
-        if verify_drive_marker_with_runner(drive, collection, &runner)? != local_marker {
+    // The optional recount after transfer retains its original shared deadline.
+    let deadline = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
+    let control = preflight.unwrap_or(&deadline);
+    let runner = rclone_adapter::ControlledProcessRunner {
+        runner: drive.map_or(&RealProcessRunner, |d| d.runner.runner),
+        control,
+    };
+    let mut request = if let Some(drive) = drive {
+        let mut marker_runner = drive.runner;
+        marker_runner.control = control;
+        if verify_drive_marker_with_runner(drive, &mapping.collection, &marker_runner)?
+            != local_marker
+        {
             return Err(marker_error().into());
         }
-        (
-            drive.request.list_filtered_local(local, filters, &runner)?,
-            drive
-                .request
-                .list_filtered_remote(&collection.display_path, filters, &runner)?,
-        )
+        drive.request.clone()
     } else {
         if read_marker_bytes(&remote.join(ACCESS_MARKER_FILENAME)).map_err(|_| marker_error())?
             != local_marker
         {
             return Err(marker_error().into());
         }
-        let engine = inner.accounts.qualify_engine()?;
-        let request = LsJsonRequest::new(engine, plan.config_path.clone(), "fixture", false, None)?;
-        let control = ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT);
-        let runner = rclone_adapter::ControlledProcessRunner {
-            runner: &RealProcessRunner,
-            control: &control,
-        };
-        (
-            request.list_filtered_local(local, filters, &runner)?,
-            request.list_filtered_local(remote, filters, &runner)?,
-        )
+        LsJsonRequest::local_fixture(inner.accounts.qualify_engine()?, plan.config_path.clone())?
+    };
+    request.inventory_progress = preflight.is_some();
+    let local_entries = request.list_filtered_local(local, filters, &runner)?;
+    let remote_entries = if drive.is_some() {
+        request.list_filtered_remote(&mapping.collection.display_path, filters, &runner)?
+    } else {
+        request.list_filtered_local(remote, filters, &runner)?
     };
     match plan.mode {
         RunMode::Initialize(InitPreference::Path1) => verify_first_sync_subset(
@@ -11617,22 +11687,17 @@ fn execute_prepared_job(
         }
     };
     let volume = observe_binding(inner.volume_probe.as_ref(), &prepared.mapping.local_binding);
-    let control = inner
-        .state
-        .lock()
-        .unwrap()
-        .active_filter_change
-        .as_ref()
-        .filter(|change| change.mapping_id == prepared.mapping.id)
-        .map(|change| change.control.clone())
-        .unwrap_or_else(|| ProcessControl::with_timeout(DRIVE_COMMAND_TIMEOUT));
+    let mut control = inner.state.lock().unwrap().preflight_control.clone();
+    if !prepared.is_resume {
+        control = control.with_timeout_cap(DRIVE_COMMAND_TIMEOUT);
+    }
     let open_drive = || -> Result<Option<LockedDrive<'_>>, EndpointCheckError> {
         verify_endpoints_for_generation(inner, &prepared.mapping, &prepared.generation, &volume)?;
         if verified_drive.is_some() || prepared.mapping.remote_endpoint_kind != "drive_remote" {
             return Ok(None);
         }
         open_queued_drive(inner, &prepared.mapping.account_id, &control, lock)
-            .map(Some)
+            .map(|drive| Some(drive.with_command_timeouts(&control, DRIVE_COMMAND_TIMEOUT)))
             .map_err(drive_endpoint_error)
     };
     // Drive may refresh its token during bisync, so keep the account lock
@@ -11685,7 +11750,27 @@ fn execute_prepared_job(
     }
 
     let resume = prepared.is_resume;
-    let automatic_resume = automatic && resume;
+    // Only a failed invariant (filters, markers, lock or destination subset)
+    // justifies a recovery hold. An unavailable inventory proves none of these.
+    let check_failed = |run: RunRecord, (event, err): EndpointCheckError, volume| {
+        let mut guard = inner.state.lock().unwrap();
+        if let Some(abort) = pre_spawn_abort(inner, &guard, &run.id, automatic) {
+            abort_before_spawn_locked(inner, &mut guard, run, abort);
+        } else if automatic
+            && resume
+            && event.is_none()
+            && matches!(
+                *err,
+                ManagerError::InvalidState { .. }
+                    | ManagerError::PreflightRejected { .. }
+                    | ManagerError::DuplicateDrivePaths { .. }
+            )
+        {
+            finish_with_run_failure_locked(inner, &mut guard, run, *err, "continuation_failed");
+        } else {
+            abort_endpoint_check_failed_locked(inner, &mut guard, run, event, *err, volume);
+        }
+    };
     if resume {
         let identity = drive.map_or(Ok(()), |drive| {
             verify_drive_generation(drive, &prepared.mapping, &prepared.generation)
@@ -11698,6 +11783,7 @@ fn execute_prepared_job(
                     &prepared.generation,
                     &prepared.plan,
                     drive,
+                    Some(&control),
                 )
                 .map_err(drive_endpoint_error)
             })
@@ -11712,34 +11798,8 @@ fn execute_prepared_job(
                     .and_then(|()| archive_owned_resume_partials(&prepared, inventory))
                     .map_err(|err| (None, Box::new(err)))
             });
-        if let Err((event, err)) = first_check {
-            let mut guard = inner.state.lock().unwrap();
-            if let Some(abort) = pre_spawn_abort(inner, &guard, &prepared.run.id, automatic) {
-                abort_before_spawn_locked(inner, &mut guard, prepared.run, abort);
-            } else if automatic_resume
-                && event.is_none()
-                && !matches!(
-                    *err,
-                    ManagerError::AccountBusy { .. } | ManagerError::NetworkLost
-                )
-            {
-                finish_with_run_failure_locked(
-                    inner,
-                    &mut guard,
-                    prepared.run,
-                    *err,
-                    "continuation_failed",
-                );
-            } else {
-                abort_endpoint_check_failed_locked(
-                    inner,
-                    &mut guard,
-                    prepared.run,
-                    event,
-                    *err,
-                    volume,
-                );
-            }
+        if let Err(error) = first_check {
+            check_failed(prepared.run, error, volume);
             return;
         }
     }
@@ -11830,6 +11890,7 @@ fn execute_prepared_job(
             &prepared.generation,
             &prepared.plan,
             drive,
+            Some(&control),
         )
         .map_err(drive_endpoint_error)?;
         if !inventory.partials.is_empty() {
@@ -11876,21 +11937,8 @@ fn execute_prepared_job(
             });
         }
         Ok(None) => {}
-        Err((event, err)) => {
-            let mut guard = inner.state.lock().unwrap();
-            if let Some(abort) = pre_spawn_abort(inner, &guard, &run.id, automatic) {
-                abort_before_spawn_locked(inner, &mut guard, run, abort);
-            } else if automatic_resume
-                && event.is_none()
-                && !matches!(
-                    *err,
-                    ManagerError::AccountBusy { .. } | ManagerError::NetworkLost
-                )
-            {
-                finish_with_run_failure_locked(inner, &mut guard, run, *err, "continuation_failed");
-            } else {
-                abort_endpoint_check_failed_locked(inner, &mut guard, run, event, *err, volume);
-            }
+        Err(error) => {
+            check_failed(run, error, volume);
             return;
         }
     }
@@ -11908,7 +11956,6 @@ fn execute_prepared_job(
         let mut last_progress_emit = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
-        let mut last_heartbeat = Instant::now();
         let mut max_bytes = 0u64;
         let mut max_transfers = 0u64;
         let mut max_checks = 0u64;
@@ -11943,15 +11990,6 @@ fn execute_prepared_job(
                             timestamp: ts.clone(),
                         });
                 }
-            }
-            if let Some(hb) = forwarder_inner.finder_heartbeat_interval
-                && last_heartbeat.elapsed() >= hb
-            {
-                last_heartbeat = Instant::now();
-                let mut refreshed =
-                    (*forwarder_inner.state.lock().unwrap().latest_snapshot).clone();
-                refreshed.generated_at = ts.clone();
-                let _ = forwarder_inner.finder_writer.write_snapshot(&refreshed);
             }
             forwarder_inner
                 .event_bus
@@ -11996,6 +12034,7 @@ fn execute_prepared_job(
             line_observer: Some(line_tx),
             connectivity_observer: (prepared.plan.mode != RunMode::Adopt)
                 .then_some(connectivity_tx),
+            ..Default::default()
         }) {
             Ok(l) => l,
             Err(err) => {
@@ -12163,6 +12202,7 @@ fn execute_prepared_job(
                     &prepared.generation,
                     &prepared.plan,
                     drive,
+                    None,
                 )
                 .ok()
             } else {

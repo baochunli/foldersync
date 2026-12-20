@@ -32,6 +32,7 @@ struct FixtureRunner {
     fake: FakeProcessRunner,
     root: PathBuf,
     mkdir_calls: AtomicUsize,
+    watched_listings: AtomicUsize,
     fail_next_mkdir: AtomicBool,
     synthesize_drive_ids: bool,
     duplicate_top_level_folder: Mutex<Option<String>>,
@@ -39,6 +40,7 @@ struct FixtureRunner {
     post_move_check_fault: Mutex<Option<(usize, CheckFault)>>,
     stop_after_first_move: Mutex<Option<mpsc::Sender<()>>>,
     fake_first_bisync: AtomicBool,
+    resume_listing: Mutex<Option<FakeRunScript>>,
 }
 
 enum CheckFault {
@@ -86,6 +88,9 @@ impl ProcessRunner for FixtureRunner {
     fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
         let args = &spec.args;
         let command = args[0].to_str().unwrap();
+        if options.listing_progress.is_some() {
+            self.watched_listings.fetch_add(1, Ordering::Relaxed);
+        }
         if command == "mkdir" {
             self.mkdir_calls.fetch_add(1, Ordering::Relaxed);
             if self.fail_next_mkdir.swap(false, Ordering::SeqCst) {
@@ -94,6 +99,15 @@ impl ProcessRunner for FixtureRunner {
                     source: std::io::Error::other("injected recovery mkdir failure"),
                 });
             }
+        }
+        if command == "lsjson"
+            && args[1] == "household:Data/Research"
+            && args.iter().any(|arg| arg == "--recursive")
+            && let Some(script) = self.resume_listing.lock().unwrap().take()
+        {
+            let runner = FakeProcessRunner::new();
+            runner.push_run(script);
+            return runner.spawn(spec, options);
         }
         let directory_listing = args.iter().any(|arg| arg == "--dirs-only");
         if directory_listing && !self.synthesize_drive_ids
@@ -218,6 +232,7 @@ impl Fixture {
             fake: FakeProcessRunner::new(),
             root: root.clone(),
             mkdir_calls: AtomicUsize::new(0),
+            watched_listings: AtomicUsize::new(0),
             fail_next_mkdir: AtomicBool::new(false),
             synthesize_drive_ids,
             duplicate_top_level_folder: Mutex::new(None),
@@ -225,6 +240,7 @@ impl Fixture {
             post_move_check_fault: Mutex::new(None),
             stop_after_first_move: Mutex::new(None),
             fake_first_bisync: AtomicBool::new(false),
+            resume_listing: Mutex::new(None),
         });
         let state = root.join("state");
         let account_dir = state.join("accounts/drive");
@@ -333,6 +349,7 @@ fn open_manager(
 ) -> SyncManager {
     let mut config = ManagerConfig::with_state_dir(state);
     config.clock = clock.clone();
+    config.finder_heartbeat_interval = Some(Duration::from_secs(1));
     config.launcher = Arc::new(RealBisyncLauncher::with_process_runner(
         Some(binary.clone()),
         runner.clone(),
@@ -811,9 +828,7 @@ fn initialize_research(fx: &Fixture, expected_direction: rclone_adapter::InitPre
     }
 }
 
-#[test]
-fn first_resume_drive_check_preserves_endpoint_and_authentication_failures() {
-    let Some(fx) = Fixture::new(true) else { return };
+fn stopped_drive_upload(fx: &Fixture) -> MappingId {
     let mapping = fx.mapping("local", "research-id", "Data/Research");
     fs::write(fx.root().join("local/note"), b"from local").unwrap();
     fx.listing(&RESEARCH);
@@ -855,6 +870,135 @@ fn first_resume_drive_check_preserves_endpoint_and_authentication_failures() {
         Readiness::NeedsInitialization
     );
 
+    id
+}
+
+fn listing_stats(listed: u64) -> OutputLine {
+    OutputLine {
+        stream: StreamKind::Stderr,
+        text: serde_json::json!({"level":"notice", "msg":"Listing", "stats":{"listed":listed}})
+            .to_string(),
+        truncated: false,
+    }
+}
+
+#[test]
+fn large_resume_stall_backs_off_and_retries_without_recovery() {
+    let Some(fx) = Fixture::new_with_drive_ids(true, true) else {
+        return;
+    };
+    let id = stopped_drive_upload(&fx);
+    let poll = fx.manager.snapshot().mappings[0].next_poll_at.unwrap();
+    let events = fx.manager.subscribe_events(64);
+    *fx.runner.resume_listing.lock().unwrap() = Some(FakeRunScript {
+        // An unchanged stats tick must not keep a stuck child alive.
+        lines: vec![listing_stats(0)],
+        listing_interval: Duration::from_secs(151),
+        wait_for_stop: true,
+        ..Default::default()
+    });
+    fx.clock.set(poll);
+    assert_eq!(wait_for_run_outcome(&events), "retryable");
+    let snapshot = fx.manager.snapshot();
+    let mapping = &snapshot.mappings[0];
+    assert_eq!(mapping.readiness, Readiness::NeedsInitialization);
+    assert_eq!(mapping.last_run_outcome, Some(RunOutcome::RetryableFailure));
+    assert_eq!(mapping.counters.open_recovery_cases, 0);
+    let retry = mapping.retry_at.unwrap();
+    assert!((30..=36).contains(&(retry - poll).num_seconds()));
+    assert!(fx.manager.list_runs(&id).unwrap()[0].child_pid.is_none());
+    // A manual attempt during backoff can hit a transient service error too.
+    *fx.runner.resume_listing.lock().unwrap() = Some(FakeRunScript {
+        lines: vec![OutputLine {
+            stream: StreamKind::Stderr,
+            text: "googleapi: Error 503: Service Unavailable".into(),
+            truncated: false,
+        }],
+        exit_status: ExitStatusInfo {
+            code: Some(1),
+            signal: None,
+        },
+        ..Default::default()
+    });
+    fx.manager.resume_first_sync(id).unwrap();
+    assert_eq!(wait_for_run_outcome(&events), "retryable");
+    let next_retry = fx.manager.snapshot().mappings[0].retry_at.unwrap();
+    assert!(next_retry > retry);
+    // The empty listing takes over ten fake minutes. Progress arrives via
+    // stats while batching, then via stdout records.
+    *fx.runner.resume_listing.lock().unwrap() = Some(FakeRunScript {
+        lines: vec![
+            listing_stats(100),
+            listing_stats(200),
+            OutputLine {
+                stream: StreamKind::Stdout,
+                text: "[".into(),
+                truncated: false,
+            },
+            OutputLine {
+                stream: StreamKind::Stdout,
+                text: "]".into(),
+                truncated: false,
+            },
+        ],
+        listing_interval: Duration::from_secs(200),
+        ..Default::default()
+    });
+    fx.clock.set(next_retry);
+    assert_eq!(wait_for_run_outcome(&events), "success");
+    assert_eq!(
+        fx.manager.snapshot().mappings[0].readiness,
+        Readiness::Ready
+    );
+    assert_eq!(
+        fs::read(fx.root().join("Data/Research/note")).unwrap(),
+        b"from local"
+    );
+}
+
+#[test]
+fn large_resume_pause_cancels_the_listing_before_launch() {
+    use sync_manager::{Clock, FinderStatusSnapshot};
+
+    let Some(fx) = Fixture::new_with_drive_ids(true, true) else {
+        return;
+    };
+    let id = stopped_drive_upload(&fx);
+    *fx.runner.resume_listing.lock().unwrap() = Some(FakeRunScript {
+        wait_for_stop: true,
+        ..Default::default()
+    });
+    fx.manager.resume_first_sync(id.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fx.runner.resume_listing.lock().unwrap().is_some() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Simulate a listing that outlives Finder's five-minute freshness window.
+    fx.clock
+        .set(fx.clock.now_utc() + chrono::TimeDelta::minutes(6));
+    let status = fx.manager.finder_status_dir().join("status.json");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot: FinderStatusSnapshot =
+            serde_json::from_slice(&fs::read(&status).unwrap()).unwrap();
+        if snapshot.generated_at == fx.clock.now_rfc3339() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Finder expired during inventory");
+        thread::sleep(Duration::from_millis(20));
+    }
+    fx.manager.pause(id.clone()).unwrap();
+    let snapshot = fx.manager.wait_until_idle(Duration::from_secs(5)).unwrap();
+    assert_eq!(snapshot.mappings[0].intent, sync_core::Intent::Paused);
+    assert_eq!(snapshot.mappings[0].counters.open_recovery_cases, 0);
+    assert!(fx.manager.list_runs(&id).unwrap()[0].child_pid.is_none());
+}
+
+#[test]
+fn first_resume_drive_check_preserves_endpoint_and_authentication_failures() {
+    let Some(fx) = Fixture::new(true) else { return };
+    let id = stopped_drive_upload(&fx);
     fx.listing(&[("Research", "replacement-id")]);
     fx.manager.resume_first_sync(id.clone()).unwrap();
     let endpoint = fx
@@ -1470,7 +1614,9 @@ fn drive_narrowing_can_move_all_included_content() {
         fs::write(file, bytes).unwrap();
     }
     initialize_research(&fx, rclone_adapter::InitPreference::Path1);
+    assert_eq!(fx.runner.watched_listings.load(Ordering::Relaxed), 1);
     let preview = preview_build_exclusions(&fx);
+    assert_eq!(fx.runner.watched_listings.load(Ordering::Relaxed), 1);
     assert_eq!(
         preview
             .preflight()

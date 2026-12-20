@@ -63,7 +63,7 @@ impl SyncManager {
         check_preview_cancellation(cancellation)?;
         let drive = self
             .mapping_drive(command, cancellation)?
-            .map(|drive| drive.with_adoption_timeouts(cancellation, timeout));
+            .map(|drive| drive.with_command_timeouts(cancellation, timeout));
         let prepared = self.prepare_mapping(command.clone(), drive.as_ref())?;
         compare(
             &self.inner,
@@ -644,8 +644,7 @@ pub(super) fn run(
     check_preview_cancellation(control)?;
     let lock = queued_lock.map_err(drive_error)?;
     let drive = if mapping.remote_endpoint_kind == "drive_remote" {
-        let drive = initialization_drive(inner, &account, control, lock.as_ref())?
-            .with_adoption_timeouts(control, DRIVE_COMMAND_TIMEOUT);
+        let drive = initialization_drive(inner, &account, control, lock.as_ref())?;
         drive_mapping_configuration_matches(&drive, &mapping, &account.remote_root_folder_id)?;
         Some(drive)
     } else {
@@ -961,7 +960,7 @@ impl<'a> AdoptionExecution<'a> {
         };
         let local = local_request(engine, scratch)?;
         let limit = inner.state.lock().unwrap().bandwidth_limit_mib_s;
-        let drive = drive.map(|drive| drive.with_adoption_timeouts(control, DRIVE_COMMAND_TIMEOUT));
+        let drive = drive.map(|drive| drive.with_command_timeouts(control, DRIVE_COMMAND_TIMEOUT));
         Ok(Self {
             inner,
             mapping,

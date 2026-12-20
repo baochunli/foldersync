@@ -111,6 +111,8 @@ pub struct LsJsonRequest {
     remote_name: String,
     is_drive: bool,
     password_command: Option<PasswordCommand>,
+    /// Ask recursive first-sync inventories to report progress even before the first row.
+    pub inventory_progress: bool,
 }
 
 /// Errors returned while listing or resolving remote folder identities.
@@ -165,6 +167,8 @@ pub enum LsJsonError {
     Process(#[from] ProcessError),
 }
 
+const INVENTORY_STATS: &str = "--stats=10s";
+
 impl LsJsonRequest {
     /// Uses the same qualified commands against absolute local fixture paths.
     pub fn local_fixture(
@@ -178,6 +182,7 @@ impl LsJsonRequest {
             remote_name: String::new(),
             is_drive: false,
             password_command: None,
+            inventory_progress: false,
         })
     }
 
@@ -202,6 +207,7 @@ impl LsJsonRequest {
             remote_name,
             is_drive,
             password_command,
+            inventory_progress: false,
         })
     }
 
@@ -269,14 +275,7 @@ impl LsJsonRequest {
         manifest: &QualificationManifest,
         runner: &dyn ProcessRunner,
     ) -> Result<RunOutput, LsJsonError> {
-        run_qualified(
-            &self.engine,
-            &self.config_path,
-            args,
-            manifest,
-            runner,
-            None,
-        )
+        run_qualified(&self.engine, &self.config_path, args, manifest, runner)
     }
 
     fn run_command(
@@ -291,6 +290,18 @@ impl LsJsonRequest {
         )
     }
 
+    fn inventory_args(&self, target: OsString) -> Vec<OsString> {
+        let mut args = vec!["lsjson".into(), target, "--recursive".into()];
+        if self.inventory_progress {
+            args.extend([
+                "--use-json-log".into(),
+                INVENTORY_STATS.into(),
+                "--stats-log-level=NOTICE".into(),
+            ]);
+        }
+        args
+    }
+
     /// Lists files and directories for initialization inventory or a sibling-name check.
     pub fn list_entries(
         &self,
@@ -298,14 +309,14 @@ impl LsJsonRequest {
         recursive: bool,
         runner: &dyn ProcessRunner,
     ) -> Result<Vec<LsJsonEntry>, LsJsonError> {
-        let mut args = vec!["lsjson".into(), self.target(subpath)?];
-        if recursive {
-            args.push("--recursive".into());
+        let target = self.target(subpath)?;
+        let args = if recursive {
+            self.inventory_args(target)
         } else {
-            args.extend(["--max-depth".into(), "1".into()]);
-        }
+            vec!["lsjson".into(), target, "--max-depth".into(), "1".into()]
+        };
         let output = self.run_command(args, runner)?;
-        parse_lsjson_entries(&complete_stdout(&output)?)
+        parse_filtered_inventory(output)
     }
 
     /// Lists immediate sibling names for a collision check, including Drive
@@ -379,18 +390,7 @@ impl LsJsonRequest {
         if self.is_drive {
             args.push("--fast-list".into());
         }
-        let output = run_qualified(
-            &self.engine,
-            &self.config_path,
-            self.with_config_args(args),
-            &QualificationManifest::embedded()?,
-            runner,
-            Some(OutputLimits {
-                max_lines: 1_000_002,
-                max_total_bytes: 256 * 1024 * 1024,
-                ..OutputLimits::default()
-            }),
-        )?;
+        let output = self.run_command(args, runner)?;
         let detail = output.output.stderr_text();
         if !detail.trim().is_empty() {
             return Err(LsJsonError::VerificationIncomplete { reason: detail });
@@ -623,14 +623,12 @@ impl LsJsonRequest {
         remote: bool,
         runner: &dyn ProcessRunner,
     ) -> Result<Vec<LsJsonEntry>, LsJsonError> {
-        let mut args = vec![
-            "lsjson".into(),
-            target,
-            "--recursive".into(),
+        let mut args = self.inventory_args(target);
+        args.extend([
             "--filter-from".into(),
             filters_file.into(),
             "--no-mimetype".into(),
-        ];
+        ]);
         // Drive supplies MD5 as object metadata. It is needed to recognize the
         // pinned engine's scratch filenames on the local destination.
         if remote && self.is_drive {
@@ -641,18 +639,7 @@ impl LsJsonRequest {
                 "MD5".into(),
             ]);
         }
-        let output = run_qualified(
-            &self.engine,
-            &self.config_path,
-            self.with_config_args(args),
-            &QualificationManifest::embedded()?,
-            runner,
-            Some(OutputLimits {
-                max_lines: 1_000_002,
-                max_total_bytes: 256 * 1024 * 1024,
-                ..Default::default()
-            }),
-        )?;
+        let output = self.run_command(args, runner)?;
         parse_filtered_inventory(output)
     }
 
@@ -798,7 +785,6 @@ pub fn check_filtered(
         args,
         &QualificationManifest::embedded()?,
         runner,
-        None,
     )?;
     let captured = output.output;
     if captured.dropped_lines != 0 || captured.truncated_lines != 0 {
@@ -882,28 +868,28 @@ fn run_qualified(
     args: Vec<OsString>,
     manifest: &QualificationManifest,
     runner: &dyn ProcessRunner,
-    limits: Option<OutputLimits>,
 ) -> Result<RunOutput, LsJsonError> {
     verify_binary_identity_with_manifest(engine, manifest)?;
     verify_executable_metadata(engine)?;
     // The real runner verifies the executable digest at the spawn boundary.
-    // Recursive inventory holds one JSON record per file. Keep it bounded
-    // independently of diagnostic output so ordinary build trees fit while
-    // incomplete inventories still fail closed.
-    let limits = limits.unwrap_or_else(|| {
-        if args.first().is_some_and(|arg| arg == "lsjson")
-            && args.iter().any(|arg| arg == "--recursive")
-        {
-            OutputLimits {
-                max_total_bytes: 64 * 1024 * 1024,
-                max_lines: 250_000,
-                ..OutputLimits::default()
-            }
-        } else {
-            OutputLimits::default()
+    let inventory = args.first().is_some_and(|arg| arg == "lsjson")
+        && !args
+            .iter()
+            .any(|arg| arg == "--stat" || arg == "--dirs-only");
+    let limits = if inventory {
+        OutputLimits {
+            max_total_bytes: 256 * 1024 * 1024,
+            max_lines: 1_000_002,
+            ..OutputLimits::default()
         }
-    });
+    } else {
+        OutputLimits::default()
+    };
     let options = SpawnOptions {
+        listing_progress: args
+            .iter()
+            .any(|arg| arg == INVENTORY_STATS)
+            .then(Default::default),
         limits,
         ..SpawnOptions::default()
     };

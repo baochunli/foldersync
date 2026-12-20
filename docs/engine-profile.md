@@ -264,9 +264,12 @@ subset of the source by path, size, and modification time. Local-to-local
 checks compare exact times. With Drive, the allowed difference is strictly
 less than 1 ms, matching rclone's Drive timestamp precision. FolderSync
 checks paths from both inventories for symlink ancestors on local endpoints.
-Drive Resume uses `--fast-list`, and Drive Stop uses the saved transfer
-evidence so completion does not wait for another inventory. Scheduling
-becomes eligible only after normal bisync verification succeeds.
+Drive Resume uses `--fast-list`. Recursive first-sync preflight and resume
+inventories stop after five minutes without output or an increase in the
+`listed` count from ten-second JSON stats. Shallow marker checks keep their
+two-minute limit. A resume timeout uses the normal retry backoff. Drive Stop
+uses saved transfer evidence so completion does not wait for another inventory.
+Scheduling becomes eligible only after normal bisync verification succeeds.
 
 First sync and resume share a concurrent-writer window. The local backend
 looks for an existing destination before staging a copy and publishes the

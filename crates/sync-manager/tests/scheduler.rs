@@ -1452,3 +1452,99 @@ fn engine_update_repairs_only_a_proven_prelaunch_refusal() {
         assert_eq!(noted, repaired);
     }
 }
+
+#[test]
+fn large_resume_upgrade_repairs_only_a_timeout_even_after_manual_retries() {
+    let fx = Fixture::new();
+    for id in ["single", "retried", "different", "spawned", "second-hold"] {
+        fx.add(id);
+        // An unscripted launch creates a real pre-spawn failure and case.
+        fx.manager
+            .initialize(InitializeCommand {
+                mapping_id: id.into(),
+                expected_direction: None,
+            })
+            .unwrap();
+        fx.idle();
+    }
+    drop(fx.changes);
+    fx.manager.shutdown().unwrap();
+    let path = fx.temp.path().join("state/state.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let timeout = "process error during the remote command: operation timed out";
+    db.execute(
+        "UPDATE runs SET outcome_kind='continuation_failed',
+            last_verified_phase='continuation_check_failed', outcome_detail=?1",
+        [timeout],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE recovery_cases SET reason_kind='continuation_failed', cause=?1",
+        [timeout],
+    )
+    .unwrap();
+    db.execute("UPDATE mappings SET last_run_summary_text=?1", [timeout])
+        .unwrap();
+    db.execute_batch(
+        "UPDATE runs SET child_pid=123 WHERE mapping_id='spawned';
+        UPDATE recovery_cases SET cause='The saved filters changed.' WHERE mapping_id='different';",
+    )
+    .unwrap();
+    let store = SqliteStateStore::open(&path).unwrap();
+    let mut extra = store
+        .list_open_recovery_cases(&"second-hold".into())
+        .unwrap()
+        .remove(0);
+    extra.id = "another-hold".into();
+    extra.reason_kind = "critical_error".into();
+    store.insert_recovery_case(&extra).unwrap();
+    let mut manual = store
+        .list_runs_for_mapping(&"retried".into())
+        .unwrap()
+        .remove(0);
+    manual.outcome_kind = Some("preflight_failed".into());
+    manual.last_verified_phase = "pre_spawn_endpoint_check_failed".into();
+    for attempt in ["retry1", "retry2"] {
+        manual.id = attempt.into();
+        store.insert_run_start(&manual).unwrap();
+    }
+    let mut mapping = store.get_mapping(&manual.mapping_id).unwrap().unwrap();
+    mapping.last_run_id = Some(manual.id);
+    mapping.last_run_outcome = Some(RunOutcome::RetryableFailure);
+    store.update_mapping_runtime(&mapping).unwrap();
+    let history = store.list_terminal_runs().unwrap();
+    drop(store);
+    let fx = Fixture::open(fx.temp, fx.epoch, fx.clock, fx.launcher);
+    for run in history {
+        assert_eq!(fx.manager.get_run(&run.id).unwrap().unwrap(), run);
+        assert_eq!(
+            fx.manager.retryable_listing_timeout(&run),
+            matches!(run.mapping_id.as_str(), "single" | "retried")
+        );
+    }
+    for mapping in &fx.manager.snapshot().mappings {
+        if matches!(mapping.id.as_str(), "single" | "retried") {
+            assert_eq!(
+                mapping.readiness,
+                Readiness::NeedsInitialization,
+                "{}",
+                mapping.id
+            );
+            assert_eq!(mapping.counters.open_recovery_cases, 0);
+            assert!(mapping.stopped_first_sync.is_some());
+            assert!(mapping.retry_at.is_some());
+            let note: String = db.query_row(
+                "SELECT resolution_note FROM recovery_cases WHERE mapping_id=?1 AND status='resolved'",
+                [mapping.id.as_str()], |row| row.get(0),
+            ).unwrap();
+            assert!(note.contains("timed out"));
+        } else {
+            assert_eq!(
+                mapping.readiness,
+                Readiness::RecoveryRequired,
+                "{}",
+                mapping.id
+            );
+        }
+    }
+}

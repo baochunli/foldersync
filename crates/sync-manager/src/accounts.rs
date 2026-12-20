@@ -301,6 +301,13 @@ impl From<LsJsonError> for AccountError {
             {
                 ManagerError::NetworkLost.into()
             }
+            LsJsonError::CommandFailed { code, detail, .. }
+                if code.map(rclone_adapter::classify_exit_code)
+                    == Some(rclone_adapter::RcloneExitCode::TemporaryError)
+                    || rclone_adapter::outcome::is_transport_failure(&detail) =>
+            {
+                ManagerError::DriveUnavailable.into()
+            }
             LsJsonError::AuthenticationRequired { reason } => {
                 SignInFailure::from_stderr(&reason).into()
             }
@@ -485,16 +492,19 @@ impl DriveRunner<'_> {
 
 impl ProcessRunner for DriveRunner<'_> {
     fn spawn(&self, spec: &ProcessSpec, options: SpawnOptions) -> Result<RunHandle, ProcessError> {
-        let command_control = self.command_timeout.map(|timeout| {
-            let timeout = if spec.args.first().is_some_and(|arg| arg == "lsjson")
-                && spec.args.iter().any(|arg| arg == "--recursive")
-            {
-                ADOPTION_TREE_TIMEOUT
-            } else {
-                timeout
-            };
-            self.control.with_timeout_cap(timeout)
-        });
+        let command_control = self
+            .command_timeout
+            .filter(|_| options.listing_progress.is_none())
+            .map(|timeout| {
+                let timeout = if spec.args.first().is_some_and(|arg| arg == "lsjson")
+                    && spec.args.iter().any(|arg| arg == "--recursive")
+                {
+                    ADOPTION_TREE_TIMEOUT
+                } else {
+                    timeout
+                };
+                self.control.with_timeout_cap(timeout)
+            });
         ControlledProcessRunner {
             runner: self.runner,
             control: command_control.as_ref().unwrap_or(self.control),
@@ -521,7 +531,7 @@ pub(crate) const DRIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const ADOPTION_TREE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 impl<'a> LockedDrive<'a> {
-    pub(crate) fn with_adoption_timeouts(
+    pub(crate) fn with_command_timeouts(
         mut self,
         control: &'a ProcessControl,
         command_timeout: Duration,
@@ -2011,6 +2021,60 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::secrets::InMemorySecretStore;
+
+    #[test]
+    fn first_sync_inventory_adoption_and_marker_deadlines_are_distinct() {
+        let Some(binary) = pinned_binary_path() else {
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut request = LsJsonRequest::new(
+            rclone_adapter::qualify_binary(&binary).unwrap(),
+            tmp.path().join("rclone.conf"),
+            "fixture",
+            false,
+            None,
+        )
+        .unwrap();
+        request.inventory_progress = true;
+        let fake = FakeProcessRunner::new();
+        let control = ProcessControl::default();
+        let runner = DriveRunner {
+            runner: &fake,
+            control: &control,
+            command_timeout: Some(Duration::ZERO),
+        };
+        for seconds in [0, 360] {
+            fake.push_run(FakeRunScript {
+                listing_interval: Duration::from_secs(seconds),
+                lines: vec![OutputLine {
+                    stream: StreamKind::Stdout,
+                    text: "[]".into(),
+                    truncated: false,
+                }],
+                ..Default::default()
+            });
+        }
+        let root = "Data/Research";
+        request.list_entries(root, true, &runner).unwrap();
+        request.list_adoption_files(root, None, &runner).unwrap();
+        assert!(matches!(
+            request.list_entries(root, false, &runner),
+            Err(LsJsonError::Process(ProcessError::TimedOut))
+        ));
+        assert!(matches!(
+            request.fetch_marker(
+                "Data/Research/RCLONE_TEST",
+                &tmp.path().join("marker"),
+                &runner
+            ),
+            Err(LsJsonError::Process(ProcessError::TimedOut))
+        ));
+        let specs = fake.spawned_specs();
+        assert_eq!(specs.len(), 2);
+        assert!(specs[0].args.iter().any(|arg| arg == "--stats=10s"));
+        assert!(!specs[1].args.iter().any(|arg| arg == "--stats=10s"));
+    }
 
     #[test]
     fn denied_google_sign_in_explains_how_to_retry() {

@@ -417,12 +417,46 @@ pub struct RunRecord {
     pub conflict_count: u64,
 }
 
+/// Exact diagnosis persisted by versions that used a two-minute inventory deadline.
+pub(crate) const LEGACY_LISTING_TIMEOUT: &str =
+    "process error during the remote command: operation timed out";
+
 impl RunRecord {
+    pub(crate) fn failed_before_spawn(&self) -> bool {
+        self.status == "failed"
+            && self.finished_at.is_some()
+            && self.child_pid.is_none()
+            && self.child_start_time.is_none()
+            && self.child_executable.is_none()
+            && self.engine_version.is_none()
+            && self.engine_sha256.is_none()
+            && self.engine_platform.is_none()
+            && self.exit_code.is_none()
+            && self.exit_signal.is_none()
+            && self.files_checked == 0
+            && self.files_transferred == 0
+            && self.bytes_transferred == 0
+            && self.conflict_count == 0
+            && self.conflict_paths.is_empty()
+    }
+
+    pub(crate) fn legacy_listing_timeout(&self) -> bool {
+        matches!(
+            (
+                self.outcome_kind.as_deref(),
+                self.last_verified_phase.as_str()
+            ),
+            (Some("continuation_failed"), "continuation_check_failed")
+                | (Some("preflight_failed"), "pre_spawn_endpoint_check_failed")
+        ) && self.outcome_detail.as_deref() == Some(LEGACY_LISTING_TIMEOUT)
+            && self.failed_before_spawn()
+    }
+
     pub(crate) fn is_backoff_failure(&self) -> bool {
         matches!(
             self.outcome_kind.as_deref(),
             Some("retryable" | "network_lost")
-        )
+        ) || self.legacy_listing_timeout()
     }
 }
 
@@ -1239,7 +1273,7 @@ impl SqliteStateStore {
                     first_sync_bytes_copied, retry_not_before
              FROM runs WHERE generation_id = ?1 AND finished_at IS NOT NULL AND status <> 'canceled'
                AND (child_pid IS NOT NULL OR last_verified_phase IN
-                    ('pre_spawn_endpoint_check_failed', 'aborted_pre_spawn'))
+                    ('pre_spawn_endpoint_check_failed', 'continuation_check_failed', 'aborted_pre_spawn'))
              ORDER BY rowid DESC LIMIT 8",
         ).map_err(|e| storage_err("Failed to query scheduling history", e))?;
         let rows = stmt

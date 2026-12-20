@@ -3068,7 +3068,7 @@ fn render_first_sync(ctrl: AppController, snap: &UiSnapshot) -> View {
         check_row(
             IconKind::Sync,
             p.run,
-            "Checking account, folders and volume again…",
+            "Checking what’s already in Google Drive. Large folders can take several minutes.",
         )
     };
     let marker_row = if markers_ready {
@@ -3716,6 +3716,35 @@ fn bullet(line: &str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn CheckingFirstSyncFixture() -> impl IntoElement {
+        let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
+        let mut snap = ctrl.snapshot.get_untracked();
+        snap.wizard.step = WizardStep::FirstSync;
+        snap.wizard.review_scenario = ReviewScenario::LocalToCloud;
+        snap.wizard.first_sync_preflight_done = false;
+        snap.wizard.first_sync_markers_ready = false;
+        snap.is_demo_mode = false;
+        render_first_sync(ctrl, &snap)
+    }
+
+    #[test]
+    fn large_resume_explains_the_wait_before_transfers() {
+        use nsh_core::element::Root;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<CheckingFirstSyncFixture>())).unwrap();
+        app.first_render().unwrap();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|line| line.contains("Large folders can take several minutes"))
+        );
+    }
 
     fn failed_adoption_view(pending: bool) -> View {
         let ctrl = AppController::new_demo(std::rc::Rc::new(crate::demo::DemoSource::default()));
